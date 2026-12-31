@@ -1,0 +1,7 @@
+.blood/
+/bloodmap
+/dist/
+*.o
+*.so
+__pycache__/
+docs/_build/

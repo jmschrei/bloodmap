@@ -1,0 +1,74 @@
+/// The help text, made from the table of options.
+namespace bloodmap
+
+/// Where the help on an option begins, and how long a line may be.
+const HELP_AT: u64 = 35
+const HELP_WIDTH: u64 = 120
+
+/// An option as the help shows it.
+fn left_side(name: str, letter: str, value: str) -> str {
+	let short = if letter.len() > 0 { "  -$letter, " } else { "      " }
+	"$short--$name${if value.len() > 0 { " $value" } else { "" }}"
+}
+
+/// Appends `help` behind `left`, broken into lines.
+fn put_help(mut out: str, left: str, help: str) {
+	let line = left.clone()
+	if line.len() >= HELP_AT {
+		out.push("$line\n")
+		line = ""
+	}
+	let fresh = true
+	for word in help.split_whitespace() {
+		if !fresh && line.len() + 1 + word.len() > HELP_WIDTH {
+			out.push("$line\n")
+			line = ""
+			fresh = true
+		}
+		if fresh { while line.len() < HELP_AT { line.push(" ") } } else { line.push(" ") }
+		line.push(word)
+		fresh = false
+	}
+	out.push("$line\n")
+}
+
+/// The commands and how they are used, or with a command its options.
+fn usage(command: u64) -> str {
+	if command == 0 { return OVERVIEW.clone() }
+	let out = "${command_text(command)}: ${
+		if command == INDEX { "build the index of a genome, which is needed once" }
+		else if command == MAP { "map reads, and write fragments, peaks, signal, counts per cell and figures of quality" }
+		else { "make all outputs but the fragments from fragment files, without mapping" }
+	}\n"
+	for (section, title) in [
+		(Group.Input, "Input"), (Group.Index, "Index"), (Group.Mapping, if command == PEAKS { "Fragments" } else { "Mapping" }),
+		(Group.Output, "Output"),
+		(Group.Cuts, if command == MAP { "Peaks, signal and quality (all optional; with any of these files, -o can be left out)" }
+			else { "Peaks, signal and quality" }),
+		(Group.Advanced, "Advanced"),
+	] {
+		let part = ""
+		for c in CHOICES {
+			if c.group == section && c.on & command != 0 { put_help(mut part, left_side(c.name, c.letter, c.value), c.help) }
+		}
+		if part.len() > 0 { out.push("\n$title\n$part") }
+	}
+	out
+}
+
+const OVERVIEW: str = "Maps ATAC-seq and single-cell ATAC-seq reads, calls peaks, and writes signal, counts and figures of quality.
+
+  bloodmap index    build the index of a genome, once
+  bloodmap map      from reads to all outputs
+  bloodmap peaks    from fragment files to all outputs but the fragments: for groups of cells, several samples, or replicates
+  bloodmap skill    print or install instructions for coding agents
+
+  Build an index:   bloodmap index -r REF.fa -o REF.bloodmap
+  Bulk:             bloodmap map -x REF.bloodmap -1 R1.fq.gz -2 R2.fq.gz --tss GENES.gtf.gz --outdir OUT
+  Single cell:      add -b BARCODES.fq.gz [--chemistry 10x-multiome] [--barcode-whitelist LIST.txt]
+  Fragments alone:  bloodmap map -x REF.bloodmap -1 R1.fq.gz -2 R2.fq.gz -o OUT.bed.gz
+  Clustered cells:  bloodmap peaks -x REF.bloodmap --fragments OUT/fragments.tsv.gz --cell-groups CLUSTERS.tsv --outdir NEW
+  Several samples:  bloodmap peaks -x REF.bloodmap --fragments a=A.bed.gz,b=B.bed.gz --outdir NEW
+
+  bloodmap map --help and the like list all options of a command.
+"

@@ -1,0 +1,73 @@
+/// Where the sequences of the genome lie on the one axis that all positions refer to.
+namespace bloodmap
+
+/// The parts of the index held in memory: where sequences lie on the linear axis. `page` has the sequence that each stretch of
+/// `PAD` bases holds a part of, or `NO_SEQ`; as there are `PAD` bases between sequences, it is at most one.
+struct Layout { starts: Vec<u64>, lens: Vec<u64>, names: Vec<Vec<u8>>, page: Vec<u32> }
+
+const NO_SEQ: u32 = 4294967295
+
+/// The layout as the index has it: sequences in the order of the reference.
+fn Layout.read(d: [u8], ix: Index) -> Layout {
+	let starts: Vec<u64> = []
+	let lens: Vec<u64> = []
+	let names: Vec<Vec<u8>> = []
+	let page: Vec<u32> = Vec.filled<u32>(ix.total / PAD + 2, NO_SEQ)
+	for i in 0..ix.seqs {
+		let at = ix.table + 32 * i
+		let start = std.bytes.load_u64_le(d, at)
+		let len = std.bytes.load_u64_le(d, at + 8)
+		let name = ix.names + std.bytes.load_u64_le(d, at + 16)
+		names.push(d[name..name + std.bytes.load_u64_le(d, at + 24)].to_vec())
+		starts.push(start)
+		lens.push(len)
+		for p in start / PAD..(start + len - 1) / PAD + 1 { page[p] = i.to_u32() }
+	}
+	Layout { starts, lens, names, page }
+}
+
+/// The layout with the sequences placed in the order given by a file of names; sequences it
+/// does not name follow in their own order. Each keeps the room it had, so the total stays the same.
+fn Layout.arrange(old: Layout, path: str) -> Layout needs { std.sys.Fs } fails { InputError } {
+	let text = read_text(path)?
+	let rank: std.Map<str, u64> = std.Map.new<str, u64>()
+	let n: u64 = 0
+	let l = Lines {}
+	while l.step(text) {
+		if l.to == l.from { continue }
+		rank.insert(std.text.from_utf8_lossy(text.view_of()[l.from..l.to]), n)
+		n += 1
+	}
+	let order: Vec<(u64, u64)> = []
+	let known: u64 = 0
+	for i in 0..old.names.len() {
+		match rank.lookup(std.text.from_utf8_lossy(old.names[i])) {
+			.Some(x) => { order.push((x, i)); known += 1 }
+			.None => { order.push((n + i, i)) }
+		}
+	}
+	if known < rank.len() { fail wrong("$path names sequences that are not in the index") }
+	order.sort_unstable()
+	let page: Vec<u32> = Vec.filled<u32>(old.page.len(), NO_SEQ)
+	let new = Layout { starts: old.starts.clone(), lens: old.lens.clone(), names: old.names.clone(), page }
+	let start: u64 = old.starts[0]
+	for i in 1..old.starts.len() { start = std.num.min(start, old.starts[i]) }
+	for (_x, s) in order {
+		new.starts[s] = start
+		for p in start / PAD..(start + old.lens[s] - 1) / PAD + 1 { new.page[p] = s.to_u32() }
+		start += room_of(old, s)
+	}
+	new
+}
+
+/// Bases from the start of a sequence to the start of the next one.
+fn room_of(l: Layout, s: u64) -> u64 {
+	if s + 1 < l.starts.len() { l.starts[s + 1] - l.starts[s] } else { (l.lens[s] / PAD + 2) * PAD }
+}
+
+/// The sequence that holds a place on the axis of cuts, and where it begins there.
+@inline
+fn Layout.under(lay: Layout, x: u64) -> (u64, u64) {
+	let seq = lay.page[(x - ORIGIN) / PAD].to_u64()
+	(seq, lay.starts[seq] + ORIGIN)
+}

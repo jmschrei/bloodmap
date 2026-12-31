@@ -1,0 +1,285 @@
+/// Cell barcodes: the list of known ones, correction against it, and translation for output.
+namespace bloodmap
+
+/// The least share of the likelihood that the best correction of a barcode must have, as in chromap.
+const SURE_CORRECTION: f64 = 0.9
+
+/// Known barcodes of `len` bases, or pieces of barcodes, in an open-addressing table, with how often each was read. `mask` is the
+/// number of slots less one, `size` that of barcodes. Below a piece in the code of a whole barcode there are `shift` bits.
+struct Whitelist {
+	keys: Vec<u64> = [], counts: Vec<u64> = [], used: Vec<u8> = [], mask: u64 = 0, size: u64 = 0, len: u64 = 0, shift: u64 = 0,
+}
+
+/// The bits of a piece, at the low end.
+@inline(always)
+fn Whitelist.bits(w: Whitelist) -> u64 { NONE >> (64 - 2 * w.len) }
+
+/// This piece of the barcode `code`.
+@inline(always)
+fn Whitelist.piece(w: Whitelist, code: u64) -> u64 { (code >> w.shift) & w.bits() }
+
+/// Spreads barcodes, which differ in few bits, over the slots of a table.
+@inline(always)
+@overflow(wrap)
+fn mix(x: u64) -> u64 {
+	let h = x * MIX_A
+	h ^ (h >> 32)
+}
+
+/// Where `key` is in the table, or NONE.
+@inline
+@overflow(wrap)
+fn Whitelist.find(w: Whitelist, key: u64) -> u64 {
+	let i = mix(key) & w.mask
+	while w.keys[i] != key || w.used[i] == 0 {
+		if w.used[i] == 0 { return NONE }
+		i = (i + 1) & w.mask
+	}
+	i
+}
+
+fn Whitelist.insert(mut w: Whitelist, key: u64) {
+	let i = mix(key) & w.mask
+	while w.used[i] != 0 {
+		if w.keys[i] == key { return }
+		i = (i + 1) & w.mask
+	}
+	w.used[i] = 1
+	w.keys[i] = key
+	w.size += 1
+}
+
+/// A one in each of 32 codes of two bits.
+const ONES: u64 = 6148914691236517205
+
+/// The fewest bases of a barcode for which `one_base` can hold; shorter ones may be real.
+const ONE_BASE_LEN: u64 = 8
+
+/// Whether a barcode is one base over and over, as clusters without a signal or without a barcode give.
+@inline
+@overflow(wrap)
+fn one_base(code: u64, len: u64) -> bool {
+	len >= ONE_BASE_LEN && code == (code & 3) * (ONES & (NONE >> (64 - 2 * len)))
+}
+
+/// Reads a text file, plain or gzip.
+fn read_text(path: str) -> Vec<u8> needs { std.sys.Fs } fails { InputError } {
+	let d = try { std.sys.Fs.read(path)? } catch { _ => fail wrong("cannot read $path") }
+	if !is_gzip(d) { return d }
+	let out: Vec<u8> = []
+	let dec = gzip_decoder()
+	let at: u64 = 0
+	while at < d.len() { gunzip_step(mut dec, d, mut at, mut out, path)? }
+	gunzip_rest(mut dec, mut out, path)?
+	out
+}
+
+/// Steps through the lines `[from, to)` of a text. A carriage return at the end is not part of a line.
+/// `number` counts them from 1.
+struct Lines { from: u64 = 0, to: u64 = 0, next: u64 = 0, number: u64 = 0 }
+
+/// Moves to the next line; false if there is none.
+fn Lines.step(mut l: Lines, d: [u8]) -> bool {
+	if l.next >= d.len() { return false }
+	l.from = l.next
+	l.to = std.bytes.find_byte(d, l.from, d.len(), '\n')
+	l.next = l.to + 1
+	l.number += 1
+	if l.to > l.from && d[l.to - 1] == '\r' { l.to -= 1 }
+	true
+}
+
+/// Bytes that must be readable behind the start of a barcode.
+const VECTOR: u64 = 32
+
+/// Loads the lists for barcodes of `full` bases: one for each piece, in order. One list alone serves all pieces of its length.
+fn load_whitelists(paths: [str], full: u64) -> Vec<Whitelist> needs { std.sys.Fs } fails { InputError } {
+	let lists: Vec<Whitelist> = []
+	let sum: u64 = 0
+	for x in paths {
+		let w = Whitelist.load(x)?
+		sum += w.len
+		lists.push(move w)
+	}
+	if paths.len() == 1 && full % sum == 0 { while sum < full { sum += lists[0].len; lists.push(lists[0].clone()) } }
+	if sum != full {
+		let what = if paths.len() == 1 { "the whitelist holds barcodes" } else { "the whitelists together hold barcodes" }
+		fail wrong("$what of $sum bases, but the reads have barcodes of $full")
+	}
+	for i in 0..lists.len() { sum -= lists[i].len; lists[i].shift = 2 * sum }
+	lists
+}
+
+/// Loads known barcodes, which must all have the length of the first. The -1 that Cell Ranger puts behind them is left out.
+fn Whitelist.load(path: str) -> Whitelist needs { std.sys.Fs } fails { InputError } {
+	let d = read_text(path)?
+	let first = Lines {}
+	let suffix: u64 = 0
+	let len = if first.step(d) { first.to - first.from } else { 0 }
+	if len > 2 && d[first.to - 2] == '-' && d[first.to - 1] == '1' { suffix = 2; len -= 2 }
+	if len == 0 { fail wrong("the whitelist $path does not begin with a barcode") }
+	if len > 32 { fail wrong("the whitelist $path holds barcodes of $len bases, and they can have at most 32") }
+	let slots: u64 = 1024
+	while slots < 3 * (d.len() / (len + 1) + 1) { slots = slots * 2 }
+	let (keys, counts, used) = (Vec.filled<u64>(slots, 0), Vec.filled<u64>(slots, 0), Vec.filled<u8>(slots, 0))
+	let w = Whitelist { keys, counts, used, mask: slots - 1, len }
+	let end = d.len()
+	d.resize_u8(end + VECTOR, 0)
+	let l = Lines {}
+	while l.step(d.view_of()[0..end]) {
+		let n = l.to - l.from
+		if suffix > 0 && n > 2 && d[l.to - 2] == '-' && d[l.to - 1] == '1' { n -= 2 }
+		if n != len { fail wrong("the whitelist $path holds barcodes of $len and of $n bases") }
+		w.insert(barcode_code(d, l.from, n, len))
+	}
+	w
+}
+
+/// The most likely known barcode so far, its score, the number of barcodes looked at and the sum of their scores.
+@derive(Copy)
+struct Correction { key: u64 = 0, score: f64 = 0.0, seen: u64 = 0, sum: f64 = 0.0 }
+
+/// The Phred score of a quality character, held within chromap's limits, 3 to 40.
+@inline
+fn phred(q: u8) -> u64 { std.num.min(std.num.max(q.to_u64(), 36), 73) - 33 }
+
+/// Adds the barcode `key` to those looked at, if it is known. Its score is its frequency times the probability of an error at
+/// the changed base, whose Phred score is `quality`.
+fn Whitelist.weigh(w: Whitelist, key: u64, quality: u64, mut best: Correction) {
+	let at = w.find(key)
+	if at == NONE { return }
+	let score = std.f64.pow(10.0, 0.0 - quality.to_f64() / 10.0) * w.counts[at].to_f64()
+	best.seen += 1
+	best.sum += score
+	if best.seen == 1 || score > best.score {
+		best.key = key
+		best.score = score
+	}
+}
+
+/// The code with the base `i` places from the end moved `step` codes on.
+@inline
+fn other_base(key: u64, i: u64, step: u64) -> u64 {
+	let old = (key >> (2 * i)) & 3
+	(key & ~(3u64 << (2 * i))) | (((old + step) & 3) << (2 * i))
+}
+
+/// Whether a base was not read, in either case.
+@inline(always)
+fn is_n(c: u8) -> bool { (c | 32) == 'n' }
+
+/// How a barcode compares with the known ones.
+enum Match { Listed, Corrected, Unknown }
+
+/// Looks up the barcode `d[at..at + len]`, whose code is `key`. If it is not known, one base is corrected when `errors` allows it and
+/// one known barcode explains it with confidence above `SURE_CORRECTION`. An N is the base to correct, and may be an A, its code. Bases are
+/// counted from the end, as they lie in the code.
+fn Whitelist.correct(w: Whitelist, mut key: u64, d: [u8], at: u64, len: u64, qual: u64, errors: u64) -> Match {
+	let (unread, ns) = (0u64, 0u64)
+	for i in 0..len { if is_n(d[at + len - 1 - i]) { unread = i; ns += 1 } }
+	if ns > errors { return Match.Unknown }
+	if ns == 0 && w.find(key) != NONE { return Match.Listed }
+	if errors == 0 { return Match.Unknown }
+	let best = Correction {}
+	let (from, to, steps) = if ns > 0 { (unread, unread + 1, 5u64) } else { (0u64, len, 4u64) }
+	for i in from..to {
+		let quality = phred(d[qual + len - 1 - i])
+		for step in 1..steps { w.weigh(other_base(key, i, step), quality, mut best) }
+	}
+	if best.seen == 0 || (best.seen > 1 && !(best.score / best.sum > SURE_CORRECTION)) { return Match.Unknown }
+	key = best.key
+	Match.Corrected
+}
+
+/// The same for a barcode of `full` bases in pieces, each of which can have an error. A shorter one is not known.
+@inline
+@overflow(wrap)
+fn correct_pieces(lists: [Whitelist], mut code: u64, d: [u8], at: u64, len: u64, full: u64, qual: u64, errors: u64) -> Match {
+	if len < full { return Match.Unknown }
+	if lists.len() == 1 { return lists[0].correct(mut code, d, at, len, qual, errors) }
+	let from: u64 = 0
+	let corrected = false
+	for w in lists {
+		let piece = w.piece(code)
+		match w.correct(mut piece, d, at + from, w.len, qual + from, errors) {
+			.Listed => {}
+			.Corrected => { corrected = true }
+			.Unknown => { return Match.Unknown }
+		}
+		code = (code & ~(w.bits() << w.shift)) | (piece << w.shift)
+		from += w.len
+	}
+	if corrected { Match.Corrected } else { Match.Listed }
+}
+
+/// Barcodes to write in place of the ones read, by the code of the latter. A long barcode is translated in pieces of `len` bases.
+struct Translation { from: std.Map<u64, str>, len: u64, longest: u64 = 0 }
+
+fn Translation.none() -> Translation { Translation { from: std.Map.new<u64, str>(), len: 0 } }
+
+/// Reads lines of `new<TAB>old` or `new,old`.
+fn Translation.load(path: str, full: u64) -> Translation needs { std.sys.Fs } fails { InputError } {
+	let d = read_text(path)?
+	let t = Translation.none()
+	let end = d.len()
+	d.resize_u8(end + VECTOR, 0)
+	let l = Lines {}
+	while l.step(d.view_of()[0..end]) {
+		if l.to == l.from { continue }
+		let cut = l.from
+		while cut < l.to && d[cut] != ',' && d[cut] != '\t' { cut += 1 }
+		if cut >= l.to { fail wrong("$path: every line needs a new and an old barcode") }
+		let len = l.to - cut - 1
+		if t.len == 0 { t.len = len }
+		if len != t.len || len == 0 || len > 32 { fail wrong("$path: the old barcodes must all have the same length, at most 32") }
+		let new = try { std.text.from_utf8_slice(d.view_of()[l.from..cut])? } catch { _ => fail wrong("$path is not a text file") }
+		t.longest = std.num.max(t.longest, new.len())
+		t.from.insert(barcode_code(d, cut + 1, len, len), new)
+	}
+	if t.len == 0 { fail wrong("$path is empty") }
+	if full % t.len != 0 { fail wrong("barcodes of $full bases cannot be split into the ${t.len}-base pieces of $path") }
+	t
+}
+
+/// The length of the longest text for a barcode of `full` bases.
+fn Translation.width(t: Translation, full: u64) -> u64 { full / t.len * (t.longest + 1) }
+
+/// The text written for a barcode, or none when a piece of it is not in the table.
+fn Translation.text(t: Translation, code: u64, full: u64) -> std.Option<str> {
+	let pieces = full / t.len
+	let mask: u64 = if t.len == 32 { NONE } else { (1u64 << (2 * t.len)) - 1 }
+	let out = ""
+	for i in 0..pieces {
+		let key = (code >> (2 * (pieces - 1 - i) * t.len)) & mask
+		match t.from.lookup(key) {
+			Some(s) => {
+				if i > 0 { out.push("-") }
+				out.push(s)
+			}
+			None => { return .None }
+		}
+	}
+	.Some(out)
+}
+
+/// Two-bit code of a barcode, first base highest; ambiguous bases read as A. If it has less than `full` bases, As follow it.
+/// At least 32 bytes must be readable from `at` on.
+@inline
+@overflow(wrap)
+fn barcode_code(d: [u8], at: u64, len: u64, full: u64) -> u64 {
+	let n = std.num.min(len, full)
+	if n == full {
+		let (low, high, ok) = letter_bits(d, at)
+		let used: u64 = (1u64 << full) - 1
+		if (ok & used) == used {
+			let down = 64 - full
+			return widen(low.reverse_bits() >> down) | (widen(high.reverse_bits() >> down) << 1)
+		}
+	}
+	let x: u64 = 0
+	for i in 0..n {
+		let c = code_of(d[at + i])
+		x = (x << 2) | (if c < 4 { c.to_u64() } else { 0 })
+	}
+	x << (2 * (full - n))
+}

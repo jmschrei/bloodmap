@@ -1,0 +1,430 @@
+/// Figures on the quality of a library and of its cells, from the fragments that are written.
+namespace bloodmap
+
+/// Farthest base around a start site that is counted, the half width of the center, and the width of a flank.
+const TSS_REACH: u64 = 2000
+const TSS_NEAR: u64 = 50
+const TSS_FLANK: u64 = 100
+
+/// Fewer cuts in the flanks of a cell count as so many, as in ArchR, since a few of them say little about the background.
+const TSS_FLOOR: u64 = 20
+
+/// Lengths of a fragment that are told apart, from 0 on.
+const LENGTHS: u64 = 65536
+
+/// One thread's counts while fragments are written.
+struct QualityCounts {
+	/// Fragments, copies of them that were removed as duplicates, fragments on chrM, and those with a cut in an excluded
+	/// region.
+	fragments: u64 = 0, duplicates: u64 = 0, mito: u64 = 0, excluded: u64 = 0,
+	/// All copies of fragments on chrM and elsewhere; and the fragments elsewhere that have one copy and two.
+	mito_copies: u64 = 0, copies: u64 = 0, single_copy: u64 = 0, two_copies: u64 = 0,
+	/// Fragments by length, and those of them on chrM. Empty before the first fragment.
+	lens: Vec<u64> = [], mito_lens: Vec<u64> = [],
+	/// Duplicates, fragments on chrM and excluded fragments per barcode.
+	cell_duplicates: BarcodeCounts, cell_mito: BarcodeCounts, cell_excluded: BarcodeCounts,
+}
+
+fn QualityCounts.new() -> QualityCounts {
+	QualityCounts {
+		cell_duplicates: BarcodeCounts.new(1024), cell_mito: BarcodeCounts.new(1024), cell_excluded: BarcodeCounts.new(1024),
+	}
+}
+
+/// Counts a fragment of `len` bases on sequence `seq` that had `copies` copies.
+@overflow(wrap)
+fn QualityCounts.add_fragment(
+	mut t: QualityCounts, s: CutSettings, seq: u64, len: u64, code: u64, copies: u64, excluded: bool,
+) {
+	if t.lens.len() == 0 { t.make_room() }
+	t.lens[len] += 1
+	t.fragments += 1
+	t.duplicates += copies - 1
+	if excluded { t.excluded += 1 }
+	if seq == s.mito {
+		t.mito += 1
+		t.mito_copies += copies
+		t.mito_lens[len] += 1
+	} else {
+		t.copies += copies
+		if copies == 1 { t.single_copy += 1 } else if copies == 2 { t.two_copies += 1 }
+	}
+	if !s.cells { return }
+	if copies > 1 { t.cell_duplicates.add(code, copies - 1) }
+	if seq == s.mito { t.cell_mito.add(code, 1) }
+	if excluded { t.cell_excluded.add(code, 1) }
+}
+
+fn QualityCounts.make_room(mut t: QualityCounts) {
+	t.lens = Vec.filled<u64>(LENGTHS, 0)
+	t.mito_lens = Vec.filled<u64>(LENGTHS, 0)
+}
+
+/// Adds the counts of the library, not those per barcode, from another thread.
+fn QualityCounts.join(mut t: QualityCounts, x: QualityCounts) {
+	t.fragments += x.fragments
+	t.duplicates += x.duplicates
+	t.mito += x.mito
+	t.excluded += x.excluded
+	t.mito_copies += x.mito_copies
+	t.copies += x.copies
+	t.single_copy += x.single_copy
+	t.two_copies += x.two_copies
+	add_all(mut t.lens, x.lens)
+	add_all(mut t.mito_lens, x.mito_lens)
+}
+
+/// Cuts per base near start sites over cuts per base in the flanks.
+fn enrichment(near: u64, flanks: u64, none: str) -> str {
+	ratio(near.to_f64() * (2 * TSS_FLANK).to_f64(), flanks.to_f64() * (2 * TSS_NEAR + 1).to_f64(), none)
+}
+
+/// Bins of the profile around start sites, their bases, and those at each end that are the background.
+const PROFILE_BINS: u64 = 400
+const PROFILE_BIN: u64 = 10
+const PROFILE_FLANK: u64 = 10
+
+/// TSS enrichment close to that of ENCODE's pipeline, which trims the reads first: cuts count for a read's length around
+/// them, and the highest bin of their profile over all start sites is divided by the mean of the outermost bins.
+/// 0 if these are empty.
+@overflow(wrap)
+fn peak_enrichment(around_tss: [u64], read_len: u64) -> f64 {
+	let n = around_tss.len()
+	let width = std.num.max(read_len, 1)
+	let sums: Vec<u64> = [0]
+	for i in 0..n { sums.push(sums[i] + around_tss[i]) }
+	let (flanks, top) = (0u64, 0u64)
+	for b in 0..PROFILE_BINS {
+		let bin: u64 = 0
+		for i in 0..PROFILE_BIN {
+			let from = n / 2 - TSS_REACH + PROFILE_BIN * b + i - width / 2
+			bin += sums[std.num.min(from + width, n)] - sums[from]
+		}
+		if b < PROFILE_FLANK || b >= PROFILE_BINS - PROFILE_FLANK { flanks += bin }
+		top = std.num.max(top, bin)
+	}
+	if flanks == 0 { 0.0 } else { (2 * PROFILE_FLANK).to_f64() * top.to_f64() / flanks.to_f64() }
+}
+
+/// What ENCODE expects of TSS enrichment with a genome: `good` or, to be accepted, `fair`. `chr1` is the length of chr1,
+/// by which the genome is known.
+struct GenomeLimits { genome: str, chr1: u64, good: f64, fair: f64 }
+
+const LIMITS: [GenomeLimits; 2] = [
+	GenomeLimits { genome: "hg38", chr1: 248956422, good: 7.0, fair: 5.0 },
+	GenomeLimits { genome: "mm10", chr1: 195471971, good: 15.0, fair: 10.0 },
+]
+
+/// Which of `LIMITS` holds for the genome of an index; NONE for any other.
+fn Layout.limits(lay: Layout) -> u64 {
+	for i in 0..lay.lens.len() {
+		let name = text_of(lay.names[i])
+		if name != "chr1" && name != "1" { continue }
+		for k in 0..LIMITS.len() { if lay.lens[i] == LIMITS[k].chr1 { return k } }
+	}
+	NONE
+}
+
+/// The first reads of each file: whether their adapters are trimmed, the commonest adapter, and their lengths.
+fn trimming_json(looks: [ReadSample]) -> str {
+	if looks.len() == 0 { return "null" }
+	let out = "["
+	for i in 0..looks.len() {
+		let x = looks[i]
+		let k = x.which()
+		let adapter = if k == NONE { "null" } else { quoted(ADAPTERS[k].0) }
+		if i > 0 { out.push(", ") }
+		out.push("{\"state\": \"${x.state()}\", \"adapter\": $adapter, \"adapter_fraction\": ${ratio(x.share(), 1.0, "null")}, ")
+		out.push("\"shortest\": ${x.shortest}, \"longest\": ${x.longest}, \"reads\": ${x.reads}}")
+	}
+	out.push("]")
+	out
+}
+
+/// A figure beside ENCODE's limits: its JSON, and the verdict.
+struct EncodeCheck { name: str, value: str, verdict: str }
+
+/// Such figures. Without `known` limits there are no verdicts.
+struct EncodeChecks { known: bool, rows: Vec<EncodeCheck> = [] }
+
+/// Adds a figure: `value` is its JSON and `x` the number. It passes above `good` and is acceptable above `fair`.
+fn EncodeChecks.put(mut c: EncodeChecks, name: str, value: str, x: f64, good: f64, fair: f64) {
+	let verdict = if x > good { "pass" } else if x > fair { "acceptable" } else { "low" }
+	c.rows.push(EncodeCheck { name: name.clone(), value: value.clone(), verdict: verdict.clone() })
+}
+
+fn EncodeChecks.json(c: EncodeChecks) -> str {
+	let out = "{\n"
+	for i in 0..c.rows.len() {
+		let x = c.rows[i]
+		let shown = json_if(c.known && x.value != "null", quoted(x.verdict))
+		out.push("\t\t\"${x.name}\": {\"value\": ${x.value}, \"verdict\": $shown}${if i + 1 < c.rows.len() { "," } else { "" }}\n")
+	}
+	out.push("\t}")
+	out
+}
+
+/// Fragments that are not on chrM: all, those that are shorter than a nucleosome's DNA, and those that hold one.
+fn QualityCounts.nucleosomes(t: QualityCounts) -> (u64, u64, u64) {
+	let (all, free, mono) = (0u64, 0u64, 0u64)
+	for i in 0..t.lens.len() {
+		let n = t.lens[i] - t.mito_lens[i]
+		all += n
+		if is_free(i) { free += n } else if is_mono(i) { mono += n }
+	}
+	(all, free, mono)
+}
+
+/// The number of different fragments in a library of which `copies` were sequenced and `distinct` of them seen, as Picard estimates it:
+/// the size x for which distinct / x = 1 - exp(-copies / x). 0 if no fragment was seen twice.
+fn library_size(copies: f64, distinct: f64) -> u64 {
+	if distinct <= 0.0 || copies <= distinct { return 0 }
+	let (low, high) = (distinct, 2.0 * distinct)
+	while seen_of(high, copies) < distinct { low = high; high = 2.0 * high }
+	for _i in 0..60u64 {
+		let mid = (low + high) / 2.0
+		if seen_of(mid, copies) < distinct { low = mid } else { high = mid }
+	}
+	high.to_u64()
+}
+
+/// How many of `size` fragments are expected among `copies` reads of them.
+fn seen_of(size: f64, copies: f64) -> f64 { size * (1.0 - std.f64.exp(0.0 - copies / size)) }
+
+/// Adds the figures that ENCODE's pipeline reports, by its definitions, but shares in peaks and regions are of cuts, not
+/// reads. Its limits are for bulk libraries, so there are no verdicts on cells. Returns the figures with limits.
+fn JsonObject.put_encode_figures(
+	mut j: JsonObject, o: Options, s: Style, lay: Layout, t: QualityCounts, src: ReadSummary, places: CutPlaces,
+) -> EncodeChecks {
+	let genome = lay.limits()
+	let checks = EncodeChecks { known: genome != NONE && !o.barcoded }
+	j.put("trimming", trimming_json(src.looks))
+
+	let distinct = (t.fragments - t.mito).to_f64()
+	let (copies, single, double) = (t.copies.to_f64(), t.single_copy.to_f64(), t.two_copies.to_f64())
+	let nrf = json_if(s.copies_known, ratio(distinct, copies, "null"))
+	let pbc1 = json_if(s.copies_known, ratio(single, distinct, "null"))
+	let pbc2 = json_if(s.copies_known, ratio(single, double, "null"))
+	j.put("nrf", nrf)
+	j.put("pbc1", pbc1)
+	j.put("pbc2", pbc2)
+	let size = if s.marks.single { 0 } else { library_size(copies, distinct) }
+	j.put("estimated_library_size", json_if(s.copies_known && size > 0, "$size"))
+	checks.put("nrf", nrf, distinct / copies, 0.9, 0.9)
+	checks.put("pbc1", pbc1, single / distinct, 0.9, 0.9)
+	checks.put("pbc2", pbc2, single / double, 3.0, 3.0)
+	let mito = ratio(t.mito_copies.to_f64(), (t.copies + t.mito_copies).to_f64(), "null")
+	j.put("mitochondrial_fraction_with_duplicates", json_if(s.marks.mito != NONE && s.copies_known, mito))
+
+	let (all, free, mono) = if s.marks.single { (0u64, 0u64, 0u64) } else { t.nucleosomes() }
+	let free_share = ratio(free.to_f64(), all.to_f64(), "null")
+	let free_per_mono = ratio(free.to_f64(), mono.to_f64(), "null")
+	j.put("nucleosome_free_fraction", free_share)
+	j.put("nucleosome_free_per_mononucleosomal", free_per_mono)
+
+	let rise = if src.read_len == 0 { 0.0 } else { peak_enrichment(places.around_tss, src.read_len) }
+	let tss = json_if(rise > 0.0, ratio(rise, 1.0, "null"))
+	j.put("tss_enrichment_encode", tss)
+	let cuts = places.library.all.to_f64()
+	let regions = ""
+	for i in 0..places.in_regions.len() {
+		if i > 0 { regions.push(", ") }
+		regions.push("\"${o.regions[i].0}\": ${ratio(places.in_regions[i].to_f64(), cuts, "null")}")
+	}
+	j.put("regions", "{$regions}")
+	j.put("encode_genome", if genome == NONE { "null" } else { quoted(LIMITS[genome].genome) })
+
+	let in_peaks = places.library.in_peaks.to_f64()
+	let (good, fair) = if genome == NONE { (0.0f64, 0.0f64) } else { (LIMITS[genome].good, LIMITS[genome].fair) }
+	checks.put("fraction_in_peaks", ratio(in_peaks, cuts, "null"), in_peaks / cuts, 0.3, 0.2)
+	checks.put("tss_enrichment_encode", tss, rise, good, fair)
+	checks.put("nucleosome_free_fraction", free_share, free.to_f64() / all.to_f64(), 0.4, 0.4)
+	checks.put("nucleosome_free_per_mononucleosomal", free_per_mono, free.to_f64() / mono.to_f64(), 2.5, 2.5)
+	j.put("encode_checks", checks.json())
+	checks
+}
+
+/// The number of fragments of each length up to the longest, as a JSON list.
+fn lengths_json(lens: [u64]) -> str {
+	let top = lens.len()
+	while top > 0 && lens[top - 1] == 0 { top -= 1 }
+	let out = "["
+	for i in 0..top {
+		if i > 0 { out.push(", ") }
+		out.push("${lens[i]}")
+	}
+	out.push("]")
+	out
+}
+
+/// The JSON text of --qc, and the figures with limits. `settings` is a JSON object.
+fn library_quality(
+	o: Options, s: Style, lay: Layout, t: QualityCounts, src: ReadSummary, places: CutPlaces, peaks: u64, settings: str,
+	agreed: str,
+) -> (str, EncodeChecks) {
+	let cuts = places.library
+	let mito = s.marks.mito != NONE
+	let j = JsonObject {}
+	j.put("bloodmap", quoted(VERSION))
+	j.put("settings", settings)
+	let mapping = src.reads != NONE
+	j.put("reads", json_if(mapping, "${src.reads}"))
+	j.put("reads_with_unusable_barcode", json_if(o.barcoded && mapping, "${src.bad_barcodes}"))
+	j.put("mapped_reads", json_if(mapping, "${src.mapped}"))
+	j.put_count("fragments", t.fragments)
+	j.put("duplicates", json_if(s.copies_known, "${t.duplicates}"))
+	let copies = t.duplicates + t.fragments
+	j.put("duplicate_rate", json_if(s.copies_known, ratio(t.duplicates.to_f64(), copies.to_f64(), "null")))
+	j.put("mitochondrial_fragments", json_if(mito, "${t.mito}"))
+	j.put("mitochondrial_fraction", json_if(mito, ratio(t.mito.to_f64(), t.fragments.to_f64(), "null")))
+	j.put_count("excluded_fragments", t.excluded)
+	j.put_count("peaks", peaks)
+	j.put_count("cuts", cuts.all)
+	j.put_count("cuts_in_peaks", cuts.in_peaks)
+	j.put("fraction_in_peaks", ratio(cuts.in_peaks.to_f64(), cuts.all.to_f64(), "null"))
+	j.put_count("tss", s.marks.tss.len())
+	j.put_count("tss_cuts", cuts.near_tss)
+	j.put_count("tss_flank_cuts", cuts.in_flanks)
+	j.put("tss_enrichment", enrichment(cuts.near_tss, cuts.in_flanks, "null"))
+	if agreed.len() > 0 { j.put("replicates", agreed) }
+	let checks = j.put_encode_figures(o, s, lay, t, src, places)
+	(JsonObject.finish(move j, if s.marks.single { "read_lengths" } else { "fragment_lengths" }, lengths_json(t.lens)), move checks)
+}
+
+/// Lines of the table of cells that a thread makes at a time.
+const TABLE_LINES: u64 = 1024
+
+const CELL_COLUMNS: [str; 16] = [
+	"barcode", "is_cell", "fragments", "duplicates", "mitochondrial_fragments", "mitochondrial_fraction", "excluded_fragments", "cuts",
+	"cuts_in_peaks", "fraction_in_peaks", "tss_cuts", "tss_flank_cuts", "tss_enrichment", "nucleosome_signal", "crowded_places",
+	"multiplet_score",
+]
+
+/// -log10 of the chance that a cell has so many crowded places when cells have `mean` on average, as in AMULET.
+fn multiplet_score(crowded: u64, mean: f64) -> f64 { if crowded == 0 { 0.0 } else { tail_score(crowded - 1, mean) } }
+
+/// A cell's cuts per base near start sites over those in the flanks.
+fn cell_enrichment(c: ZoneCuts, none: str) -> str { enrichment(c.near_tss, std.num.max(c.in_flanks, TSS_FLOOR), none) }
+
+/// Duplicates, fragments on chrM and excluded fragments of each track.
+struct CellTallies { duplicates: Vec<u64>, mito: Vec<u64>, excluded: Vec<u64> }
+
+fn CellTallies.of(cells: CellTracks, workers: [Worker]) -> CellTallies {
+	let n = cells.names.len()
+	let t = CellTallies { duplicates: Vec.filled<u64>(n, 0), mito: Vec.filled<u64>(n, 0), excluded: Vec.filled<u64>(n, 0) }
+	for w in workers {
+		cells.add_counts(w.cuts.quality.cell_duplicates, mut t.duplicates)
+		cells.add_counts(w.cuts.quality.cell_mito, mut t.mito)
+		cells.add_counts(w.cuts.quality.cell_excluded, mut t.excluded)
+	}
+	t
+}
+
+/// The table of --cell-qc, with a line per track; `called` says which are cells.
+fn cell_quality(
+	s: Style, threads: u64, cells: CellTracks, tallies: CellTallies, places: [CellPlaces], called: [bool],
+) -> str needs { std.tasks.Tasks } {
+	let n = cells.names.len()
+	let out = ""
+	for i in 0..CELL_COLUMNS.len() { out.push("${CELL_COLUMNS[i]}${if i + 1 < CELL_COLUMNS.len() { "\t" } else { "\n" }}") }
+	let (crowded, all_cells) = (0u64, 0u64)
+	for i in 0..n { if called[i] { crowded += places[i].crowded; all_cells += 1 } }
+	let parts = std.tasks.for_n_bounded((n + TABLE_LINES - 1) / TABLE_LINES, threads) { part =>
+		let text = ""
+		for i in part * TABLE_LINES..std.num.min((part + 1) * TABLE_LINES, n) {
+			let c = places[i].cuts
+			let all = cells.fragments[i] + tallies.excluded[i]
+			let copies = if s.copies_known { "${tallies.duplicates[i]}" } else { "NA" }
+			let mito = tallies.mito[i]
+			let on_mito = if s.marks.mito == NONE { "NA\tNA" } else { "$mito\t${ratio(mito.to_f64(), all.to_f64(), "NA")}" }
+			let share = ratio(c.in_peaks.to_f64(), c.all.to_f64(), "NA")
+			let rise = if s.marks.tss.len() == 0 { "NA" } else { cell_enrichment(c, "NA") }
+			let more = if s.marks.single { "NA\tNA\tNA" } else {
+				let score = if !called[i] { "NA" } else {
+					decimal(multiplet_score(places[i].crowded, crowded.to_f64() / all_cells.to_f64()), 4)
+				}
+				"${ratio(places[i].mono.to_f64(), places[i].free.to_f64(), "NA")}\t${places[i].crowded}\t$score"
+			}
+			text.push("${cells.names[i]}\t${if called[i] { "1" } else { "0" }}\t$all\t$copies\t$on_mito\t${tallies.excluded[i]}\t")
+			text.push("${c.all}\t${c.in_peaks}\t$share\t${c.near_tss}\t${c.in_flanks}\t$rise\t$more\n")
+		}
+		text
+	}
+	for x in parts { out.push(x) }
+	out
+}
+
+/// Counts all cuts by where they lie: those of the library if `library`, and those of each track. Start sites are covered by
+/// a read's length around each cut, so cuts count from that much farther away. For cells the parts of a bin are counted by one
+/// thread, in order, so that the figures do not depend on how bins were divided.
+fn place_cuts(
+	library: bool, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], peaks: [Peak], cells: CellTracks,
+	read_len: u64,
+) -> CutPlaces needs { std.tasks.Tasks } {
+	let zones = Zones.of(lay, s.mito, peaks, s.tss)
+	let n = cells.heads.len()
+	let reach = TSS_REACH + read_len
+	let next = std.sync.Atomic.new<u64>(0)
+	let total = std.sync.Mutex.new(CutPlaces.new(n, reach, s.regions.len()))
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let mine = CutPlaces.new(n, reach, s.regions.len())
+		let i: u64 = 0
+		while ws[0].claim(next, bins.len(), mut i) {
+			if library { ws[0].cuts.count_library(bins[i], s, zones, reach, mut mine) }
+			let bin = bins[i].bin >> SPLIT_BITS
+			if n == 0 || (i > 0 && bins[i - 1].bin >> SPLIT_BITS == bin) { continue }
+			let j = i
+			while j < bins.len() && bins[j].bin >> SPLIT_BITS == bin { mine.count_cells(bins[j], s, zones, cells.slots); j += 1 }
+		}
+		total.with({ mut t => t.join(mine) })
+	})
+	std.sync.Mutex.into_inner(move total)
+}
+
+/// Drops the cells whose TSS enrichment is below that of --min-cell-tss.
+fn drop_poor_cells(
+	o: Options, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], cells: CellTracks,
+) -> CellTracks needs { std.sys.Stdio, std.tasks.Tasks } {
+	let places = place_cuts(false, s, mut workers, lay, bins, [], cells, 0)
+	let keep: Vec<bool> = []
+	for x in places.cells {
+		let rise = x.cuts.near_tss.to_f64() * (2 * TSS_FLANK).to_f64()
+		keep.push(rise >= o.cell_rise * std.num.max(x.cuts.in_flanks, TSS_FLOOR).to_f64() * (2 * TSS_NEAR + 1).to_f64())
+	}
+	let out = cells.only(keep)
+	std.sys.Stdio.eprintln("Of these, ${out.names.len()} have a TSS enrichment of ${o.cell_rise} or more.")
+	out
+}
+
+/// Writes the figures of the library as JSON for --qc, and for --cell-qc those of the cells and of all barcodes that are not
+/// nearly empty as a table, and the page of --report.
+fn write_quality(
+	mut outs: Outputs, o: Options, s: Style, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], peaks: [Peak],
+	cells: CellTracks, counts: BarcodeCounts, groups: CellTracks, src: ReadSummary, settings: str, agreed: str,
+) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let begun = std.perf.now_ns()
+	let table = CellTracks.none()
+	let whole = o.qc.len() + o.report.len() > 0
+	if o.cell_qc.len() > 0 || (o.report.len() > 0 && o.barcoded) {
+		let least = if o.cell_least > 0 { std.num.min(o.cell_least, LEAST_CELL) } else { LEAST_CELL }
+		table = CellTracks.of(s, counts, [least], false)?
+	}
+	let places = place_cuts(whole, s.marks, mut workers, lay, bins, peaks, table, src.read_len)
+	let called = if s.marks.cell_list.names.len() > 0 { Vec.filled<bool>(table.names.len(), true) } else { table.shared_with(cells) }
+	let tallies = CellTallies.of(table, workers)
+	if whole {
+		let t = QualityCounts.new()
+		t.make_room()
+		for w in workers { t.join(w.cuts.quality) }
+		let (text, checks) = library_quality(o, s, lay, t, src, places, peaks.len(), settings, agreed)
+		if o.qc.len() > 0 { outs.save(o.qc, std.bytes.of_str(text))? }
+		if o.report.len() > 0 {
+			let more = Saturation.of(s, t, table, called, tallies)
+			outs.save(o.report, std.bytes.of_str(report_page(o, s, t, places, text, checks, table, called, groups, more)))?
+		}
+	}
+	if o.cell_qc.len() > 0 {
+		outs.save(o.cell_qc, std.bytes.of_str(cell_quality(s, workers.len(), table, tallies, places.cells, called)))?
+	}
+	std.sys.Stdio.eprintln("Wrote the quality figures in ${seconds(begun)}.")
+}

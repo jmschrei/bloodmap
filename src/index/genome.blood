@@ -1,0 +1,201 @@
+/// Reads a reference: FASTA text, plain, gzipped or in BGZF blocks.
+///
+/// Every sequence is placed on one linear axis with PAD ambiguous bases around it, so a
+/// position is a single u32 and two sequences are always further apart than any insert size.
+namespace bloodmap
+
+const PAD: u64 = 65536
+
+/// Bases on the linear axis stay below this.
+const AXIS: u64 = 4294967296
+
+/// Bases that a thread works on at a time. Finding their seeds takes about 30 bytes for each.
+const CHUNK: u64 = 1048576
+
+/// Code of a byte that is no base: line ends and blanks.
+const SKIP: u8 = 5
+
+/// BGZF blocks one thread inflates at a time, and how many such batches are inflated before their text is parsed.
+const BLOCK_BATCH: u64 = 64
+
+const BLOCK_BATCHES: u64 = 32
+
+struct Seq { name: Vec<u8>, start: u64, len: u64 }
+
+/// The sequences and all their bases as codes 0 to 3, 4 for ambiguous ones.
+struct Genome {
+	codes: Vec<u8>, seqs: Vec<Seq>,
+	/// Where the text read so far ends: within a sequence, at the start of a line, or in a header, whose text is `title`.
+	open: bool = false, line_start: bool = true, heading: bool = false, title: Vec<u8> = [],
+	/// Whether nothing was read yet, so that a byte order mark can come.
+	fresh: bool = true,
+	/// The names of all sequences up to here.
+	names: std.Set<str>,
+}
+
+/// The code of a letter, or `SKIP`.
+fn code_of(b: u8) -> u8 {
+	match b { 'A' | 'a' => 0, 'C' | 'c' => 1, 'G' | 'g' => 2, 'T' | 't' => 3, _ => if b <= 32 { SKIP } else { 4 } }
+}
+
+/// Base codes of the sequence bytes in `d[from..to]`.
+@overflow(wrap)
+fn encode(d: [u8], from: u64, to: u64) -> Vec<u8> {
+	let table: [u8; 256] = [4; 256]
+	for i in 0..256u64 { table[i] = code_of(i.to_u8()) }
+	let out: Vec<u8> = Vec.filled<u8>(to - from, 0)
+	let n: u64 = 0
+	for i in from..to {
+		let c = table[d[i].to_u64()]
+		out[n] = c
+		n += if c == SKIP { 0 } else { 1 }
+	}
+	out.truncate(n)
+	out
+}
+
+/// A genome without sequences, with memory for `room` codes.
+fn Genome.new(room: u64) -> Genome {
+	let g = Genome { codes: Vec.with_capacity<u8>(room), seqs: [], names: std.Set.new<str>() }
+	g.codes.resize_u8(PAD, 4)
+	g
+}
+
+/// The longest name of a sequence. A line of output with it has to fit into a block of a BGZF file.
+const LONGEST_NAME: u64 = 1000
+
+/// Begins the sequence that `title` names.
+fn Genome.begin(mut g: Genome) fails { InputError } {
+	let n: u64 = 0
+	while n < g.title.len() && g.title[n] > 32 { n += 1 }
+	if n == 0 { fail wrong("the reference has a sequence without a name") }
+	let name = g.title.view_of()[0..n].to_vec()
+	let shown = std.text.from_utf8_lossy(name)
+	if n > LONGEST_NAME { fail wrong("the reference has a sequence whose name is longer than $LONGEST_NAME characters") }
+	if !g.names.insert(shown.clone()) { fail wrong("the reference has two sequences named $shown") }
+	g.seqs.push(Seq { name, start: g.codes.len(), len: 0 })
+	g.open = true
+	g.heading = false
+	g.line_start = true
+}
+
+/// Ends the last sequence, if it is open; one without bases is left out.
+fn Genome.close(mut g: Genome) {
+	if !g.open { return }
+	g.open = false
+	let last = g.seqs.len() - 1
+	g.seqs[last].len = g.codes.len() - g.seqs[last].start
+	if g.seqs[last].len == 0 { g.seqs.truncate(last) } else { g.codes.resize_u8(g.codes.len() + PAD, 4) }
+}
+
+/// Where the next header begins behind `at`, or the length of `d`.
+fn header_from(d: [u8], at: u64) -> u64 {
+	let next = at
+	loop {
+		next = std.bytes.find_byte(d, next, d.len(), '>')
+		if next == d.len() || (next > at && d[next - 1] == '\n') { return next }
+		next += 1
+	}
+}
+
+/// Takes the next piece of the text, which may end anywhere.
+fn Genome.feed(mut g: Genome, d: [u8], threads: u64) needs { std.tasks.Tasks } fails { InputError } {
+	let at = if g.fresh { mark_length(d) } else { 0 }
+	g.fresh = false
+	while at < d.len() {
+		if g.heading {
+			let end = std.bytes.find_byte(d, at, d.len(), '\n')
+			g.title.push_bytes(d[at..end])
+			at = end + 1
+			if end < d.len() { g.begin()? }
+			continue
+		}
+		if g.line_start && d[at] == '>' {
+			g.close()
+			g.heading = true
+			g.title.clear()
+			at += 1
+			continue
+		}
+		if !g.open {
+			if d[at] > 32 { fail wrong("the reference is not a FASTA file, plain or gzipped") }
+			g.line_start = d[at] == '\n'
+			at += 1
+			continue
+		}
+		let next = header_from(d, at)
+		let parts = std.tasks.for_n_bounded((next - at + CHUNK - 1) / CHUNK, threads) { i =>
+			encode(d, at + i * CHUNK, std.num.min(at + (i + 1) * CHUNK, next))
+		}
+		for p in parts { g.codes.append_copy(p) }
+		if g.codes.len() + PAD + COARSE > AXIS {
+			let limit = "its bases and $PAD more for each sequence must stay below $AXIS"
+			fail wrong("the reference is too large: $limit, which it passes in sequence ${g.seqs.len()}")
+		}
+		g.line_start = d[next - 1] == '\n'
+		at = next
+	}
+}
+
+/// Inflates the BGZF blocks at `starts`. Returns their text and what is wrong with them, or an empty string.
+fn inflate_blocks(d: [u8], starts: [u64]) -> (Vec<u8>, str) {
+	let text: Vec<u8> = []
+	let scratch = std.compress.deflate.InflateScratch.new()
+	for p in starts {
+		let at = p
+		let bad = next_block(d, mut at, mut scratch, mut text)
+		if bad.len() > 0 { return (text, bad) }
+	}
+	(text, "")
+}
+
+/// Feeds the text of a BGZF file.
+fn Genome.feed_blocks(mut g: Genome, d: [u8], path: str, threads: u64) needs { std.tasks.Tasks } fails { InputError } {
+	let at: u64 = 0
+	while at < d.len() {
+		let starts: Vec<u64> = []
+		while at < d.len() && starts.len() < BLOCK_BATCH * BLOCK_BATCHES {
+			if !bgzf_at(d, at) { fail wrong("$path is damaged near byte $at") }
+			starts.push(at)
+			at += bgzf_size(d, at)
+		}
+		let batches = (starts.len() + BLOCK_BATCH - 1) / BLOCK_BATCH
+		let texts = std.tasks.for_n_bounded(batches, threads) { i =>
+			inflate_blocks(d, starts.view_of()[i * BLOCK_BATCH..std.num.min((i + 1) * BLOCK_BATCH, starts.len())])
+		}
+		for (text, bad) in texts {
+			if bad.len() > 0 { fail wrong("$path: $bad") }
+			g.feed(text, threads)?
+		}
+	}
+}
+
+/// Feeds the text of a gzip file.
+fn Genome.feed_gzip(mut g: Genome, d: [u8], path: str, threads: u64) needs { std.tasks.Tasks } fails { InputError } {
+	let dec = gzip_decoder()
+	let text: Vec<u8> = []
+	let at: u64 = 0
+	while at < d.len() {
+		gunzip_step(mut dec, d, mut at, mut text, path)?
+		if text.len() >= CHUNK { g.feed(text, threads)?; text.clear() }
+	}
+	gunzip_rest(mut dec, mut text, path)?
+	g.feed(text, threads)?
+}
+
+/// Reads the FASTA file at `path`. Memory is set aside for a gzip file that shrank to a fifth, and for a thousand sequences.
+fn read_genome(path: str, threads: u64) -> Genome needs { std.tasks.Tasks, std.os.Libc } fails { InputError } {
+	let m = try { std.os.mmap_ro(path)? } catch { _ => fail wrong("cannot read the reference $path") }
+	defer try { std.ReadMap.close(move m)? } catch { _ => {} }
+	let d = m.view_of()
+	let zipped = is_gzip(d)
+	let bases = if zipped { 5 * d.len() } else { d.len() }
+	let g = Genome.new(std.num.min(bases + 1000 * PAD, AXIS))
+	if !zipped {
+		g.feed(d, threads)?
+	} else if bgzf_at(d, 0) { g.feed_blocks(d, path, threads)? } else { g.feed_gzip(d, path, threads)? }
+	if g.heading { g.begin()? }
+	g.close()
+	if g.seqs.len() == 0 { fail wrong("the reference $path has no sequences") }
+	g
+}

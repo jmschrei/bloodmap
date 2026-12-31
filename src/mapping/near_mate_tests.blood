@@ -1,0 +1,173 @@
+/// Tests of the search for a read in a window of the reference.
+namespace bloodmap
+
+/// What `find_in_window` should find: the start and the fewest mismatches at another locus. All starts are compared, if a piece of the
+/// read matches there.
+fn mapping_slow_find(w: MappingWorld, read: [u8], lo: u64, starts: u64) -> (u64, u64) {
+	let tried: Vec<(u64, u64)> = []
+	let (best, at) = (NONE, NONE)
+	for piece in 0..4u64 {
+		let off = piece * (read.len() - 7) / 3
+		let known = true
+		for j in off..off + 7 { known = known && read[j] < 4 }
+		if !known { continue }
+		for p in lo..lo + starts {
+			if mapping_mismatches(w, read, p, off, off + 7) > 0 { continue }
+			let errors = mapping_mismatches(w, read, p, 0, read.len())
+			tried.push((p, errors))
+			if errors < best { best = errors; at = p }
+		}
+		if best < 6 { break }
+	}
+	let second = NONE
+	if at == NONE { return (at, second) }
+	for (p, errors) in tried { if p > at + 16 || at > p + 16 { second = std.num.min(second, errors) } }
+	(at, second)
+}
+
+test "the planes of a window are those of the reference" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 900))
+	for off in [0u64, 1, 31, 32, 63, 64, 65] {
+		let (a, b): (Vec<u64>, Vec<u64>) = (Vec.filled<u64>(4, 9), Vec.filled<u64>(4, 9))
+		load_window(w.d, w.ix, MAPPING_START + off, mut a, mut b)
+		let want = mapping_read(w.piece(MAPPING_START + off, 256))
+		for i in 0..4u64 { assert (a[i], b[i]) == (want.a[i], want.b[i]) }
+	}
+}
+
+test "starts stay whose base further on is the right one" (seed: u64) {
+	let state = seed
+	let codes = mapping_bases(mut state, 192)
+	let read = mapping_read(codes)
+	for j in [0u64, 1, 31, 32, 62, 63] {
+		for code in 0..4u8 {
+			let before = [mapping_random(mut state), NONE]
+			let starts: Vec<u64> = before.to_vec()
+			keep_matching(read.a[0..3], read.b[0..3], j, code, mut starts)
+			for i in 0..128u64 {
+				let was = (before[i / 64] >> (i % 64)) & 1 == 1
+				assert ((starts[i / 64] >> (i % 64)) & 1 == 1) == (was && codes[i + j] == code)
+			}
+		}
+	}
+}
+
+test "a read is found in a window like by comparing it at all starts" (seed: u64) {
+	let state = seed
+	let bases = mapping_bases(mut state, 4000)
+	for i in 0..150u64 { bases[2600 + i] = bases[2000 + i] }
+	for _i in 0..5u64 { bases[mapping_random(mut state) % 4000] = 4 }
+	let w = mapping_world(bases)
+	let window = SearchWindow.new()
+	for turn in 0..24u64 {
+		let len = [24u64, 36, 50, 64, 100, 150][turn % 6]
+		let at = MAPPING_START + if turn % 3 == 0 { 2000 + mapping_random(mut state) % 20 } else { 200 + mapping_random(mut state) % 2800 }
+		let read = w.piece(at, len)
+		for _i in 0..turn % 5 * 2 { mapping_change(mut read, mapping_random(mut state) % len) }
+		if turn % 4 == 1 { read[mapping_random(mut state) % len] = 4 }
+		let count = [2000u64, 500, 64, 65, 1][turn % 5]
+		let lo = at - std.num.min(mapping_random(mut state) % count, at - MAPPING_START)
+		let found = find_in_window(w.d, w.ix, mapping_read(read), lo, count, mut window)
+		assert (found, window.second) == mapping_slow_find(w, read, lo, (count + 63) / 64 * 64)
+	}
+}
+
+test "nothing is found where no piece of the read matches" {
+	let state: u64 = 3
+	let w = mapping_world(Vec.filled<u8>(1000, 0))
+	let window = SearchWindow.new()
+	window.second = 5
+	assert find_in_window(w.d, w.ix, mapping_read(Vec.filled<u8>(50, 2)), MAPPING_START + 100, 300, mut window) == NONE
+	assert window.second == NONE
+	assert find_in_window(w.d, w.ix, mapping_read(Vec.filled<u8>(50, 4)), MAPPING_START + 100, 300, mut window) == NONE
+	let read = mapping_bases(mut state, 50)
+	assert find_in_window(w.d, w.ix, mapping_read(read), MAPPING_START + 100, 300, mut window) == NONE
+}
+
+test "of the starts of one piece the first 48 are compared" {
+	let bases: Vec<u8> = Vec.filled<u8>(1000, 0)
+	bases[347] = 1
+	bases[348] = 1
+	let w = mapping_world(bases)
+	let window = SearchWindow.new()
+	let read: Vec<u8> = Vec.filled<u8>(30, 0)
+	read[14] = 1
+	read[15] = 1
+	assert find_in_window(w.d, w.ix, mapping_read(read), MAPPING_START + 286, 64, mut window) == MAPPING_START + 333
+	assert find_in_window(w.d, w.ix, mapping_read(read), MAPPING_START + 285, 64, mut window) == MAPPING_START + 285
+}
+
+test "the window of a partner is loaded in whole lines on the side that the mate faces" {
+	let ix = mapping_no_index()
+	ix.bases = 1000
+	let to: Vec<u64> = [1]
+	queue_window(ix, 6400 << 1, 600, mut to)
+	assert to == [1, 1000 + 1600, 1000 + 1664, 1000 + 1728]
+	to.clear()
+	queue_window(ix, (6400 << 1) | 1, 512, mut to)
+	assert to == [1000 + 1472, 1000 + 1536]
+}
+
+test "the window of a partner begins with the shortest or ends with it" {
+	let r = Rules { errors: 8, max_insert: 500, min_len: 30 }
+	let lay = Layout { starts: [1000], lens: [9000], names: [], page: [0] }
+	let (start, len, forward) = (0u64, 0u64, false)
+	let lo = partner_window(4000 << 1, 50, 30, 300)
+	assert fragment_between(r, lay, 4000 << 1, place_from(lo, 50, false), mut start, mut len, mut forward)
+	assert len == 30
+	let place = (4000u64 << 1) | 1
+	let last = partner_window(place, 50, 30, 300) + 299
+	assert fragment_between(r, lay, place_from(last, 50, true), place, mut start, mut len, mut forward)
+	assert len == 30
+}
+
+test "whole words of starts are searched and none behind them" {
+	let state: u64 = 5
+	let w = mapping_world(mapping_bases(mut state, 1500))
+	let window = SearchWindow.new()
+	for len in [40u64, 250] {
+		for lo in [MAPPING_START + 512, MAPPING_START + 575] {
+			for (off, count, found) in [(63u64, 64u64, true), (64, 64, false), (64, 65, true), (127, 65, true), (128, 65, false)] {
+				let read = mapping_read(w.piece(lo + off, len))
+				assert (find_in_window(w.d, w.ix, read, lo, count, mut window) == lo + off) == found
+			}
+		}
+	}
+}
+
+test "a piece with an ambiguous base is not looked for" {
+	let w = mapping_world(Vec.filled<u8>(1000, 0))
+	let window = SearchWindow.new()
+	for base in [0u64, 3, 6] {
+		let read: Vec<u8> = Vec.filled<u8>(50, 0)
+		for off in [0u64, 14, 28, 43] { read[off + base] = 4 }
+		assert find_in_window(w.d, w.ix, mapping_read(read), MAPPING_START + 100, 300, mut window) == NONE
+	}
+}
+
+test "a read that fits again up to 16 bases further on has no rival there" {
+	for (period, rival) in [(16u64, false), (17, true)] {
+		let state: u64 = 14
+		let bases = mapping_bases(mut state, 1000)
+		for i in 0..24u64 { bases[320 + period + i] = bases[320 + i] }
+		let w = mapping_world(bases)
+		let window = SearchWindow.new()
+		let at = MAPPING_START + 320
+		assert find_in_window(w.d, w.ix, mapping_read(w.piece(at, 24)), at, 64, mut window) == at
+		assert (window.second == 0) == rival
+	}
+}
+
+test "a long read is found by its last piece from any start" {
+	let state: u64 = 5
+	let w = mapping_world(mapping_bases(mut state, 1500))
+	let window = SearchWindow.new()
+	for off in 0..64u64 {
+		let lo = MAPPING_START + 512 + off
+		let read = w.piece(lo + 20, 250)
+		for i in [0u64, 2, 4, 81, 83, 85, 162, 164, 166] { mapping_change(mut read, i) }
+		assert find_in_window(w.d, w.ix, mapping_read(read), lo, 64, mut window) == lo + 20
+		assert window.second > 100
+	}
+}

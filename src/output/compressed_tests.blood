@@ -1,0 +1,346 @@
+/// Tests of the compressed output against RFC 1951 (deflate), RFC 1952 (gzip) and the description of BGZF.
+namespace bloodmap
+
+/// The first value and the number of extra bits of the codes for lengths and for distances, as in the tables of RFC 1951.
+const FILES_LENGTHS: [(u64, u64); 29] = [
+	(3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2), (23, 2), (27, 2),
+	(31, 2), (35, 3), (43, 3), (51, 3), (59, 3), (67, 4), (83, 4), (99, 4), (115, 4), (131, 5), (163, 5), (195, 5), (227, 5), (258, 0),
+]
+
+const FILES_DISTANCES: [(u64, u64); 19] = [
+	(1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (7, 1), (9, 2), (13, 2), (17, 3), (25, 3), (33, 4), (49, 4), (65, 5), (97, 5), (129, 6),
+	(193, 6), (257, 7), (385, 7), (513, 8),
+]
+
+/// The bits of a code in the order they are sent, as text.
+fn files_bits(code: u64) -> str {
+	let out = ""
+	for i in 0..code & 255 { out.push(if (code >> (8 + i)) & 1 == 1 { "1" } else { "0" }) }
+	out
+}
+
+/// The code for `x` by a table of RFC 1951: that of the last row that begins at or before it, then the extra bits, lowest first.
+fn files_ranged(x: u64, table: [(u64, u64)], codes: [u64]) -> str {
+	let row: u64 = 0
+	for i in 0..table.len() { if table[i].0 <= x { row = i } }
+	let out = files_bits(codes[row])
+	for i in 0..table[row].1 { out.push(if ((x - table[row].0) >> i) & 1 == 1 { "1" } else { "0" }) }
+	out
+}
+
+/// Reads bits, the lowest of each byte first.
+struct FilesBits { d: Vec<u8>, at: u64 = 0 }
+
+fn FilesBits.take(mut b: FilesBits, n: u64) -> u64 {
+	let out: u64 = 0
+	for i in 0..n { out = out | (((b.d[b.at / 8].to_u64() >> (b.at % 8)) & 1) << i); b.at += 1 }
+	out
+}
+
+/// Reads one symbol, given the length of the code of each.
+fn FilesBits.symbol(mut b: FilesBits, lens: [u64]) -> u64 {
+	let codes = codes_of(lens)
+	let (code, n) = (0u64, 0u64)
+	loop {
+		code = code | (b.take(1) << n)
+		n += 1
+		assert n <= 15
+		for i in 0..lens.len() { if lens[i] == n && codes[i] >> 8 == code { return i } }
+	}
+}
+
+/// The sum of 2^-length over all codes, in units of 2^-15: 32768 for a code that is complete.
+fn files_kraft(lens: [u64]) -> u64 {
+	let sum: u64 = 0
+	for n in lens { if n > 0 { sum += 1u64 << (15 - n) } }
+	sum
+}
+
+/// The text of a BGZF file, by the decoder that reads such files. Checks sizes, that it is a gzip file for others as well, and that the
+/// empty block is the last if `ended`.
+fn files_unpacked(d: [u8], ended: bool) -> Vec<u8> {
+	let text: Vec<u8> = []
+	let scratch = std.compress.deflate.InflateScratch.new()
+	let at: u64 = 0
+	let last: u64 = 0
+	while at < d.len() {
+		last = at
+		assert d[at..at + 16] == press_end().view_of()[0..16]
+		let had = text.len()
+		assert next_block(d, mut at, mut scratch, mut text) == ""
+		assert at - last <= 65536 && text.len() - had <= 65536
+	}
+	if d.len() > 0 { assert (std.compress.gzip.decompress(d, 1 << 30) ?? []) == text }
+	if ended { assert d[last..d.len()] == press_end().view_of() }
+	text
+}
+
+test "code lengths are complete and as short as they can be" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	for n in [2u64, 3, 30, 286] {
+		let weights: Vec<u64> = []
+		for _i in 0..n { weights.push(1 + r.pick(if seed < 4 { 5 } else { 1000 })) }
+		let lens = code_lengths(weights)
+		assert lens.len() == n && files_kraft(lens) == 32768
+		let cost: u64 = 0
+		for i in 0..n { cost += lens[i] * weights[i] }
+		let least: u64 = 0
+		while weights.len() > 1 {
+			weights.sort_u64()
+			let two = weights[0] + weights[1]
+			weights[0] = two
+			weights[1] = weights[weights.len() - 1]
+			weights.truncate(weights.len() - 1)
+			least += two
+		}
+		assert cost == least
+	}
+}
+
+test "canonical codes are those of the example in RFC 1951, sent from their highest bit" {
+	let codes = codes_of([3, 3, 3, 3, 3, 2, 4, 4])
+	let want = ["010", "011", "100", "101", "110", "00", "1110", "1111"]
+	for i in 0..8u64 { assert files_bits(codes[i]) == want[i] }
+	assert codes_of([0, 1, 0, 3, 2, 3]) == [0, 1, 0, (0b011 << 8) | 3, (0b01 << 8) | 2, (0b111 << 8) | 3]
+}
+
+test "two codes in one are sent one after the other" {
+	assert files_bits(join((0b01 << 8) | 2, (0b110 << 8) | 3)) == "10011"
+	assert files_bits(join(0, (0b110 << 8) | 3)) == "011"
+	assert files_bits(extra_bits(0b1101, 3)) == "101"
+	assert extra_bits(255, 0) == 0
+}
+
+test "the weights are frozen: a checksum over all of them" {
+	let sum: u64 = 0
+	for cells in [false, true] {
+		let (w, far) = usual_weights(cells)
+		assert w.len() == 286 && far.len() == 30
+		for x in w { sum = (sum * 31 + x) % 1000000007 }
+		for x in far { sum = (sum * 31 + x) % 1000000007 }
+	}
+	assert sum == 799664648
+}
+
+test "the header holds complete codes for all bytes, lengths and distances" {
+	for cells in [false, true] {
+		let p = Press.new(cells)
+		let b = FilesBits { d: p.head.clone() }
+		b.d.push(p.rest.to_u8())
+		assert p.head.len() == p.head_bits / 8 && p.rest >> (p.head_bits % 8) == 0
+		assert b.take(1) == 1
+		assert b.take(2) == 2
+		let (literals, distances, sent) = (b.take(5) + 257, b.take(5) + 1, b.take(4) + 4)
+		assert literals == 286 && distances == 30
+		let order: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+		let how = Vec.filled<u64>(19, 0)
+		for i in 0..sent { how[order[i]] = b.take(3) }
+		assert files_kraft(how) == 32768
+		let lens: Vec<u64> = []
+		while lens.len() < literals + distances {
+			let x = b.symbol(how)
+			if x < 16 { lens.push(x); continue }
+			assert x == 16
+			let last = lens[lens.len() - 1]
+			for _i in 0..3 + b.take(2) { lens.push(last) }
+		}
+		assert lens.len() == 316 && b.at == p.head_bits
+		assert files_kraft(lens.view_of()[0..286]) == 32768 && files_kraft(lens.view_of()[286..316]) == 32768
+		assert p.lits == codes_of(lens.view_of()[0..286])
+		let far = codes_of(lens.view_of()[286..316])
+		for x in 3..259u64 { assert files_bits(p.lens[x]) == files_ranged(x, FILES_LENGTHS, p.lits.view_of()[257..286]) }
+		for x in 1..FARTHEST + 1 { assert files_bits(p.fars[x]) == files_ranged(x, FILES_DISTANCES, far) }
+		assert p.lens.len() == 259 && p.fars.len() == FARTHEST + 1
+		for x in 0..256u64 {
+			let want = ""
+			for i in 0..4u64 { want.push(files_bits(p.lits["ACGT".byte((x >> (6 - 2 * i)) & 3).to_u64()])) }
+			assert files_bits(p.four[x]) == want
+		}
+	}
+}
+
+test "repeats of lengths in a header, each sent as at most six" {
+	for n in 1..20u64 {
+		let p = Press {}
+		let all = Vec.filled<u64>(n, 7)
+		all.append_copy([3, 3, 0])
+		p.add_header(all, n)
+		let b = FilesBits { d: p.head.clone() }
+		b.d.push(p.rest.to_u8())
+		b.at = 17 + 19 * 3
+		let how = Vec.filled<u64>(19, 5)
+		for i in 3..16u64 { how[i] = 4 }
+		let got: Vec<u64> = []
+		let codes: u64 = 0
+		while b.at < p.head_bits {
+			let x = b.symbol(how)
+			codes += 1
+			if x < 16 { got.push(x); continue }
+			let last = got[got.len() - 1]
+			for _i in 0..3 + b.take(2) { got.push(last) }
+		}
+		assert got == all
+		let rest = (n - 1) % 6
+		assert codes == 1 + (n - 1) / 6 + (if rest >= 3 { 1 } else { rest }) + 3
+	}
+}
+
+test "fields come back whatever they are and wherever the repeats point to" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let p = Press.new(seed % 2 == 0)
+	let out: Vec<u8> = Vec.filled<u8>(400000, 0)
+	let want: Vec<u8> = []
+	let f = Flow {}
+	for _block in 0..5u64 {
+		let t: Vec<u8> = []
+		let step = [1u64, 3, 60, 300, 512][r.pick(5)]
+		let n = r.pick(9000)
+		for i in 0..n { t.push(if i < step || r.pick(200) == 0 { r.pick(256).to_u8() } else { t[i - step] }) }
+		t.resize_u8(n + 16, 0)
+		f.open(p, mut out)
+		let at: u64 = 0
+		while at < n {
+			let to = std.num.min(n, at + r.pick(700))
+			let far = [0u64, step, 1 + r.pick(600)][r.pick(3)]
+			f.field(p, t, mut out, at, to, if far > at { 0 } else { far })
+			at = to
+		}
+		f.close(p, t, n, mut out)
+		want.push_bytes(t.view_of()[0..n])
+	}
+	assert files_unpacked(out.view_of()[0..f.to], false) == want
+}
+
+test "a field that is alike is sent as repeats of the most alike bytes" {
+	let p = Press.new(false)
+	let t: Vec<u8> = []
+	for i in 0..1200u64 { t.push("abcdefghijklm".byte(i % 13)) }
+	t[700] = 'x'
+	for (from, end, far, same) in [
+		(520u64, 523u64, 13u64, 3u64), (520, 522, 13, 0), (520, 528, 13, 8), (520, 529, 13, 9), (520, 620, 13, 100), (520, 690, 507, 170),
+		(520, 690, 512, 0), (520, 690, 520, 0), (520, 690, 0, 0), (690, 720, 13, 10), (695, 720, 13, 5), (697, 720, 13, 3),
+		(698, 720, 13, 0),
+		(800, 1058, 13, 258), (800, 1059, 13, 258), (800, 1100, 26, 258),
+	] {
+		let out: Vec<u8> = Vec.filled<u8>(4000, 0)
+		let f = Flow {}
+		f.field(p, t, mut out, from, end, far)
+		let bits: u64 = 0
+		if same > 0 { bits += (p.lens[same] & 255) + (p.fars[far] & 255) }
+		for i in from + same..end { bits += p.lits[t[i].to_u64()] & 255 }
+		assert 8 * f.to + f.n == bits
+	}
+}
+
+test "a repeat of 512 bytes before" {
+	let p = Press.new(true)
+	let t: Vec<u8> = []
+	for i in 0..1100u64 { t.push((i % 512 % 251).to_u8()) }
+	for (far, bits) in [(512u64, (p.lens[50] & 255) + (p.fars[512] & 255)), (513, 0u64)] {
+		let out: Vec<u8> = Vec.filled<u8>(4000, 0)
+		let f = Flow {}
+		f.field(p, t, mut out, 520, 570, far)
+		if bits > 0 { assert 8 * f.to + f.n == bits } else { assert 8 * f.to + f.n > 50 * 7 }
+	}
+}
+
+test "the empty block is that of the description of BGZF" {
+	assert files_hex(press_end()) == "1f8b08040000000000ff0600424302001b0003000000000000000000"
+}
+
+fn files_hex(d: [u8]) -> str {
+	let out = ""
+	for x in d { for y in [x >> 4, x & 15] { out.push("0123456789abcdef"[y.to_u64()..y.to_u64() + 1]) } }
+	out
+}
+
+test "the ends of two lines are compared up to four bytes" {
+	let t = std.bytes.of_str("\t12\nAA\t12\nBB\t1\nCCCC")
+	assert same_tail(t, 0, 6, 4)
+	assert same_tail(t, 0, 6, 5)
+	assert !same_tail(t, 0, 12, 3)
+	assert same_tail(t, 0, 12, 2)
+	assert !same_tail(t, 0, 12, 4)
+}
+
+/// Sorted fragments of random places, some of them in cells, and the text for them by the plain writer.
+fn files_lines(mut r: std.Tape, s: Style, n: u64) -> Vec<u64> {
+	let recs: Vec<u64> = []
+	let at = PAD + 10
+	for _i in 0..n {
+		at += [0u64, 1, 20, 90][r.pick(4)]
+		if at > 3 * PAD && at < 5 * PAD { at += 2 * PAD }
+		if at + 2100 > 6 * PAD { break }
+		recs.push(pack_record(at, 30 + r.pick(2000), [30u64, 60, 60, 7][r.pick(4)], r.pick(2) == 1))
+		if s.cells { recs.push((r.pick(3) * 11400714819323198 + 27) & (NONE >> (64 - 2 * s.bc_len))) }
+	}
+	recs
+}
+
+/// The page that a style makes of fragments.
+fn files_page(recs: [u64], s: Style, lay: Layout, p: Press) -> Page {
+	let k = Worker.new()
+	let b = Sorted { recs: recs.to_vec(), n: recs.len() / s.words() }
+	let page = Page { bin: 0 }
+	let t = Digits.new()
+	if s.gz { k.press_lines(s, mut b, mut page, lay, t, p) } else { k.write_lines(s, mut b, mut page, lay, t) }
+	page
+}
+
+test "compressed lines are the plain ones" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let lay = files_layout()
+	for (cells, bc_len) in [(false, 0u64), (true, 16), (true, 5), (true, 32), (true, 1)] {
+		let s = files_style()
+		s.cells = cells
+		s.bc_len = bc_len
+		s.dedup = seed % 3 == 0
+		s.quality = [0u64, 30][seed / 4]
+		if seed == 7 { lay.names[0] = Vec.filled<u8>(700, 'n') }
+		for n in [1u64, 2, if bc_len % 16 == 0 { 4000 } else { 300 }] {
+			let recs = files_lines(mut r, s, n)
+			s.gz = false
+			let plain = files_page(recs, s, lay, Press.new(cells))
+			s.gz = true
+			let packed = files_page(recs, s, lay, Press.new(cells))
+			assert packed.kept == plain.kept
+			let text = files_unpacked(packed.text.view_of()[0..packed.len], false)
+			assert text.view_of() == plain.text.view_of()[0..plain.len]
+			assert n < 4000 || seed == 7 || packed.len * 2 < plain.len
+		}
+	}
+}
+
+test "names in place of barcodes, compressed" {
+	let r = std.tape.fresh(4)
+	let s = files_style()
+	s.cells = true
+	s.bc_len = 4
+	s.names = Translation { from: std.Map.new<u64, str>(), len: 2, longest: 9 }
+	for i in 0..16u64 { s.names.from.insert(i, "cell-${i * i * 7}") }
+	let recs = files_lines(mut r, s, 5000)
+	let plain = files_page(recs, s, files_layout(), Press.new(true))
+	s.gz = true
+	let packed = files_page(recs, s, files_layout(), Press.new(true))
+	assert files_unpacked(packed.text.view_of()[0..packed.len], false).view_of() == plain.text.view_of()[0..plain.len]
+}
+
+test "a bin with more text than a page holds at first" {
+	let lay = files_layout()
+	lay.names[0] = Vec.filled<u8>(700, 'n')
+	let s = files_style()
+	let recs = Vec.filled<u64>(5000, pack_record(PAD + 9, 50, 60, true))
+	let plain = files_page(recs, s, lay, Press.new(false))
+	s.gz = true
+	let packed = files_page(recs, s, lay, Press.new(false))
+	assert plain.len == 5000 * (700 + 15) && plain.len > LARGE / 2 && packed.len > LARGE / 8
+	assert files_unpacked(packed.text.view_of()[0..packed.len], false).view_of() == plain.text.view_of()[0..plain.len]
+}
+
+test "a bin of which no fragment is written gives no block" {
+	let s = files_style()
+	s.gz = true
+	s.quality = 40
+	let page = files_page([pack_record(PAD, 50, 30, true)], s, files_layout(), Press.new(false))
+	assert page.len == 0 && page.kept == 0
+}

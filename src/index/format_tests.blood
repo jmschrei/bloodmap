@@ -1,0 +1,139 @@
+/// Tests of the head of an index and its checksums.
+namespace bloodmap
+
+/// The head and body of a small index: the sections named by their number, 100 + number bytes each, and the coarse map as given.
+fn files_index(coarse: [u8]) -> Vec<u8> {
+	let sections: Vec<u64> = [HEADER]
+	let body: Vec<u8> = []
+	for i in 0..SECTIONS - 1 {
+		if i == 4 { body.push_bytes(coarse) } else { body.push_bytes(Vec.filled<u8>(100 + i, i.to_u8())) }
+		sections.push(HEADER + body.len())
+	}
+	let d = words([MAGIC, FORMAT, 3, coarse.len() * 8 * COARSE, 77])
+	d.push_bytes(words(sections))
+	d.push_bytes(Vec.filled<u8>(HEADER - d.len(), 0))
+	d.push_bytes(body)
+	files_seal(mut d)
+	d
+}
+
+fn files_seal(mut d: Vec<u8>) { let x = seal_of(d); d.put_u64_le(SEAL, x) }
+
+/// What is said about an index, or an empty string if it is read.
+fn files_index_refusal(d: [u8]) -> str { try { let _ = Index.read(d, "x")?; "" } catch { InputError { message } => message } }
+
+test "the word of a bucket counts its slots and notes the strand and number of their places" {
+	let meta = 1u32 << META_FULL
+	let flags: [u32; 10] = [0, 1, 2, 0, 2, 1, 1, 0, 2, 1]
+	for i in 0..10u64 {
+		assert slots_used(meta) == i
+		meta = with_slot(meta, flags[i])
+	}
+	assert slots_used(meta) == 10
+	assert meta & 1023 == 0b10_0110_0010
+	assert (meta >> META_SEVERAL) & 1023 == 0b01_0001_0100
+	assert meta >> META_FULL == 1
+	assert (meta >> 10) & 3 == 0 && (meta >> 22) & 3 == 0 && (meta >> 28) & 7 == 0
+}
+
+test "the checksum of the head is that which the format fixes, as computed apart from its definition" {
+	let d: Vec<u8> = []
+	for i in 0..4700u64 { d.push(((i * 7 + 3) % 251).to_u8()) }
+	let sections: [u64; 10] = [4096, 4196, 4250, 4300, 4310, 4420, 4500, 4520, 4600, 4700]
+	for i in 0..10u64 { d.put_u64_le(8 * (SETTINGS + i), sections[i]) }
+	assert seal_of(d) == 1774288216513576059
+}
+
+test "an index begins with the name of the program and the version of the format" {
+	let want = std.bytes.of_str("bloodmap")
+	want.push_bytes([2, 0, 0, 0, 0, 0, 0, 0])
+	assert words([MAGIC, FORMAT]) == want
+}
+
+test "the head says where all sections are" {
+	let d = files_index([0, 1, 0])
+	let x = Index.read(d, "x")?
+	assert x.seqs == 3 && x.total == 6144 && x.bucket_count == 77
+	assert x.table == 4096 && x.names == 4196 && x.bases == 4297 && x.unknown == 4399 && x.coarse == 4502 && x.buckets == 4505
+	assert x.occ_base == 4610 && x.occ == 4716 && x.sums == 4823
+	assert d.len() == 4931
+	assert x.murky[0] == 1
+	let coarse: Vec<u8> = Vec.filled<u8>(5121, 0)
+	coarse[5120] = 1
+	assert Index.read(files_index(coarse), "x")?.murky[0] == 1 << 10
+	coarse.truncate(5120)
+	assert Index.read(files_index(coarse), "x")?.murky[0] == 0
+}
+
+test "a change of the head or of a section that says where things are is noticed" {
+	let whole = files_index([1, 2, 3, 4])
+	let x = Index.read(whole, "x")?
+	for (from, to) in [(16u64, SEAL + 8), (x.table, x.bases), (x.coarse, x.buckets), (x.occ_base, x.occ), (x.sums, whole.len())] {
+		for at in from..to {
+			whole[at] = whole[at] ^ 16
+			let said = files_index_refusal(whole)
+			assert said == "x is damaged; build it again or get another copy" || said.starts_with("x is cut short: it has 4932 bytes of ")
+			whole[at] = whole[at] ^ 16
+		}
+	}
+	assert files_index_refusal(whole) == ""
+}
+
+test "the largest sections are left to --check-index" {
+	let d = files_index([0])
+	let x = Index.read(d, "x")?
+	for at in [x.bases, x.unknown, x.buckets, x.occ] { d[at] = d[at] ^ 1 }
+	assert files_index_refusal(d) == ""
+}
+
+test "sections out of order are damage" {
+	for i in 0..SECTIONS {
+		let d = files_index([0])
+		let at = 8 * (SETTINGS + i)
+		d.put_u64_le(at, if i == 0 { HEADER + 1 } else { std.bytes.load_u64_le(d, at - 8) - 1 })
+		assert files_index_refusal(d) == "x is damaged; build it again or get another copy"
+	}
+}
+
+test "an index that lacks its end" {
+	let d = files_index([0])
+	assert files_index_refusal(d[0..d.len() - 1]) == "x is cut short: it has 4928 bytes of 4929"
+	assert files_index_refusal(d[0..HEADER]) == "x is cut short: it has 4096 bytes of 4929"
+	assert files_index_refusal(d[0..HEADER - 1]) == "x is cut short"
+	assert files_index_refusal(d[0..16]) == "x is cut short"
+}
+
+test "files that are no index of this version" {
+	let other = "x is not an index of this program; build one with: bloodmap index -r REF.fa -o REF.bloodmap"
+	let chromap = "x is an index of chromap; this program has its own, built in seconds with: bloodmap index -r REF.fa -o REF.bloodmap"
+	assert files_index_refusal(words([MAGIC, FORMAT - 1])) == "x was built by an older version; build it again"
+	assert files_index_refusal(words([MAGIC, FORMAT + 1])) == "x was built by a newer version"
+	assert files_index_refusal([]) == other
+	assert files_index_refusal(words([MAGIC])) == other
+	assert files_index_refusal(words([0, 0])) == other
+	for (k, w, ok) in [(17u64, 7u64, true), (28, 255, true), (1, 1, true), (29, 7, false),
+		(0, 7, false), (17, 0, false), (17, 256, false)] {
+		assert files_index_refusal(words([(w << 32) | k, 5])) == if ok { chromap } else { other }
+	}
+	let d = files_index([0])
+	d[0] = 0
+	assert files_index_refusal(d) == other
+}
+
+test "a bit stands for each 2^20 bases with an ambiguous one" {
+	let coarse: Vec<u8> = Vec.filled<u8>(2097152, 0)
+	for at in [0u64, 511, 512, 512 * 63 + 1, 512 * 64, 512 * 200 + 511, 2097151] { coarse[at] = 128 }
+	let want: [u64; 64] = [0; 64]
+	want[0] = 3 | (1 << 63)
+	want[1] = 1
+	want[3] = 1 << 8
+	want[63] = 1 << 63
+	let got = murky_of(coarse)
+	for i in 0..64u64 { assert got[i] == want[i] }
+	for x in murky_of([]) { assert x == 0 }
+}
+
+test "the first number for which something holds" {
+	for hi in 3..12u64 { for first in 3..hi + 1 { assert first_where(3, hi, { i => i >= first }) == first } }
+	assert first_where(5, 5, { _i => true }) == 5
+}

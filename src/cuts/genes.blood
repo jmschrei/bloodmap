@@ -1,0 +1,148 @@
+/// Genes from GTF and GFF3 files, for their start sites and to count in.
+namespace bloodmap
+
+/// A gene, on the axis of cuts.
+struct Gene { start: u64, end: u64, minus: bool, id: str, name: str }
+
+/// Bases before a gene that count as part of it, since its promoter is there.
+const GENE_LEAD: u64 = 2000
+
+/// Whether a file is named like one of genes.
+fn names_genes(path: str) -> bool {
+	let x = path.lower()
+	for end in [".gtf", ".gff", ".gff3"] { if x.ends_with(end) || x.ends_with("$end.gz") { return true } }
+	false
+}
+
+/// The part of `d` in `[from, to)` without spaces and quotes around it.
+fn bare(d: [u8], from: u64, to: u64) -> (u64, u64) {
+	let (a, b) = (from, to)
+	while a < b && (d[a] == ' ' || d[a] == '"') { a += 1 }
+	while b > a && (d[b - 1] == ' ' || d[b - 1] == '"' || d[b - 1] == '\r') { b -= 1 }
+	(a, b)
+}
+
+/// Where the attribute that begins at `from` ends: at a `;` that is not between quotes, or at `to`.
+fn attribute_end(d: [u8], from: u64, to: u64) -> u64 {
+	let at = from
+	while at < to && d[at] != ';' {
+		let closed = if d[at] == '"' { std.bytes.find_byte(d, at + 1, to, '"') } else { at }
+		at = if closed < to { closed + 1 } else { at + 1 }
+	}
+	at
+}
+
+/// The value of the first of `keys` that the last field of a line, `d[from..to]`, has; empty if it has none of them. In GTF files there is
+/// a space between key and value, in GFF3 files a `=`.
+fn attribute(d: [u8], from: u64, to: u64, keys: [str]) -> str {
+	for key in keys {
+		let at = from
+		while at < to {
+			let end = attribute_end(d, at, to)
+			let (a, b) = bare(d, at, end)
+			let cut = a + key.len()
+			if cut < b && (d[cut] == ' ' || d[cut] == '=') && std.text.from_utf8_lossy(d[a..cut]) == key {
+				let (x, y) = bare(d, cut + 1, b)
+				return std.text.from_utf8_lossy(d[x..y])
+			}
+			at = end + 1
+		}
+	}
+	""
+}
+
+/// Where the cuts count for each gene: in it and before it. Genes on sequence `mito` are left out.
+fn gene_areas(genes: [Gene], lay: Layout, mito: u64) -> (Vec<Feature>, Vec<u64>) {
+	let order: Vec<(u64, u64, u64)> = []
+	for i in 0..genes.len() {
+		let (seq, low) = lay.under(genes[i].start)
+		if seq == mito { continue }
+		let from = if genes[i].minus { genes[i].start } else { std.num.max(genes[i].start - GENE_LEAD, low) }
+		let to = if genes[i].minus { std.num.min(genes[i].end + GENE_LEAD, low + lay.lens[seq]) } else { genes[i].end }
+		order.push((from, to, i))
+	}
+	order.sort_unstable()
+	let (areas, which): (Vec<Feature>, Vec<u64>) = ([], [])
+	for (start, end, i) in order { areas.push(Feature { start, end }); which.push(i) }
+	(areas, which)
+}
+
+/// Fields of a line of these files, of which the third is the kind, the fourth and fifth the first and last base, counted from 1, the
+/// seventh the strand, and the last describes it.
+const GTF_FIELDS: u64 = 9
+
+/// Where the fields of the line `d[from..to]` begin and end, and how many there are.
+fn gtf_fields(d: [u8], from: u64, to: u64) -> ([(u64, u64); 9], u64) {
+	let f: [(u64, u64); 9] = [(0, 0); 9]
+	let n: u64 = 0
+	let at = from
+	while n < GTF_FIELDS && at <= to {
+		let end = if n + 1 == GTF_FIELDS { to } else { std.num.min(std.bytes.find_byte(d, at, to, '\t'), to) }
+		f[n] = (at, end)
+		n += 1
+		at = end + 1
+	}
+	(f, n)
+}
+
+/// Whether the first line that is no comment is one of a GTF or GFF3 file.
+fn is_gtf(d: [u8]) -> bool {
+	let l = Lines {}
+	while l.step(d) {
+		if is_bed_header(d, l.from, l.to) { continue }
+		let (f, n) = gtf_fields(d, l.from, l.to)
+		return n == GTF_FIELDS && digits(d, f[1]) == NONE && digits(d, f[3]) != NONE && digits(d, f[4]) != NONE
+	}
+	false
+}
+
+/// Whether `d[from..to]` holds `word`.
+fn holds(d: [u8], from: u64, to: u64, word: [u8]) -> bool {
+	let at = from
+	while at + word.len() <= to {
+		at = std.bytes.find_byte(d, at, to, word[0])
+		if at + word.len() > to { return false }
+		let k: u64 = 1
+		while k < word.len() && d[at + k] == word[k] { k += 1 }
+		if k == word.len() { return true }
+		at += 1
+	}
+	false
+}
+
+/// The genes of a GTF or GFF3 file: those that code for proteins if the file tells which do, and else all. A file without lines for genes
+/// has its transcripts used. A GFF3 file may hold sequences behind its genes.
+fn read_genes(path: str, d: [u8], lay: Layout) -> Vec<Gene> needs { std.sys.Stdio } fails { InputError } {
+	let ranks = sequence_ranks(lay)
+	let (genes, coding, transcripts): (Vec<Gene>, Vec<Gene>, Vec<Gene>) = ([], [], [])
+	let (word, skipped) = (std.bytes.of_str("protein_coding"), 0u64)
+	let l = Lines {}
+	while l.step(d) {
+		if d[l.from..l.to] == b"##FASTA" { break }
+		if is_bed_header(d, l.from, l.to) { continue }
+		let (f, n) = gtf_fields(d, l.from, l.to)
+		if n < GTF_FIELDS { fail wrong("$path, line ${l.number}: not a line of a GTF or GFF3 file") }
+		let kind = d[f[2].0..f[2].1]
+		let gene = kind.len() == 4 && std.text.from_utf8_lossy(kind) == "gene"
+		if !gene && !(kind.len() == 10 && std.text.from_utf8_lossy(kind) == "transcript") { continue }
+		let (first, last) = (digits(d, f[3]), digits(d, f[4]))
+		if first == NONE || last == NONE || first == 0 || last < first { fail wrong("$path, line ${l.number}: not the place of a gene") }
+		let seq = ranks.lookup(std.text.from_utf8_lossy(d[f[0].0..f[0].1])) ?? NONE
+		if seq == NONE { skipped += 1; continue }
+		if last > lay.lens[seq] { fail wrong("$path, line ${l.number}: ends behind the end of its sequence; is it for another genome?") }
+		let base = lay.starts[seq] + ORIGIN
+		let id = attribute(d, f[8].0, f[8].1, [if gene { "gene_id" } else { "transcript_id" }, "ID"])
+		let name = attribute(d, f[8].0, f[8].1, ["gene_name", "Name", "gene"])
+		if name.len() == 0 { name = id.clone() }
+		let x = Gene { start: base + first - 1, end: base + last, minus: d[f[6].0] == '-', id, name }
+		if !gene {
+			if genes.len() + coding.len() == 0 { transcripts.push(move x) }
+		} else if holds(d, f[8].0, f[8].1, word) { coding.push(move x) } else { genes.push(move x) }
+	}
+	if skipped > 0 { std.sys.Stdio.eprintln("Note: $skipped genes and transcripts of $path are on sequences that are not in the index.") }
+	let (chosen, what) = if coding.len() > 0 { (move coding, "protein-coding genes") }
+		else if genes.len() > 0 { (move genes, "genes") } else { (move transcripts, "transcripts") }
+	if chosen.len() == 0 { fail wrong("$path holds no gene on a sequence of the index") }
+	std.sys.Stdio.eprintln("Using ${chosen.len()} $what of $path.")
+	chosen
+}

@@ -1,0 +1,205 @@
+/// Counts of cuts by where they lie: in peaks, around start sites and in regions.
+namespace bloodmap
+
+/// Adds the numbers of `x` to the first ones of `sums`.
+fn add_all(mut sums: Vec<u64>, x: [u64]) { for i in 0..x.len() { sums[i] += x[i] } }
+
+/// Cuts by where they lie: on any sequence but chrM, in peaks, near a start site, and in the flanks of one. A cut that is
+/// near two start sites counts twice.
+@derive(Copy)
+struct ZoneCuts { all: u64 = 0, in_peaks: u64 = 0, near_tss: u64 = 0, in_flanks: u64 = 0 }
+
+fn ZoneCuts.join(mut a: ZoneCuts, b: ZoneCuts) {
+	a.all += b.all
+	a.in_peaks += b.in_peaks
+	a.near_tss += b.near_tss
+	a.in_flanks += b.in_flanks
+}
+
+/// Lengths of fragments, as `nucleosomes` has them, that are shorter than a nucleosome's DNA, and that hold one nucleosome.
+@inline(always)
+fn is_free(len: u64) -> bool { len < 150 }
+
+@inline(always)
+fn is_mono(len: u64) -> bool { len > 150 && len <= 300 }
+
+/// The figures of a cell: where its cuts lie; its fragments without a nucleosome and with one; and the places where it has more than two
+/// fragments, which two copies of a genome cannot give. Nothing on chrM counts.
+@derive(Copy)
+struct CellPlaces { cuts: ZoneCuts = ZoneCuts {}, free: u64 = 0, mono: u64 = 0, crowded: u64 = 0 }
+
+fn CellPlaces.join(mut a: CellPlaces, b: CellPlaces) {
+	a.cuts.join(b.cuts)
+	a.free += b.free
+	a.mono += b.mono
+	a.crowded += b.crowded
+}
+
+/// The three farthest ends of a cell's fragments so far in bin `bin`, the farthest first.
+@derive(Copy)
+struct LastEnds { bin: u64 = NONE, a: u64 = 0, b: u64 = 0, c: u64 = 0 }
+
+/// Adds the fragment `[start, end)`, which begins at or after those before it. True if it is the third over its first base, and
+/// there were not three over the base before. Where one of three ends just at `start`, the place counts as the same.
+@inline
+fn LastEnds.add(mut x: LastEnds, start: u64, end: u64) -> bool {
+	let third = x.b > start && x.c < start
+	if end > x.a { x = LastEnds { bin: x.bin, a: end, b: x.a, c: x.b } }
+	else if end > x.b { x = LastEnds { bin: x.bin, a: x.a, b: end, c: x.b } }
+	else if end > x.c { x.c = end }
+	third
+}
+
+/// The genome divided wherever the numbers of a `ZoneCuts` change that a cut adds to. Zone `i` begins at `starts[i]` and
+/// goes on to the next. Nothing on chrM counts.
+struct Zones { starts: Vec<u64> = [], weights: Vec<ZoneCuts> = [] }
+
+/// Where a region begins or ends, which number of a `ZoneCuts` changes there, and what is added: 1, or NONE for -1.
+@derive(Copy, Eq, Ord)
+struct ZoneEdge { at: u64, which: u64, change: u64 }
+
+/// Adds both edges of the region `[from, to)`.
+fn put_zone(mut edges: Vec<ZoneEdge>, from: u64, to: u64, which: u64) {
+	edges.push(ZoneEdge { at: from, which, change: 1 })
+	edges.push(ZoneEdge { at: to, which, change: NONE })
+}
+
+/// The zones for these peaks and start sites. `mito` is the number of chrM, NONE if there is none.
+@overflow(wrap)
+fn Zones.of(lay: Layout, mito: u64, peaks: [Peak], sites: [u64]) -> Zones {
+	let edges: Vec<ZoneEdge> = [ZoneEdge { at: 0, which: 0, change: 0 }]
+	for i in 0..lay.lens.len() {
+		if i != mito { put_zone(mut edges, lay.starts[i] + ORIGIN, lay.starts[i] + ORIGIN + lay.lens[i], 0) }
+	}
+	for p in peaks { if lay.under(p.start).0 != mito { put_zone(mut edges, p.start, p.end, 1) } }
+	for x in sites {
+		let (seq, low) = lay.under(x)
+		let high = low + lay.lens[seq]
+		let parts: [(u64, u64, u64); 3] = [
+			(x - TSS_NEAR, x + TSS_NEAR + 1, 2),
+			(x - TSS_REACH, x - TSS_REACH + TSS_FLANK, 3),
+			(x + TSS_REACH + 1 - TSS_FLANK, x + TSS_REACH + 1, 3),
+		]
+		for (a, b, which) in parts {
+			let from = std.num.max(a, low)
+			let to = std.num.min(b, high)
+			if from < to { put_zone(mut edges, from, to, which) }
+		}
+	}
+	edges.sort_unstable()
+	let z = Zones {}
+	let sums: [u64; 4] = [0, 0, 0, 0]
+	for i in 0..edges.len() {
+		let at = edges[i].at
+		sums[edges[i].which] += edges[i].change
+		if i + 1 < edges.len() && edges[i + 1].at == at { continue }
+		z.starts.push(at)
+		z.weights.push(ZoneCuts { all: sums[0], in_peaks: sums[1], near_tss: sums[2], in_flanks: sums[3] })
+	}
+	z
+}
+
+/// The zone of `x`. The search begins at zone `p`, that of the cut before, and is binary only if `x` is far ahead.
+@inline
+@overflow(wrap)
+fn Zones.find(z: Zones, p: u64, x: u64) -> u64 { zone_of(z.starts, p, x) }
+
+/// The same for zones that begin at `starts`, the first at 0.
+@inline
+@overflow(wrap)
+fn zone_of(starts: [u64], p: u64, x: u64) -> u64 {
+	let q = p
+	while starts[q] > x { q -= 1 }
+	if q + 8 < starts.len() && starts[q + 8] <= x { return first_where(q + 9, starts.len(), { i => starts[i] > x }) - 1 }
+	while q + 1 < starts.len() && starts[q + 1] <= x { q += 1 }
+	q
+}
+
+/// Where the cuts of the library and of each cell's track lie; the library's cuts by distance from start sites, see
+/// `count_around_tss`, and in each kind of regions. `ends` is of use only while cells are counted.
+struct CutPlaces {
+	library: ZoneCuts = ZoneCuts {}, cells: Vec<CellPlaces>, ends: Vec<LastEnds>, around_tss: Vec<u64>, in_regions: Vec<u64>,
+}
+
+/// All zero, for so many tracks of cells, `reach` bases on both sides of start sites, and so many kinds of regions.
+fn CutPlaces.new(cells: u64, reach: u64, kinds: u64) -> CutPlaces {
+	CutPlaces {
+		cells: Vec.filled<CellPlaces>(cells, CellPlaces {}), ends: Vec.filled<LastEnds>(cells, LastEnds {}),
+		around_tss: Vec.filled<u64>(2 * reach, 0),
+		in_regions: Vec.filled<u64>(kinds, 0),
+	}
+}
+
+fn CutPlaces.join(mut a: CutPlaces, b: CutPlaces) {
+	a.library.join(b.library)
+	for i in 0..b.cells.len() {
+		let c = a.cells[i]
+		c.join(b.cells[i])
+		a.cells[i] = c
+	}
+	add_all(mut a.around_tss, b.around_tss)
+	add_all(mut a.in_regions, b.in_regions)
+}
+
+/// Counts the cuts of a bin by zone, around start sites and in regions.
+@overflow(wrap)
+fn CutCollector.count_library(mut m: CutCollector, c: Cuts, s: CutSettings, z: Zones, reach: u64, mut out: CutPlaces) {
+	for turn in 0..2u64 {
+		m.buffer.clear()
+		take_steps(if turn == 0 { c.starts } else { c.ends }, c.low, 0, NONE, mut m.buffer)
+		if m.buffer.len() == 0 { continue }
+		let p: u64 = 0
+		for x in m.buffer { p = z.find(p, x); out.library.join(z.weights[p]) }
+		count_around_tss(m.buffer, s.stranded_tss, reach, mut out.around_tss)
+		for k in 0..s.regions.len() {
+			let a = s.regions[k].after(m.buffer[0])
+			let n = s.regions[k].ends.len()
+			for x in m.buffer {
+				while a < n && s.regions[k].ends[a] <= x { a += 1 }
+				if a == n { break }
+				if s.regions[k].starts[a] <= x { out.in_regions[k] += 1 }
+			}
+		}
+	}
+}
+
+/// Counts the cuts and fragments of a bin for each cell with a track. Fragments of different bins are not seen to overlap; there are
+/// so few borders that this does not matter.
+@overflow(wrap)
+fn CutPlaces.count_cells(mut out: CutPlaces, c: Cuts, s: CutSettings, z: Zones, slots: BarcodeCounts) {
+	let (p, q) = (0u64, 0u64)
+	for i in 0..c.places.len() {
+		let at = slots.find(c.codes[i].to_u64())
+		if slots.keys[at] == NONE { continue }
+		let (up, down, one, two) = c.of_fragment(s, i)
+		let cell = out.cells[slots.counts[at]]
+		if one { p = z.find(p, up); cell.cuts.join(z.weights[p]) }
+		if two { q = z.find(q, down); cell.cuts.join(z.weights[q]) }
+		if one && two && z.weights[p].all > 0 {
+			let len = c.lens[i].to_u64()
+			if is_free(len) { cell.free += 1 } else if is_mono(len) { cell.mono += 1 }
+			let mine = out.ends[slots.counts[at]]
+			if mine.bin != c.bin >> SPLIT_BITS { mine = LastEnds { bin: c.bin >> SPLIT_BITS } }
+			if mine.add(c.places[i].to_u64(), c.places[i].to_u64() + len) { cell.crowded += 1 }
+			out.ends[slots.counts[at]] = mine
+		}
+		out.cells[slots.counts[at]] = cell
+	}
+}
+
+/// Counts sorted cuts by their distance from start sites, in the direction of the gene: item `reach` is the site itself, or on the
+/// minus strand, where the window is turned round, `reach - 1`.
+@overflow(wrap)
+fn count_around_tss(cuts: [u64], sites: [u64], reach: u64, mut around: Vec<u64>) {
+	let first = cuts[0]
+	let q = first_where(0, sites.len(), { i => site_place(sites[i]) + reach > first })
+	for x in cuts {
+		while q < sites.len() && site_place(sites[q]) + reach <= x { q += 1 }
+		let i = q
+		while i < sites.len() && site_place(sites[i]) < x + reach {
+			let at = site_place(sites[i])
+			around[if site_is_minus(sites[i]) { at + reach - 1 - x } else { x + reach - at }] += 1
+			i += 1
+		}
+	}
+}

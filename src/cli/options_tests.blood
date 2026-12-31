@@ -1,0 +1,448 @@
+/// Tests of the options: what each one sets, and what follows from them together.
+namespace bloodmap
+
+/// The options after one of them was taken.
+fn cli_set(n: str, v: str) -> Options needs { std.sys.Env, std.os.Libc, std.sys.Fs } fails { InputError } {
+	let o = Options.new()
+	o.set(n, v)?
+	o
+}
+
+/// The command line, cut at its spaces.
+fn cli_parse(line: str) -> Options needs { std.sys.Env, std.os.Libc, std.sys.Fs } fails { InputError } { Options.parse(line.split(" "))? }
+
+/// Options of a command with a folder for all outputs.
+fn cli_folder(command: u64, cells: bool) -> Options {
+	let o = Options.new()
+	o.command = command
+	o.folder = "d"
+	o.barcoded = cells
+	o
+}
+
+/// Options with one name for each file of fragments; empty for none.
+fn cli_named(names: [str]) -> Options {
+	let o = Options.new()
+	for i in 0..names.len() {
+		o.fragments.push("$i.bed")
+		o.file_names.push(names[i].clone())
+	}
+	o
+}
+
+test "without options there are the usual values" {
+	let o = Options.new()
+	assert [o.errors, o.max_insert, o.quality, o.min_len, o.bc_errors, o.threads] == [8, 2000, 30, 30, 1, 0]
+	assert [o.peak_extend, o.peak_gap, o.tile_size, o.genome_size, o.peak_most, o.cell_least] == [150, 100, 500, 0, 0, 0]
+	assert o.peak_p == 0.00001 && o.cell_rise == 0.0 && o.adapter == "auto"
+	assert o.shift == Shift {} && o.dedup && o.span1.plain() && o.span2.plain() && o.span_bc.plain()
+	assert !o.help && !o.version && !o.check && !o.force && !o.stranded && !o.summits && !o.replicated && !o.single && !o.barcoded
+}
+
+test "switches" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		assert cli_set("help", "")?.help && cli_set("version", "")?.version && cli_set("check-index", "")?.check
+		assert cli_set("force", "")?.force && cli_set("signal-stranded", "")?.stranded && cli_set("replicated-peaks", "")?.replicated
+		assert cli_set("call-summits", "")?.summits
+		assert !cli_set("keep-duplicates", "")?.dedup && cli_set("shift", "4,-5")?.shift.start == 4
+	}
+}
+
+test "options that name a file" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		assert cli_set("ref", "a")?.reference == "a" && cli_set("index", "a")?.index == "a"
+		assert cli_set("output", "a")?.output == "a" && cli_set("chr-order", "a")?.order == "a"
+		assert cli_set("barcode-translate", "a")?.translate == "a" && cli_set("call-peaks", "a")?.peaks == "a"
+		assert cli_set("group-counts", "a")?.group_counts == "a" && cli_set("report", "a")?.report == "a"
+		assert cli_set("cell-signal", "a")?.cell_signal == "a" && cli_set("group-signal", "a")?.group_signal == "a"
+		assert cli_set("cell-groups", "a")?.cell_groups == "a" && cli_set("qc", "a")?.qc == "a"
+		assert cli_set("cell-qc", "a")?.cell_qc == "a" && cli_set("tss", "a")?.tss == "a"
+		assert cli_set("use-peaks", "a")?.given == "a" && cli_set("exclude", "a,b")?.exclude == "a,b"
+	}
+}
+
+test "options that name a folder, with or without a slash behind it" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		for v in ["a", "a/"] {
+			assert cli_set("outdir", v)?.folder == "a" && cli_set("tile-matrix", v)?.tile_matrix == "a"
+			assert cli_set("gene-matrix", v)?.gene_matrix == "a" && cli_set("group-peaks", v)?.group_peaks == "a"
+			assert cli_set("peak-matrix", v)?.matrix_folder == "a"
+		}
+	}
+	assert folder_name("/") == "/" && folder_name("a/b/") == "a/b" && folder_name("") == ""
+}
+
+test "options that take lists of files add to them" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		let o = Options.new()
+		for v in ["a,b", "c"] {
+			for n in ["read1", "read2", "barcode", "barcode-whitelist", "fragments"] { o.set(n, "$n.$v")? }
+		}
+		assert o.reads1 == ["read1.a", "b", "read1.c"] && o.reads2 == ["read2.a", "b", "read2.c"]
+		assert o.cells == ["barcode.a", "b", "barcode.c"]
+		assert o.whitelist == ["barcode-whitelist.a", "b", "barcode-whitelist.c"]
+		assert o.fragments == ["fragments.a", "b", "fragments.c"] && o.file_names == ["", "", ""]
+	}
+}
+
+test "options with other values" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		assert cli_set("chemistry", "10x-atac")?.kit == "10x-atac" && cli_set("mito", "MT")?.mito == "MT"
+		assert cli_set("shift", "1,2")?.shift.end == 2 && cli_set("genome-size", "ce")?.genome_size == 100286401
+		assert cli_set("min-cell-tss", "4.5")?.cell_rise == 4.5 && cli_set("peak-pvalue", "0.01")?.peak_p == 0.01
+		assert cli_set("adapter", "auto")?.adapter == "auto" && cli_set("adapter", "none")?.adapter == ""
+		assert cli_set("adapter", "ACGTACGT")?.adapter == "ACGTACGT"
+		assert cli_set("regions", "p=f")?.regions == [("p", "f")]
+		let x = cli_set("read-format", "r1:5:-1,r2:0:9,bc:1:2")?
+		assert (x.span1.from[0], x.span2.to[0], x.span_bc.from[0], x.span_bc.to[0]) == (5, 9, 1, 2)
+		assert cli_said(try cli_set("nothing", "a")) == "unknown option --nothing; see --help"
+	}
+}
+
+test "options with whole numbers, and their limits" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		for (n, low, high) in [
+			("bc-error-threshold", 0u64, 1u64), ("num-threads", 1, 256), ("error-threshold", 0, 15), ("max-insert-size", 1, 60000),
+			("MAPQ-threshold", 0, 60), ("min-read-length", 1, 65535), ("tile-size", 50, 1000000), ("min-cell-fragments", 1, 4000000000),
+			("max-peaks", 1, 1000000000), ("peak-extend", 1, 5000), ("peak-merge-max-length", 0, 50000),
+		] {
+			for v in [low, high] {
+				let o = cli_set(n, "$v")?
+				let got = match n {
+					"bc-error-threshold" => o.bc_errors, "num-threads" => o.threads, "error-threshold" => o.errors,
+					"max-insert-size" => o.max_insert, "MAPQ-threshold" => o.quality, "min-read-length" => o.min_len,
+					"tile-size" => o.tile_size, "min-cell-fragments" => o.cell_least, "max-peaks" => o.peak_most,
+					"peak-extend" => o.peak_extend, _ => o.peak_gap,
+				}
+				assert got == v
+			}
+			assert cli_said(try cli_set(n, "${high + 1}")) == "--$n must lie between $low and $high"
+			if low > 0 { assert cli_said(try cli_set(n, "${low - 1}")) == "--$n must lie between $low and $high" }
+		}
+	}
+}
+
+test "options with fractions have limits" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		assert cli_set("min-cell-tss", "1000")?.cell_rise == 1000.0
+		assert cli_said(try cli_set("min-cell-tss", "1001")) == "--min-cell-tss must lie between 0 and 1000"
+		assert cli_said(try cli_set("peak-pvalue", "0.2")) == "--peak-pvalue must lie between 1e-300 and 0.1"
+		assert cli_said(try cli_set("peak-pvalue", "0")) == "--peak-pvalue must lie between 1e-300 and 0.1"
+	}
+}
+
+test "every option of the table is known" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		for c in CHOICES {
+			let v = match c.value {
+				"INT" => if c.name == "tile-size" { "50" } else { "1" },
+				"FLOAT" => "0.1", "SIZE" => "hs", "STR" => "bc:0:1", "SEQ" => "none", "A,B" => "4,-5", "NAME=FILE,..." => "a=b", _ => "x",
+			}
+			let _ = cli_set(c.name, v)?
+		}
+	}
+}
+
+test "what the outputs need" {
+	let none = Options.new()
+	assert !none.calling() && !none.counting() && !none.scoring() && !none.drawing() && !none.marking()
+	assert !none.per_cell() && !none.per_group() && !none.with_cells()
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		for (n, v, calling, counting, scoring, drawing, per_cell, per_group) in [
+			("call-peaks", "a", true, false, false, false, false, false),
+			("signal", "a.fw", false, false, false, true, false, false),
+			("signal", "a.bw", false, false, false, true, false, false),
+			("peak-matrix", "a.fw", true, true, false, false, true, false),
+			("peak-matrix", "a", true, true, false, false, true, false),
+			("gene-matrix", "a", false, false, false, false, true, false),
+			("tile-matrix", "a", false, false, false, false, true, false),
+			("cell-signal", "a", false, false, false, false, true, false),
+			("group-signal", "a", false, false, false, false, false, true),
+			("group-peaks", "a", true, false, false, false, false, true),
+			("group-counts", "a", true, false, false, false, false, true),
+			("qc", "a", true, false, true, false, false, false),
+			("cell-qc", "a", true, false, true, false, true, false),
+			("report", "a", true, false, true, false, false, false),
+		] {
+			let o = cli_set(n, v)?
+			assert (o.calling(), o.counting(), o.scoring()) == (calling, counting, scoring)
+			assert (o.drawing(), o.per_cell(), o.per_group()) == (drawing, per_cell, per_group)
+			assert o.with_cells() == (per_cell || per_group) && o.marking()
+			o.given = "own.bed"
+			assert o.calling() == (n == "call-peaks" || n == "group-peaks")
+		}
+		assert !cli_set("output", "a")?.marking()
+	}
+}
+
+test "a report on a library with barcodes is an output about cells" {
+	let o = Options.new()
+	o.report = "a"
+	assert !o.with_cells()
+	o.barcoded = true
+	assert o.with_cells()
+	o.report = ""
+	assert !o.with_cells()
+}
+
+test "the names of the commands" {
+	assert command_named("index")? == INDEX && command_named("map")? == MAP && command_named("peaks")? == PEAKS
+	assert command_text(INDEX) == "bloodmap index" && command_text(MAP) == "bloodmap map" && command_text(PEAKS) == "bloodmap peaks"
+	assert cli_said(try command_named("align")) == "unknown command 'align'; there are index, map, peaks and skill, see --help"
+	assert cli_said(try command_named("-o")) == "no command given; there are index, map, peaks and skill, see --help"
+}
+
+test "an option of another command is refused, and its own are named" {
+	let o = Options.new()
+	o.command = MAP
+	o.check_command("index")?
+	o.check_command("read1")?
+	assert cli_said(try o.check_command("ref")) == "--ref is an option of bloodmap index, not of bloodmap map"
+	o.command = INDEX
+	assert cli_said(try o.check_command("qc")) == "--qc is an option of bloodmap map and bloodmap peaks, not of bloodmap index"
+	o.command = PEAKS
+	assert cli_said(try o.check_command("output")) == "--output is an option of bloodmap index and bloodmap map, not of bloodmap peaks"
+}
+
+test "help and the version need nothing else" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		for x in ["-h", "--help", "-h align"] { assert cli_parse(x)?.help && cli_parse(x)?.command == 0 }
+		for x in ["-v", "--version"] { assert cli_parse(x)?.version && !cli_parse(x)?.help }
+		assert cli_parse("map -h")?.help && cli_parse("map -h")?.command == MAP && cli_parse("peaks -v")?.version
+	}
+}
+
+test "what each command cannot do without" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		for (line, says) in [
+			("index -o a", "building an index needs a reference (-r)"),
+			("index -r a", "no output file given (-o)"),
+			("index --check-index", "--check-index needs an index (-x)"),
+			("peaks -x a --qc b", "no fragment files given (--fragments)"),
+			("map -x a -1 b", "no output file given (-o)"),
+			("map -x a -r b", "--ref is an option of bloodmap index, not of bloodmap map"),
+			("map -x a -1 b -o c --chemistry x", "--chemistry needs barcode files (-b)"),
+			("map -x a -1 b -o c --shift 1", "--shift needs two numbers, such as 4,-5"),
+			("map -x a -1 b -o c --cell-groups d", "cannot read d"),
+			("map -x a -1 b --qc c --regions a=b --exclude", "option --exclude needs a value"),
+			("map -x a -1 b -o c --exclude d",
+				"--exclude does not change the fragments; it needs an output such as --signal or --call-peaks"),
+		] {
+			assert cli_said(try cli_parse(line)) == says
+		}
+		assert cli_parse("index -r a -o b")?.output == "b"
+		assert cli_parse("index --check-index -x a")?.check
+	}
+}
+
+test "threads are the CPUs of the process, at most 8, if no number is given" {
+	for (mask, n) in [("3", 2u64), ("ff", 8), ("ffff", 8), ("7f", 7)] {
+		provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+			std.sys.Fs.make_dir_all("/proc/self")?
+			std.sys.Fs.write("/proc/self/status", std.bytes.of_str("Cpus_allowed:\t$mask\n"))?
+			let o = cli_parse("map -x a -1 b -o c")?
+			assert o.threads == n && o.notes == ["using $n threads; -t sets another number"]
+			let own = cli_parse("map -x a -1 b -o c -t 9")?
+			assert own.threads == 9 && own.notes.len() == 0
+		}
+	}
+}
+
+test "reads are single without second ones, and fragments have barcodes with files of them" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		let o = cli_parse("map -t 1 -x a -1 b -o c")?
+		assert o.single && !o.barcoded && o.asked == ["num-threads", "index", "read1", "output"]
+		let p = cli_parse("map -t 1 -x a -1 b -2 c -b d -o e --chemistry 10x-multiome")?
+		assert !p.single && p.barcoded && p.kit_len == 16 && p.span_bc.from == [-16]
+	}
+}
+
+test "a line stands for standard output only as the name of an output" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		let o = cli_parse("map -t 1 -x - -1 - -o - --mito - --qc=-")?
+		assert (o.index.clone(), o.reads1[0].clone(), o.output.clone()) == ("-", "/dev/stdin", "/dev/stdout")
+		assert o.mito == "-" && o.qc == "/dev/stdout"
+	}
+}
+
+test "nothing is shifted unless it is asked for" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		assert cli_parse("map -t 1 -x a -1 b --qc c")?.shift == Shift { start: 0, end: 0 }
+		assert cli_parse("map -t 1 -x a -1 b --qc c --shift 4,-5")?.shift == Shift { start: 4, end: NONE - 4 }
+		assert cli_parse("map -t 1 -x a -1 b -o c --shift -3,7")?.shift == Shift { start: NONE - 2, end: 7 }
+	}
+}
+
+test "a shift is two numbers up to 1000 with or without signs" {
+	for (v, start, end) in [("+4,-5", 4u64, NONE - 4), ("-1000,1000", NONE - 999, 1000), ("0,-0", 0, 0)] {
+		assert shift_of(v)? == Shift { start, end }
+	}
+	for (v, says) in [
+		("4", "--shift needs two numbers, such as 4,-5"), ("1,2,3", "--shift needs two numbers, such as 4,-5"),
+		("4,", "--shift needs a whole number, not ''"), ("--4,1", "--shift needs a whole number, not '-4'"),
+		("1,1001", "--shift must lie between 0 and 1000"),
+	] { assert cli_said(try shift_of(v)) == says }
+}
+
+test "files of fragments can have the name of a sample" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		std.sys.Fs.write("x=y.bed", [])?
+		std.sys.Fs.write("p,q.bed", [])?
+		let o = cli_set("fragments", "a=1.bed,,b=2.bed,x=y.bed,d/c=3.bed,=4.bed")?
+		assert o.fragments == ["1.bed", "2.bed", "x=y.bed", "d/c=3.bed", "=4.bed"] && o.file_names == ["a", "b", "", "", ""]
+		assert cli_set("fragments", "p,q.bed")?.fragments == ["p,q.bed"]
+		assert cli_set("fragments", "a!=1.bed")?.file_names == ["a!"]
+		std.sys.Env.Test.set("HOME", "/me")
+		assert cli_set("fragments", "a=~/1.bed")?.fragments == ["/me/1.bed"]
+		assert cli_said(try cli_set("fragments", "a=")) == "--fragments: no file after a="
+		for name in ["a b", "a\"", "a\\", "a\t"] {
+			assert cli_said(try cli_set("fragments", "$name=1.bed"))
+				== "--fragments: the name '$name' must not hold spaces, quotes or backslashes"
+		}
+	}
+}
+
+test "files of one name are one sample" {
+	let o = cli_named(["a", "b", "a", "c"])
+	o.name_samples()?
+	assert o.samples == ["a", "b", "c"] && o.sources == [0, 1, 0, 2]
+}
+
+test "files without names are one library, or with --replicated-peaks a sample each" {
+	let o = cli_named(["", ""])
+	o.name_samples()?
+	assert o.samples.len() == 0 && o.sources.len() == 0
+	o.replicated = true
+	o.name_samples()?
+	assert o.samples == ["0.bed", "1.bed"] && o.sources == [0, 1]
+	let one = cli_named([""])
+	one.replicated = true
+	one.name_samples()?
+	assert one.samples == ["0.bed"]
+	for names in [["a", ""], ["", "a"]] {
+		let mixed = cli_named(names)
+		assert cli_said(try mixed.name_samples()) == "--fragments: give all files a name or none"
+	}
+}
+
+test "there are at most 16384 samples" {
+	let names: Vec<str> = []
+	for i in 0..MOST_SAMPLES { names.push("s$i") }
+	let o = cli_named(names)
+	o.name_samples()?
+	assert o.samples.len() == 16384
+	names.push("one more")
+	let more = cli_named(names)
+	assert cli_said(try more.name_samples()) == "--fragments: at most 16384 samples are possible"
+}
+
+test "the kind of a signal goes by its name" {
+	let o = Options.new()
+	o.name_signals("a.fw,b.bw")?
+	assert o.signal == "a.fw" && o.bigwig == "b.bw"
+	for x in ["c.bw", "c.bigwig", "c.bigWig"] {
+		o.name_signals(x)?
+		assert o.signal == "" && o.bigwig == x
+	}
+	o.name_signals("d")?
+	assert o.signal == "d" && o.bigwig == ""
+	for v in ["", "a.fw,", "a.fw,b.fw", "a,b", "a.bw,b.bigWig"] { assert cli_said(try o.name_signals(v)) == TWO_KINDS_OF_SIGNAL }
+}
+
+test "a matrix is a figwig file, or a folder by any other name" {
+	let o = Options.new()
+	o.name_matrices("a/,b.fw")?
+	assert o.matrix == "b.fw" && o.matrix_folder == "a"
+	for x in ["c.fw", "/dev/stdout", "/dev/null"] {
+		o.name_matrices(x)?
+		assert o.matrix == x && o.matrix_folder == ""
+	}
+	o.name_matrices("d")?
+	assert o.matrix == "" && o.matrix_folder == "d"
+	for v in ["", "a,", "a,b", "a.fw,b.fw"] { assert cli_said(try o.name_matrices(v)) == TWO_KINDS_OF_MATRIX }
+}
+
+test "regions have names of their own" {
+	let o = Options.new()
+	o.name_regions("a b=1.bed,c=2=3.bed")?
+	o.name_regions("d=4.bed")?
+	assert o.regions == [("a b", "1.bed"), ("c", "2=3.bed"), ("d", "4.bed")]
+	assert cli_said(try o.name_regions("e=5.bed,c=6.bed")) == "--regions: c is there twice"
+	for v in ["", "a", "=a", "a=", "x=1,"] {
+		assert cli_said(try o.name_regions(v)) == "--regions needs names and files, such as promoter=p.bed,enhancer=e.bed"
+	}
+	for v in ["\"=a", "\\=a", "a\t=a"] { assert cli_said(try o.name_regions(v)) == "--regions: a name must not hold quotes or backslashes" }
+}
+
+test "a folder of outputs without barcodes" {
+	let o = cli_folder(MAP, false)
+	o.name_outputs()
+	assert o.output == "d/fragments.bed.gz" && o.peaks == "d/peaks.narrowPeak" && o.signal == "d/signal.fw" && o.bigwig == ""
+	assert o.qc == "d/qc.json" && o.report == "d/report.html" && !o.per_cell() && !o.per_group()
+	let single = cli_folder(MAP, false)
+	single.single = true
+	single.name_outputs()
+	assert single.output == "d/reads.bed.gz"
+}
+
+test "a folder of outputs with barcodes, and genes if there is a file of them" {
+	for (tss, genes) in [("", ""), ("sites.bed", ""), ("genes.gtf", "d/gene_matrix")] {
+		let o = cli_folder(MAP, true)
+		o.tss = tss.clone()
+		o.name_outputs()
+		assert o.output == "d/fragments.tsv.gz" && o.cell_qc == "d/cells.tsv" && o.matrix_folder == "d/peak_matrix" && o.matrix == ""
+		assert o.gene_matrix == genes && !o.per_group()
+	}
+}
+
+test "a folder of outputs of samples or groups" {
+	for (samples, groups, what) in [(2u64, 0u64, "sample"), (0, 1, "group"), (2, 1, "group")] {
+		let o = cli_folder(PEAKS, false)
+		for i in 0..samples { o.samples.push("s$i") }
+		for i in 0..groups { o.cell_list.group_names.push("g$i") }
+		o.name_outputs()
+		assert o.output == "" && o.group_signal == "d/${what}_signal.fw"
+		assert o.group_peaks == "d/${what}_peaks" && o.group_counts == "d/${what}_counts.tsv"
+	}
+	let one = cli_folder(PEAKS, false)
+	one.samples.push("s")
+	one.name_outputs()
+	assert !one.per_group()
+}
+
+test "groups get no peaks of their own where peaks are given or replicated" {
+	for given in [true, false] {
+		let o = cli_folder(PEAKS, false)
+		o.samples = ["a", "b"]
+		if given { o.given = "own.bed" } else { o.replicated = true }
+		o.name_outputs()
+		assert o.group_peaks == "" && o.group_signal == "d/sample_signal.fw" && o.group_counts == "d/sample_counts.tsv"
+	}
+}
+
+test "an output with a name of its own keeps it in a folder of outputs" {
+	let o = Options {
+		output: "1", peaks: "2", bigwig: "3.bw", qc: "4", report: "5", group_signal: "6", group_peaks: "7", group_counts: "8",
+		cell_qc: "9", matrix: "10.fw", gene_matrix: "11", tss: "g.gtf", ..cli_folder(MAP, true)
+	}
+	o.cell_list.group_names.push("g")
+	o.name_outputs()
+	assert o.output == "1" && o.peaks == "2" && o.bigwig == "3.bw" && o.signal == "" && o.qc == "4" && o.report == "5"
+	assert o.group_signal == "6" && o.group_peaks == "7" && o.group_counts == "8" && o.cell_qc == "9"
+	assert o.matrix == "10.fw" && o.matrix_folder == "" && o.gene_matrix == "11"
+}
+
+test "fragments say themselves whether they have barcodes" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		std.sys.write_text("$at/cells.tsv", "chr1\t10\t90\tACGT\t1\n")?
+		std.sys.write_text("$at/bulk.bed", "chr1\t10\t90\n")?
+		std.sys.write_text("$at/groups.tsv", "ACGT\tB\n")?
+		assert cli_parse("peaks -t 1 -x a --fragments $at/cells.tsv --qc q")?.barcoded
+		assert !cli_parse("peaks -t 1 -x a --fragments $at/bulk.bed --qc q")?.barcoded
+		let o = cli_parse("peaks -t 1 -x a --fragments s=$at/cells.tsv --cell-groups $at/groups.tsv --outdir d")?
+		assert o.samples == ["s"] && o.cell_list.group_names == ["B"] && o.group_signal == "d/group_signal.fw" && o.cell_qc == "d/cells.tsv"
+	}
+}

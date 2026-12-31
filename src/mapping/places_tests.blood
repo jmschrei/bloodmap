@@ -1,0 +1,70 @@
+/// Tests of the places of mates and the fragments between them.
+namespace bloodmap
+
+test "places on one strand up to 8 bases apart are one locus" {
+	for strand in [0u64, 1] {
+		let u = 2000 + strand
+		for (v, same) in [(2000u64, true), (2016, true), (1984, true), (2034, false), (1966, false), (9000, false), (4, false)] {
+			assert same_locus(u, v + strand) == same
+			assert same_locus(v + strand, u) == same
+		}
+		assert !same_locus(u, 2001 - strand)
+	}
+}
+
+test "a place is that of the first base of the mate, which is its rightmost one on the reverse strand" {
+	assert place_from(700, 50, true) == 1400
+	assert place_from(700, 50, false) == 1499
+	assert start_of(1400, 50) == 700
+	assert start_of(1499, 50) == 700
+	assert start_of(1402, 50) == 701
+	assert start_of(place_from(700, 1, false), 1) == 700
+}
+
+test "a seed gives the place of its mate on either strand" {
+	let (start, len, p) = (5000u64, 100u64, 30u64)
+	assert place_of(start + p, p, true) == place_from(start, len, true)
+	assert place_of(start + len - p - SEED_K, p, false) == place_from(start, len, false)
+	for (strand, own) in [(0u64, 0u32), (1, 1), (0, 1), (1, 0)] {
+		let same = strand == own.to_u64()
+		assert place_of_single(1 | (strand << 2) | (5030 << 3), 60 | own) == place_of(5030, 30, same)
+	}
+}
+
+test "a fragment lies between the first bases of mates on opposite strands" {
+	let r = Rules { errors: 8, max_insert: 500, min_len: 30 }
+	let lay = Layout { starts: [1000], lens: [9000], names: [], page: [0] }
+	let (start, len, forward) = (0u64, 0u64, false)
+	assert fragment_between(r, lay, 2000 << 1, (2199 << 1) | 1, mut start, mut len, mut forward)
+	assert (start, len, forward) == (2000, 200, true)
+	assert fragment_between(r, lay, (2299 << 1) | 1, 2000 << 1, mut start, mut len, mut forward)
+	assert (start, len, forward) == (2000, 300, false)
+}
+
+test "no fragment lies between mates that do not go together" {
+	let r = Rules { errors: 8, max_insert: 500, min_len: 30 }
+	let lay = Layout { starts: [1000], lens: [9000], names: [], page: [0] }
+	let (start, len, forward) = (0u64, 0u64, false)
+	let at = 2000u64 << 1
+	for (n, fits) in [(29u64, false), (30, true), (500, true), (501, false)] {
+		assert fragment_between(r, lay, at, place_from(2000, n, false), mut start, mut len, mut forward) == fits
+		assert fragment_between(r, lay, place_from(2000, n, false), at, mut start, mut len, mut forward) == fits
+	}
+	assert !fragment_between(r, lay, at, (1900 << 1) | 1, mut start, mut len, mut forward)
+	assert !fragment_between(r, lay, at, 2100 << 1, mut start, mut len, mut forward)
+	assert !fragment_between(r, lay, (2100 << 1) | 1, at | 1, mut start, mut len, mut forward)
+	assert !fragment_between(r, lay, 0, (100 << 1) | 1, mut start, mut len, mut forward)
+	let open = Rules { errors: 8, max_insert: 500, min_len: 0 }
+	assert !fragment_between(open, lay, 1, 1020 << 1, mut start, mut len, mut forward)
+	assert !fragment_between(open, lay, 1020 << 1, 0, mut start, mut len, mut forward)
+}
+
+test "a fragment lies inside its sequence" {
+	let r = Rules { errors: 8, max_insert: 500, min_len: 30 }
+	let lay = Layout { starts: [1000], lens: [9000], names: [], page: [0] }
+	let (start, len, forward) = (0u64, 0u64, false)
+	assert fragment_between(r, lay, 1000 << 1, (1107 << 1) | 1, mut start, mut len, mut forward)
+	assert !fragment_between(r, lay, 999 << 1, (1107 << 1) | 1, mut start, mut len, mut forward)
+	assert fragment_between(r, lay, 9800 << 1, (9999 << 1) | 1, mut start, mut len, mut forward)
+	assert !fragment_between(r, lay, 9800 << 1, (10000 << 1) | 1, mut start, mut len, mut forward)
+}

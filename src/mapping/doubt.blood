@@ -1,0 +1,66 @@
+/// How much speaks against the place of a pair or a single read, in points.
+///
+/// The points are the weights of a logistic regression, times 8, for the chance that such a place is wrong. It was fitted on simulated
+/// pairs of 32 to 250 bases of five genomes, with errors, variants and gaps. No signal is a length: what counts is the errors for the
+/// bases compared, and what the seeds say.
+namespace bloodmap
+
+/// The errors of a mate if its gap is one of them.
+@inline
+@overflow(wrap)
+fn events(errors: u64, gap: u64) -> u64 { if gap == 0 { errors } else { errors + 1 - gap } }
+
+/// Points by errors in 150 bases.
+const POINTS_RATE: [u8; 16] = [0, 13, 15, 23, 30, 35, 40, 46, 50, 55, 59, 63, 67, 70, 72, 76]
+
+/// Points by errors of both mates, a gap being one.
+const POINTS_ERRORS: [u8; 13] = [27, 24, 19, 13, 10, 6, 4, 2, 1, 1, 0, 0, 0]
+
+/// Points by bases of the longer gap.
+const POINTS_GAP: [u8; 9] = [7, 13, 11, 12, 10, 8, 5, 1, 0]
+
+/// Points by errors by which the second-best place is worse; the last is for none.
+const POINTS_MARGIN: [u8; 10] = [7, 18, 15, 9, 8, 4, 4, 1, 0, 2]
+
+/// Points by seeds that have a place there, for no errors, fewer than one in 75 bases, and more.
+const POINTS_AGREE: [[u8; 11]; 3] = [
+	[20, 26, 16, 11, 14, 7, 7, 2, 0, 0, 2],
+	[17, 20, 16, 13, 9, 6, 5, 5, 7, 8, 13],
+	[23, 29, 24, 21, 18, 16, 16, 16, 17, 21, 26],
+]
+
+/// Points by seeds that have only others.
+const POINTS_AGAINST: [u8; 6] = [0, 9, 13, 14, 15, 17]
+
+/// Points by seeds that have too many to list.
+const POINTS_UNLISTED: [u8; 7] = [0, 7, 11, 14, 17, 19, 25]
+
+/// Points by the logarithm of the places of the seed with the fewest, for the mate with more.
+const POINTS_COMMON: [u8; 11] = [12, 0, 8, 9, 10, 12, 12, 14, 15, 17, 21]
+
+/// Points by how the place was found: from lists, or by a search beside the other mate.
+const POINTS_SEARCHED: [u8; 2] = [3, 0]
+
+/// Fewest points with which a place counts as ambiguous: a chance of about 7% that it is wrong.
+const DOUBTFUL: u64 = 100
+
+/// The entry of `points` for `x`, or the last one.
+@inline
+fn points_of(points: [u8], x: u64) -> u64 { points[std.num.min(x, points.len() - 1)].to_u64() }
+
+/// The points against a place where `bases` were compared, with `errors` errors, a gap being one, and with what the seeds of both
+/// mates say; a single read has none for the second.
+@overflow(wrap)
+fn doubt_points(bases: u64, errors: u64, gap: u64, margin: u64, one: Votes, two: Votes, searched: bool) -> u64 {
+	let common = std.num.max(one.fewest, two.fewest)
+	let rate = 150 * errors / bases
+	points_of(POINTS_RATE, rate) +
+		points_of(POINTS_ERRORS, errors) +
+		points_of(POINTS_GAP, gap) +
+		points_of(POINTS_MARGIN, margin) +
+		points_of(POINTS_AGREE[std.num.min(rate, 2)], one.agree + two.agree) +
+		points_of(POINTS_AGAINST, one.against + two.against) +
+		points_of(POINTS_UNLISTED, one.unlisted + two.unlisted) +
+		points_of(POINTS_COMMON, 64 - common.leading_zeros()) +
+		points_of(POINTS_SEARCHED, if searched { 1 } else { 0 })
+}

@@ -1,0 +1,171 @@
+/// The forms in which reads and pieces of the reference are compared.
+///
+/// Base codes are one byte per base: A 0, C 1, G 2, T 3, and 4 for anything else, which is called ambiguous. Bit planes
+/// hold the low bits of the codes in one row of bits, the high bits in a second and the ambiguous bases, whose other
+/// bits are 0, in a third, so that one word operation compares 64 bases.
+namespace bloodmap
+
+/// Words per plane. The lengths of arrays have to repeat the number.
+const PLANE: u64 = 4
+
+/// Bases of a read that are used; the length of a longer one is still known.
+const KEPT_BASES: u64 = 255
+
+/// Clears the bit that tells a lower-case letter from its capital.
+const CAPITAL: u8 = 223
+
+/// 64 bits of a plane starting at bit `at`; bits past the plane are 0.
+@inline(always)
+@overflow(wrap)
+fn bits_at(p: [u64; 4], at: u64) -> u64 {
+	let w = at >> 6
+	let s = at & 63
+	let x: u64 = if w < PLANE { p[w] >> s } else { 0 }
+	let y: u64 = if w + 1 < PLANE { (p[w + 1] << 1) << (63 - s) } else { 0 }
+	x | y
+}
+
+/// Puts a zero above each of the low 32 bits.
+@inline(always)
+@overflow(wrap)
+fn widen(v: u64) -> u64 {
+	let x = v & 0xFFFFFFFF
+	x = (x | (x << 16)) & 0x0000FFFF0000FFFF
+	x = (x | (x << 8)) & 0x00FF00FF00FF00FF
+	x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0F
+	x = (x | (x << 2)) & 0x3333333333333333
+	(x | (x << 1)) & 0x5555555555555555
+}
+
+/// A read of up to 256 bases as bit planes, with its length.
+@derive(Copy)
+struct ReadPlanes { a: [u64; 4], b: [u64; 4], n: [u64; 4], len: u64 }
+
+/// The bits of 32 letters: low and high code bit, and which of them are A, C, G or T.
+@inline(always)
+@overflow(wrap)
+fn letter_bits(d: [u8], at: u64) -> (u64, u64, u64) {
+	let letter = std.simd.u8x32.from_array([
+		255, 65, 255, 67, 84, 255, 255, 71, 255, 255, 255, 255, 255, 255, 255, 255,
+		255, 65, 255, 67, 84, 255, 255, 71, 255, 255, 255, 255, 255, 255, 255, 255,
+	])
+	let two = std.simd.u8x32.splat(2)
+	let four = std.simd.u8x32.splat(4)
+	let v = std.simd.u8x32.load(d, at) & std.simd.u8x32.splat(CAPITAL)
+	let ok = (v == std.simd.u8x32.swizzle(letter, v & std.simd.u8x32.splat(15))).bitmask().to_u64()
+	let h = ((v & four) == four).bitmask().to_u64()
+	(((v & two) == two).bitmask().to_u64() ^ h, h, ok)
+}
+
+/// The planes of the `len` letters at `src`, at most 256. The buffer must have 32 spare bytes past them.
+@inline
+@overflow(wrap)
+fn text_planes(d: [u8], src: u64, len: u64) -> ReadPlanes {
+	let p = ReadPlanes { a: [0; 4], b: [0; 4], n: [0; 4], len }
+	let at: u64 = 0
+	while at < len {
+		let (l, h, ok) = letter_bits(d, src + at)
+		let keep: u64 = if len - at < 32 { (1u64 << (len - at)) - 1 } else { 4294967295 }
+		let w = (at >> 6) & 3
+		let s = at & 32
+		p.a[w] = p.a[w] | ((l & ok & keep) << s)
+		p.b[w] = p.b[w] | ((h & ok & keep) << s)
+		p.n[w] = p.n[w] | ((~ok & keep) << s)
+		at += 32
+	}
+	p
+}
+
+/// Bases of G in a row that are taken for signal that ran out, as sequencers with two dyes read it, rather than for the genome.
+const G_RUN: u64 = 8
+
+/// The bases before a tail of G, of a read of `len` bases in planes `a` and `b`. The tail may have other bases between its runs,
+/// and one or a few behind the last.
+@inline
+@overflow(wrap)
+fn length_before_g(a: [u64; 4], b: [u64; 4], len: u64) -> u64 {
+	let kept = len
+	let at = len
+	let first = true
+	let inside = false
+	while at >= G_RUN || (inside && at > 0) {
+		let other = if at >= 64 { bits_at(a, at - 64) | ~bits_at(b, at - 64) } else { (a[0] | ~b[0]) << (64 - at) }
+		let run = std.num.min(other.leading_zeros(), at)
+		if run < G_RUN && !inside && !(first && run < 2) { break }
+		if run >= G_RUN || inside { kept = at - run }
+		inside = run == 64
+		at -= std.num.min(run + (if run == 64 { 0 } else { 1 }), at)
+		first = false
+	}
+	kept
+}
+
+/// Cuts a tail of G off a read.
+@inline
+@overflow(wrap)
+fn ReadPlanes.cut_g_tail(mut x: ReadPlanes) {
+	let kept = length_before_g(x.a, x.b, x.len)
+	if kept == x.len { return }
+	x.len = kept
+	for w in 0..PLANE {
+		let own = if kept >= 64 * (w + 1) { NONE } else if kept <= 64 * w { 0 } else { (1u64 << (kept & 63).to_u32()) - 1 }
+		x.a[w] = x.a[w] & own
+		x.b[w] = x.b[w] & own
+		x.n[w] = x.n[w] & own
+	}
+}
+
+/// The first of `SEED_SPAN` bases without an ambiguous one, as near behind `off` as there are, or else before it; NONE if the read
+/// has none. `n` is the plane of the read's ambiguous bases.
+@inline
+@overflow(wrap)
+fn clear_span(n: [u64; 4], len: u64, off: u64) -> u64 {
+	let bits = (1u64 << SEED_SPAN.to_u32()) - 1
+	let at = off
+	while at + SEED_SPAN <= len {
+		let bad = bits_at(n, at) & bits
+		if bad == 0 { return at }
+		at += 64 - bad.leading_zeros()
+	}
+	at = off
+	loop {
+		let bad = bits_at(n, at) & bits
+		if bad == 0 { return at }
+		let back = SEED_SPAN - bad.trailing_zeros()
+		if back > at { return NONE }
+		at -= back
+	}
+}
+
+/// The reverse complement of a read.
+///
+/// Word j of the result is word words - 1 - j with its bits reversed. The unused bits of the last word then lie at the
+/// bottom of the first, so everything is shifted down by their number.
+@inline
+@overflow(wrap)
+fn ReadPlanes.flip(p: ReadPlanes) -> ReadPlanes {
+	let q = ReadPlanes { a: [0; 4], b: [0; 4], n: [0; 4], len: p.len }
+	let words = (p.len + 63) >> 6
+	let s = (words << 6) - p.len
+	let (a0, b0, n0) = (0u64, 0u64, 0u64)
+	for j in 0..words {
+		let w = words - 1 - j
+		let n = p.n[w].reverse_bits()
+		let a = (~(p.a[w] | p.n[w])).reverse_bits()
+		let b = (~(p.b[w] | p.n[w])).reverse_bits()
+		if j > 0 {
+			q.a[j - 1] = (a0 >> s) | ((a << 1) << (63 - s))
+			q.b[j - 1] = (b0 >> s) | ((b << 1) << (63 - s))
+			q.n[j - 1] = (n0 >> s) | ((n << 1) << (63 - s))
+		}
+		a0 = a
+		b0 = b
+		n0 = n
+	}
+	if words > 0 {
+		q.a[words - 1] = a0 >> s
+		q.b[words - 1] = b0 >> s
+		q.n[words - 1] = n0 >> s
+	}
+	q
+}

@@ -1,0 +1,179 @@
+/// Peaks that replicates agree on, from the fragment files of earlier runs.
+///
+/// As in ENCODE's pipeline for ATAC-seq, peaks are called on the fragments of all replicates together, and one is kept if half of it, or
+/// half of the other, overlaps with a peak of each of two parts: two replicates, or random halves of all fragments.
+namespace bloodmap
+
+/// A replicate: its fragments sorted by place, on the axis of all sequences.
+struct Replicate { starts: Vec<u64> = [], lens: Vec<u16> = [] }
+
+/// Which half of the fragments to use.
+@derive(Copy, Eq)
+enum Half { Both, First, Second }
+
+/// The half that fragment `i` is in, at random but always the same.
+@inline
+fn half_of(i: u64) -> Half { if (mix(mix(i + 1)) >> 40) & 1 == 0 { Half.First } else { Half.Second } }
+
+/// The fragments of each replicate from the bins of all, in the order of the genome.
+fn split_replicates(bins: [Cuts], tracks: CellTracks, threads: u64) -> Vec<Replicate> needs { std.tasks.Tasks } {
+	let n = tracks.names.len()
+	let parts = std.tasks.for_n_bounded(bins.len(), threads) { i =>
+		let mine: Vec<Replicate> = []
+		for _k in 0..n { mine.push(Replicate {}) }
+		for j in 0..bins[i].places.len() {
+			let k = tracks.slots.counts[tracks.slots.find(bins[i].codes[j].to_u64())]
+			mine[k].starts.push(bins[i].places[j].to_u64())
+			mine[k].lens.push(bins[i].lens[j])
+		}
+		mine
+	}
+	let out: Vec<Replicate> = []
+	for _k in 0..n { out.push(Replicate {}) }
+	for x in parts { for k in 0..n { out[k].starts.append_copy(x[k].starts); out[k].lens.append_copy(x[k].lens) } }
+	out
+}
+
+/// Takes the cuts of a bin of `1 << 20` bases from the chosen replicates.
+@overflow(wrap)
+fn Worker.cut_replicates(mut k: Worker, all: [Replicate], chosen: [u64], half: Half, bin: u64, s: CutSettings, lay: Layout) {
+	for c in chosen {
+		let starts = all[c].starts.view_of()
+		let i = first_where(0, starts.len(), { j => starts[j] >= bin << 20 })
+		while i < starts.len() && starts[i] >> 20 == bin {
+			if half == Half.Both || half_of(i) == half {
+				let seq = lay.page[starts[i] / PAD].to_u64()
+				k.cuts.add_fragment(s, seq, pack_record(starts[i], all[c].lens[i].to_u64(), 0, true), 0, 1)
+			}
+			i += 1
+		}
+	}
+	if chosen.len() > 1 { k.cuts.starts.sort_u64() }
+	k.close_cuts(BinPart.whole(bin).key())
+}
+
+/// The peaks of the chosen replicates, all of them or a half. The search for peaks leaves cuts in the buffers, which are emptied first.
+fn call_replicates(
+	mut outs: Outputs, o: Options, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, all: [Replicate], chosen: [u64], half: Half,
+) -> (PeakTest, Vec<Peak>) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let next = std.sync.Atomic.new<u64>(0)
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		ws[0].cuts.mito_cuts = 0
+		ws[0].cuts.starts.clear()
+		ws[0].cuts.ends.clear()
+		let bin: u64 = 0
+		while ws[0].claim(next, EVEN, mut bin) { ws[0].cut_replicates(all, chosen, half, bin, s, lay) }
+	})
+	let bins = take_bins(mut workers)
+	let t = PeakTest.of(o, peak_cuts(workers, bins), lay)
+	let hills = scan_genome(mut outs, o, true, s, t, mut workers, lay, bins)?
+	let lines = pick_lines(o, t, mut workers, lay, bins, move hills)?
+	(move t, move lines)
+}
+
+/// For each peak whether half of it, or half of the other, overlaps with one of `others`. Both are sorted; lines of one peak follow
+/// one another, and peaks do not overlap otherwise.
+@overflow(wrap)
+fn mark_shared(peaks: [Peak], others: [Peak]) -> Vec<bool> {
+	let out: Vec<bool> = []
+	let first: u64 = 0
+	for p in peaks {
+		while first < others.len() && others[first].end <= p.start { first += 1 }
+		let found = false
+		let i = first
+		while i < others.len() && others[i].start < p.end {
+			let both = std.num.min(p.end, others[i].end) - std.num.max(p.start, others[i].start)
+			if 2 * both >= p.end - p.start || 2 * both >= others[i].end - others[i].start { found = true }
+			i += 1
+		}
+		out.push(found)
+	}
+	out
+}
+
+/// The peaks that both `a` and `b` have.
+fn shared_peaks(peaks: [Peak], a: [Peak], b: [Peak]) -> Vec<Peak> {
+	let (in_a, in_b) = (mark_shared(peaks, a), mark_shared(peaks, b))
+	let out: Vec<Peak> = []
+	for i in 0..peaks.len() { if in_a[i] && in_b[i] { out.push(peaks[i].clone()) } }
+	out
+}
+
+/// The larger of two numbers over the smaller.
+fn fold(a: u64, b: u64) -> f64 { std.num.max(a, b).to_f64() / std.num.max(std.num.min(a, b), 1).to_f64() }
+
+/// Ratios of peak numbers up to this one are fine for ENCODE.
+const FAIR_FOLD: f64 = 2.0
+
+/// Finds the peaks that the replicates agree on and writes them as --call-peaks. Returns them, to count in, and for --qc how many
+/// there are of each kind.
+fn compare_replicates(
+	mut outs: Outputs, o_all: Options, marks: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], tracks: CellTracks,
+) -> (Vec<Peak>, str) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let all = split_replicates(bins, tracks, workers.len())
+	let o = o_all.clone()
+	o.signal = ""
+	o.bigwig = ""
+	let s = marks.clone()
+	s.cells = false
+	s.quality = false
+	s.long = false
+	let n = all.len()
+	let every: Vec<u64> = []
+	for i in 0..n { every.push(i) }
+
+	let (limits, pooled) = call_replicates(mut outs, o, s, mut workers, lay, all, every, Half.Both)?
+	let first = call_replicates(mut outs, o, s, mut workers, lay, all, every, Half.First)?.1
+	let second = call_replicates(mut outs, o, s, mut workers, lay, all, every, Half.Second)?.1
+	let in_halves = shared_peaks(pooled, first, second)
+
+	let own: Vec<Vec<Peak>> = []
+	let steady: Vec<u64> = []
+	let rows = ""
+	for i in 0..n {
+		let peaks = if n == 1 { pooled.clone() } else { call_replicates(mut outs, o, s, mut workers, lay, all, [i], Half.Both)?.1 }
+		let same = if n == 1 { in_halves.len() } else {
+			let a = call_replicates(mut outs, o, s, mut workers, lay, all, [i], Half.First)?.1
+			let b = call_replicates(mut outs, o, s, mut workers, lay, all, [i], Half.Second)?.1
+			shared_peaks(peaks, a, b).len()
+		}
+		std.sys.Stdio.eprintln("${tracks.names[i]}: ${all[i].starts.len()} fragments, ${peaks.len()} peaks, $same in both halves.")
+		rows.push("${if i > 0 { "," } else { "" }}\n\t\t\t{\"name\": ${json_text(std.bytes.of_str(tracks.names[i]))}, ")
+		rows.push("\"fragments\": ${all[i].starts.len()}, \"peaks\": ${peaks.len()}, \"peaks_in_both_halves\": $same}")
+		own.push(move peaks)
+		steady.push(same)
+	}
+
+	let in_two: Vec<Peak> = []
+	for i in 0..n {
+		for j in i + 1..n {
+			let x = shared_peaks(pooled, own[i], own[j])
+			if x.len() > in_two.len() { in_two = move x }
+		}
+	}
+	let replicated = in_two.len() >= in_halves.len() && n > 1
+	let j = JsonObject {}
+	j.put("samples", "[$rows\n\t]")
+	j.put_count("pooled_peaks", pooled.len())
+	j.put("peaks_in_two_replicates", json_if(n > 1, "${in_two.len()}"))
+	j.put_count("peaks_in_pooled_halves", in_halves.len())
+	j.put("written", quoted(if replicated { "peaks_in_two_replicates" } else { "peaks_in_pooled_halves" }))
+	let (rescue, most, least) = (fold(in_two.len(), in_halves.len()), 0u64, NONE)
+	for x in steady { most = std.num.max(most, x); least = std.num.min(least, x) }
+	let consistency = fold(most, least)
+	j.put("rescue_ratio", json_if(n > 1, decimal(rescue, 4)))
+	j.put("self_consistency_ratio", json_if(n > 1, decimal(consistency, 4)))
+	let verdict = if rescue <= FAIR_FOLD && consistency <= FAIR_FOLD { "pass" }
+		else if rescue <= FAIR_FOLD || consistency <= FAIR_FOLD { "borderline" } else { "fail" }
+	let text = JsonObject.finish(move j, "reproducibility", json_if(n > 1, quoted(verdict)))
+
+	let what = if replicated { "two replicates have" } else { "both halves of the pooled fragments have" }
+	let count = if replicated { in_two.len() } else { in_halves.len() }
+	std.sys.Stdio.eprintln("Of ${pooled.len()} pooled peaks, ${in_two.len()} are in two replicates and ${in_halves.len()} in both halves.")
+	std.sys.Stdio.eprintln("Kept the $count that $what.")
+	let lines = limits.scored(if replicated { in_two } else { in_halves })
+	if o.peaks.len() > 0 { write_peaks(mut outs, o.peaks, lines, lay)? }
+	let kept: Vec<Peak> = []
+	for x in highest_summits(lines) { kept.push(x.peak.clone()) }
+	(move kept, text)
+}

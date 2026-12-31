@@ -1,0 +1,250 @@
+/// Tests of the search for summits, which has to do what MACS3 does.
+namespace bloodmap
+
+fn cells_finder_of(depth: [i64]) -> SummitFinder { SummitFinder { depth: depth.to_vec() } }
+
+test "the depth is mirrored below the first base and above the last" {
+	let r = cells_finder_of([5, 7, 4, 9, 6])
+	assert r.at(0) == 5 && r.at(4) == 6
+	assert r.at(0 - 1) == 3 && r.at(0 - 2) == 4 && r.at(0 - 4) == 4
+	assert r.at(5) == 9 && r.at(6) == 8 && r.at(8) == 7
+}
+
+test "maxima are where the slope of a second-order fit falls to 0 or below" (seed: u64) {
+	let state = seed + 200
+	let depth: Vec<i64> = []
+	let x: i64 = 40
+	for _i in 0..300u64 {
+		x = std.num.max(x + cells_draw(mut state, 5).to_i64() - 2, 0)
+		depth.push(x)
+	}
+	let r = cells_finder_of(depth)
+	let half = 1 + 5 * seed
+	r.find_maxima(half, 10, 250)
+	let slopes: Vec<i64> = []
+	for i in 0..300i64 {
+		let sum: i64 = 0
+		for k in 1..half.to_i64() + 1 {
+			let before = if i - k >= 0 { depth[(i - k).to_u64()] } else { depth[0] - (depth[(k - i).to_u64()] - depth[0]).abs() }
+			let after = if i + k < 300 { depth[(i + k).to_u64()] }
+				else { depth[299] + (depth[(598 - i - k).to_u64()] - depth[299]).abs() }
+			sum += k * (after - before)
+		}
+		slopes.push(sum)
+	}
+	let want: Vec<u64> = []
+	for i in 10..261u64 {
+		let (a, b) = (slopes[i], slopes[i + 1])
+		if (a > 0 && b <= 0) || (a == 0 && b < 0) { want.push(i) }
+	}
+	assert want.len() > 0
+	assert r.maxima == want
+}
+
+test "a peak that is not longer than half the window has no maximum" {
+	let r = cells_finder_of([1, 2, 3, 2, 1])
+	r.maxima.push(7)
+	r.find_maxima(5, 0, 5)
+	assert r.maxima.len() == 0
+	r.find_maxima(4, 0, 5)
+	assert r.maxima.len() > 0
+}
+
+test "the valley between two maxima is the first of their lowest bases" {
+	let r = cells_finder_of([9, 4, 2, 5, 2, 8, 3, 3, 9])
+	r.maxima = [0, 5, 8]
+	r.find_minima()
+	assert r.minima == [2, 6]
+	r.maxima = [5]
+	r.find_minima()
+	assert r.minima.len() == 0
+	r.maxima = []
+	r.find_minima()
+	assert r.minima.len() == 0
+}
+
+/// Three maxima with valleys of the depths `one` at base 100 and `two` at base 200. Around the middle maximum at base 120 the depth is 30
+/// and more with `kinds` different numbers, and falls to `after` at base `stop`; around the others, at 50 and 250, it is the same from
+/// 0 and 200 on.
+fn cells_three_hills(one: i64, two: i64, kinds: i64, stop: u64, after: i64) -> SummitFinder {
+	let r = cells_finder_of(Vec.filled<i64>(300, 0))
+	for i in 0..300u64 {
+		let at = i % 100
+		r.depth[i] = if at < stop { 30 + (at.to_i64() % kinds) } else { after }
+	}
+	r.depth[100] = one
+	r.depth[200] = two
+	r.maxima = [20, 120, 220]
+	r.minima = [100, 200]
+	r
+}
+
+fn cells_stands(move r: SummitFinder, q: u64) -> bool {
+	let x = move r
+	x.stands_out(q)
+}
+
+test "a maximum needs 50 bases that are higher than a valley by its root" {
+	assert cells_stands(cells_three_hills(16, 4, 9, 50, 19), 1)
+	assert !cells_stands(cells_three_hills(16, 4, 9, 49, 19), 1)
+	assert cells_stands(cells_three_hills(16, 4, 9, 49, 20), 1)
+}
+
+test "the higher of two valleys counts" {
+	assert !cells_stands(cells_three_hills(4, 16, 9, 49, 19), 1)
+	assert cells_stands(cells_three_hills(4, 16, 9, 49, 20), 1)
+	assert !cells_stands(cells_three_hills(4, 4, 9, 49, 5), 1)
+	assert cells_stands(cells_three_hills(4, 4, 9, 49, 6), 1)
+}
+
+test "the first maximum has to pass a bar that is raised twice" {
+	assert !cells_stands(cells_three_hills(16, 100, 9, 49, 24), 0)
+	assert cells_stands(cells_three_hills(16, 100, 9, 49, 25), 0)
+	assert cells_stands(cells_three_hills(16, 100, 9, 50, 24), 0)
+}
+
+test "the last maximum has a valley only before it" {
+	assert !cells_stands(cells_three_hills(100, 16, 9, 49, 19), 2)
+	assert cells_stands(cells_three_hills(100, 16, 9, 49, 20), 2)
+}
+
+test "a maximum needs six different depths, with that of its valley" {
+	assert cells_stands(cells_three_hills(16, 4, 5, 60, 0), 1)
+	assert !cells_stands(cells_three_hills(16, 4, 4, 60, 0), 1)
+}
+
+/// The pieces of hills like stairs, whose steps have `wide` bases and a depth of one more each, up to `tops`; between two hills the depth
+/// falls to 1. The highest step has `wide` bases.
+fn cells_stairs(from: u64, wide: u64, tops: [u64]) -> Vec<HillPiece> {
+	let out: Vec<HillPiece> = []
+	let at = from
+	for top in tops {
+		for i in 1..2 * top {
+			let depth = if i <= top { i } else { 2 * top - i }
+			out.push(HillPiece { from: at, to: at + wide, depth, local: 100 + out.len() })
+			at += wide
+		}
+	}
+	out
+}
+
+fn cells_split(begin: u64, start: u64, pieces: [HillPiece]) -> Vec<Peak> {
+	let t = PeakTest.new(1000, 1000000, 150, 10000, 100, 150, 0.00001)
+	let p = Peak { start, end: pieces[pieces.len() - 1].to, summit: 7, depth: 8, local: 9 }
+	let out: Vec<Peak> = [Peak { start: 1, end: 2, summit: 3 }]
+	let r = SummitFinder {}
+	t.split_peak(p, begin, pieces, mut r, mut out)
+	out
+}
+
+test "a peak with one hill has its summit in the middle of it" {
+	for start in [2000u64, 1010, 1009, 1003, 1000] {
+		let out = cells_split(1000, start, cells_stairs(start, 10, [20]))
+		assert out.len() == 2
+		assert out[0].start == 1
+		assert out[1].start == start && out[1].end == start + 390
+		assert out[1].summit == start + 194
+		assert out[1].depth == 20 && out[1].local == 119
+	}
+}
+
+test "a peak with two hills has two summits" {
+	let out = cells_split(0, 5000, cells_stairs(5000, 10, [30, 20]))
+	assert out.len() == 3
+	assert out[1].summit / 10 == 529 && out[1].depth == 30 && out[1].local == 129
+	assert out[2].summit / 10 == 578 && out[2].depth == 20 && out[2].local == 178
+	assert out[2].start == 5000 && out[2].end == 5980
+}
+
+test "a peak whose maxima do not stand out is kept as it is" {
+	let flat: Vec<HillPiece> = []
+	for i in 0..6u64 { flat.push(HillPiece { from: 5000 + 100 * i, to: 5100 + 100 * i, depth: 5 + i % 2, local: 3 }) }
+	let out = cells_split(0, 5000, flat)
+	assert out.len() == 2
+	assert out[1].start == 5000 && out[1].end == 5600 && out[1].summit == 7 && out[1].depth == 8 && out[1].local == 9
+}
+
+test "gaps between pieces have the depth 0" {
+	let pieces = cells_stairs(5000, 10, [8])
+	for x in cells_stairs(5250, 10, [8]) { pieces.push(x) }
+	let out = cells_split(0, 5000, pieces)
+	assert out.len() == 3
+	assert out[1].summit / 10 == 507 && out[2].summit / 10 == 532
+}
+
+test "a small hill beside a large one is no summit" {
+	let out = cells_split(0, 5000, cells_stairs(5000, 16, [20, 5]))
+	assert out.len() == 2
+	assert out[1].depth == 20
+}
+
+test "a deep gap parts a peak" {
+	let pieces: Vec<HillPiece> = []
+	for i in 0..20u64 { pieces.push(HillPiece { from: 5000 + 10 * i, to: 5010 + 10 * i, depth: i + 1, local: 3 }) }
+	for i in 0..20u64 { pieces.push(HillPiece { from: 5290 + 10 * i, to: 5300 + 10 * i, depth: 20 - i, local: 3 }) }
+	assert cells_split(0, 5000, pieces).len() == 3
+}
+
+/// Random pieces from `start` on whose depth rises and falls, the highest at a random place.
+fn cells_random_hill(start: u64, mut state: u64) -> Vec<HillPiece> {
+	let out: Vec<HillPiece> = []
+	let (at, top) = (start, 1 + cells_draw(mut state, 39))
+	for i in 1..41u64 {
+		let to = at + 1 + cells_draw(mut state, 8)
+		let depth = 1 + cells_draw(mut state, 8) + (if i < top { i } else { top - std.num.min(top, i - top) })
+		out.push(HillPiece { from: at, to, depth, local: 100 + i })
+		at = to
+	}
+	out
+}
+
+test "a summit is where the smoothed depth turns, also near the ends of peak and sequence" (seed: u64) {
+	let state = seed + 1500
+	let found: u64 = 0
+	for i in 0..60u64 {
+		let start = [1000u64, 1003, 1009, 1010, 1011, 3000][i % 6]
+		let pieces = cells_random_hill(start, mut state)
+		let long = pieces[pieces.len() - 1].to - start
+		let pad = std.num.min(start - 1000, 10)
+		let r = SummitFinder {}
+		for _i in 0..2 * pad { r.depth.push(0) }
+		for p in pieces { for _x in p.from..p.to { r.depth.push(p.depth.to_i64()) } }
+		while r.depth.len() < long + 10 + pad { r.depth.push(0) }
+		r.depth.truncate(long + 10 + pad)
+		r.find_maxima(75, pad, long)
+		if r.maxima.len() != 1 { continue }
+		found += 1
+		let out = cells_split(1000, start, pieces)
+		assert out.len() == 2 && out[1].summit == start + r.maxima[0] - 2 * pad
+	}
+	assert found > 20
+}
+
+test "the search for maxima has a first and a last base" {
+	let r = cells_finder_of([0, 1, 2, 3, 3, 2, 1, 0])
+	for (pad, size, n) in [(0u64, 3u64, 1u64), (0, 2, 0), (3, 0, 1), (4, 0, 0), (1, 2, 1), (1, 1, 0)] {
+		r.find_maxima(1, pad, size)
+		assert r.maxima.len() == n
+	}
+}
+
+test "a turn in the last ten bases of a peak is no summit" (seed: u64) {
+	let state = seed + 1400
+	let late: u64 = 0
+	for _i in 0..60u64 {
+		let pieces: Vec<HillPiece> = []
+		let at: u64 = 5000
+		for _k in 0..30u64 {
+			let to = at + 1 + cells_draw(mut state, 12)
+			pieces.push(HillPiece { from: at, to, depth: 5 + cells_draw(mut state, 30), local: 3 })
+			at = to
+		}
+		let r = SummitFinder {}
+		for _i in 0..20u64 { r.depth.push(0) }
+		for p in pieces { for _x in p.from..p.to { r.depth.push(p.depth.to_i64()) } }
+		r.find_maxima(75, 10, at - 5000 + 10)
+		if r.maxima.len() > 0 && r.maxima[r.maxima.len() - 1] > at - 5000 + 10 { late += 1 }
+		for p in cells_split(0, 5000, pieces) { assert p.summit == 7 || p.summit <= at - 10 }
+	}
+	assert late > 0
+}

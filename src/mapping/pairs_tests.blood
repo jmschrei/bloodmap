@@ -1,0 +1,461 @@
+/// Tests of the steps that map pairs, and of all together on a small genome.
+namespace bloodmap
+
+/// A mapper with one pair that has no place yet and waits for more seeds.
+fn mapping_waiting(w: MappingWorld, one: [u8], two: [u8]) -> PairMapper {
+	let z = PairMapper.new()
+	z.push(mapping_read(one), mapping_read(two), 0)
+	z.unplaced.push(0)
+	z
+}
+
+/// The first bases of the seeds that were queued for a mate.
+fn mapping_queued(z: PairMapper, mate: u32) -> Vec<u64> {
+	let out: Vec<u64> = []
+	for j in 0..z.seeds.keys.len() { if z.seeds.owners[j] == mate { out.push((z.seeds.ats[j] >> 1).to_u64()) } }
+	out
+}
+
+test "the first seed of a read has an odd key, and that of a read without one is 0" {
+	let state: u64 = 2
+	let codes = mapping_bases(mut state, 60)
+	let gapped = codes.clone()
+	gapped[4] = 4
+	let q = SeedQueue {}
+	for (read, from) in [(mapping_read(codes), 0u64), (mapping_read(gapped), 5), (mapping_read(codes.view_of()[0..32]), 0)] {
+		q.push_first(read)
+		let j = q.keys.len() - 1
+		let first = (q.ats[j] >> 1).to_u64()
+		assert first >= from && first < from + SEED_WINDOW
+		let strand: u64 = 0
+		assert q.keys[j] == seed_at(bits_at(read.a, first), bits_at(read.b, first), mut strand) | 1
+		assert (q.ats[j] & 1).to_u64() == strand
+	}
+	for codes in [codes.view_of()[0..31].to_vec(), Vec.filled<u8>(60, 4)] {
+		q.push_first(mapping_read(codes))
+		let j = q.keys.len() - 1
+		assert (q.keys[j], q.ats[j]) == (0, 0)
+	}
+}
+
+test "a mate is an anchor with few errors, or with at most two in the bases that every fragment has" {
+	let state: u64 = 4
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	for (off, forward) in [(300u64, true), (300, false), (301, true), (301, false)] {
+		let start = MAPPING_START + off
+		for (inner, outer, errors) in [
+			(0u64, 0u64, 0u64), (2, 6, 8), (8, 0, 8), (2, 20, 2), (0, 20, 0), (3, 20, NONE), (9, 0, NONE),
+		] {
+			let codes = w.piece(start, 100)
+			for i in 0..inner { mapping_change(mut codes, if forward { 3 * i } else { 99 - 3 * i }) }
+			for i in 0..outer { mapping_change(mut codes, if forward { 30 + 3 * i } else { 69 - 3 * i }) }
+			assert anchor_errors(w.d, w.ix, MAPPING_RULES, mapping_read(codes), place_from(start, 100, forward)) == errors
+		}
+	}
+	let start = MAPPING_START + 300
+	assert anchor_errors(w.d, w.ix, MAPPING_RULES, mapping_read(w.piece(start, 25)), start << 1) == 0
+	let other = mapping_turned(mapping_bases(mut state, 25))
+	assert anchor_errors(w.d, w.ix, MAPPING_RULES, mapping_read(other), (start << 1) | 1) == NONE
+}
+
+test "the place of a mate is loaded ahead, or else its shortest list" {
+	let z = PairMapper.new()
+	let ix = mapping_no_index()
+	ix.bases = 100
+	z.queue_seed_address(ix, MateSeeds {})
+	assert z.addresses.len() == 0
+	z.queue_seed_address(ix, MateSeeds { place: 6400 << 1, votes: 1, list: 2 | (77 << 13) })
+	z.queue_seed_address(ix, MateSeeds { list: 2 | (77 << 13) })
+	assert z.addresses == [1700, 77]
+}
+
+test "in round 1 seeds behind and across the first two are looked up, and in round 2 some between all" {
+	let state: u64 = 6
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	w.add_seeds()
+	for (len, first, second) in [
+		(100u64, [64u64, 16, 48].to_vec(), [8u64, 24, 40, 56].to_vec()), (80, [48u64, 16].to_vec(), [8u64, 24, 40].to_vec()),
+		(72, [40u64, 16].to_vec(), [8u64, 24].to_vec()), (71, [16u64].to_vec(), [8u64, 24].to_vec()),
+		(50, [9u64].to_vec(), [4u64, 13].to_vec()),
+		(40, [4u64].to_vec(), Vec.new<u64>()), (31, Vec.new<u64>(), Vec.new<u64>()),
+		(250, [64u64, 16, 48].to_vec(), [8u64, 24, 40, 56].to_vec()),
+	] {
+		for round in 1..3u64 {
+			let z = mapping_waiting(w, w.piece(MAPPING_START + 100, len), w.piece(MAPPING_START + 900, len))
+			z.pairs[0].now = Placed { by: PlacedBy.Lists }
+			z.pairs[0].points = 105
+			let want = if round == 1 { first.clone() } else { second.clone() }
+			assert z.add_seeds(w.d, w.ix, round) == (want.len() > 0 || round == 1)
+			for mate in 0..2u32 {
+				let got = mapping_queued(z, mate)
+				assert got.len() == want.len()
+				for j in 0..want.len() { assert got[j] >= want[j] && got[j] < want[j] + SEED_WINDOW }
+				assert z.pairs[0].seeds[mate.to_u64()].votes <= want.len()
+				if want.len() > 0 { assert z.pairs[0].seeds[mate.to_u64()].votes > 0 }
+			}
+			assert (z.unplaced.len(), z.settled.len()) == if want.len() > 0 || round == 1 { (1, 0) } else { (0, 1) }
+		}
+	}
+}
+
+test "pairs that more seeds cannot help are settled, and those with new places opened" {
+	let state: u64 = 7
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	w.add_seeds()
+	let z = PairMapper.new()
+	for i in 0..4u64 {
+		z.push(mapping_read(w.piece(MAPPING_START + 100 * i, 100)), mapping_read(w.piece(MAPPING_START + 900, 100)), i)
+		z.pairs[i].points = 105
+		z.pairs[i].now = Placed { by: PlacedBy.Lists }
+		z.unplaced.push(i.to_u32())
+	}
+	z.pairs[1].points = 10
+	z.pairs[2].now.by = PlacedBy.Nothing
+	z.pairs[3].now.by = PlacedBy.Nothing
+	z.pairs[3].seeds[1].add(mapping_single(77000, 0), 0)
+	assert z.codes == [0, 1, 2, 3]
+	assert z.add_seeds(w.d, w.ix, 1)
+	assert z.unplaced == [0, 2] && z.settled == [1, 3]
+	assert z.pairs[0].is_open() && z.pairs[2].is_open()
+	assert z.pairs[0].last.by == PlacedBy.Lists && z.pairs[0].seeds[0].failed == 0
+	assert z.pairs[3].seeds[1].failed == 1 && z.pairs[3].seeds[0].failed == 0
+	for (i, looked) in [(0u64, 3u64), (1, 0), (2, 3), (3, 0)] { assert z.pairs[i].seeds[0].looked == looked }
+	z.unplaced.clear()
+	assert !z.add_seeds(w.d, w.ix, 1)
+}
+
+test "seeds that are known or have no place are no news" {
+	let state: u64 = 8
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	w.add_seeds()
+	let (one, two) = (mapping_bases(mut state, 100), mapping_bases(mut state, 100))
+	let z = mapping_waiting(w, one, two)
+	assert z.add_seeds(w.d, w.ix, 1)
+	assert z.pairs[0].is_tried && z.pairs[0].seeds[0].looked == 3
+	z.pairs[0].has_news = true
+	assert z.add_seeds(w.d, w.ix, 1)
+	assert z.pairs[0].seeds[0].looked == 3 && z.pairs[0].seeds[1].looked == 3 && z.pairs[0].is_tried
+}
+
+test "the anchors of a pair are the places of its mates, those of the mate with fewer first" {
+	let state: u64 = 9
+	let w = mapping_world(mapping_bases(mut state, 6000))
+	let start = MAPPING_START + 1000
+	for (n, m, order) in [
+		(1u64, 3u64, [0u32, 1].to_vec()), (3, 1, [1u32, 0].to_vec()), (2, 2, [0u32, 1].to_vec()), (0, 2, [1u32].to_vec()),
+		(2, 0, [0u32].to_vec()),
+		(0, 0, Vec.new<u32>()),
+	] {
+		let z = mapping_waiting(w, w.piece(start, 100), w.piece(start, 100))
+		for i in 0..n { z.pairs[0].seeds[0].add(mapping_single(start + 100 * i, 0), 0) }
+		for i in 0..m { z.pairs[0].seeds[1].add(mapping_single(start + 100 * i, 0), 0) }
+		z.gather_anchors(w.d, w.ix)
+		assert z.batch == order && z.places2.len() == n + m
+		assert z.begins.len() == order.len() + 1 && z.begins[order.len()] == n + m
+		if order.len() == 2 { assert z.begins[1] == std.num.min(n, m) }
+		for i in 0..std.num.min(1, n + m) { assert z.places2[i] == start << 1 }
+	}
+}
+
+test "places that did not fit before are no anchors, nor those beside which a mate is too short" {
+	let state: u64 = 9
+	let w = mapping_world(mapping_bases(mut state, 6000))
+	let start = MAPPING_START + 1000
+	let z = mapping_waiting(w, w.piece(start, 100), w.piece(start, 23))
+	z.pairs[0].seeds[0].add(mapping_single(start, 0), 0)
+	z.pairs[0].seeds[1].add(mapping_single(start + 500, 0), 0)
+	z.gather_anchors(w.d, w.ix)
+	assert z.batch == [1] && z.places2 == [(start + 500) << 1]
+	z = mapping_waiting(w, w.piece(start, 100), w.piece(start, 24))
+	z.pairs[0].seeds[0].add(mapping_single(start, 0), 0)
+	z.pairs[0].seeds[0].add(mapping_single(start + 500, 0), 0)
+	z.pairs[0].seeds[0].failed = 1
+	z.gather_anchors(w.d, w.ix)
+	assert z.batch == [0] && z.places2 == [(start + 500) << 1]
+	z.pairs[0].is_tried = true
+	z.gather_anchors(w.d, w.ix)
+	assert z.batch.len() == 0 && z.begins == [0]
+}
+
+test "of more than four anchors those with at most two errors more than the best stay" {
+	let state: u64 = 10
+	let bases = mapping_bases(mut state, 4000)
+	let own = bases.view_of()[500..600].to_vec()
+	for copy in 0..5u64 {
+		for i in 0..100u64 { bases[1000 + 300 * copy + i] = own[i] }
+		for i in 0..copy + 1 { mapping_change(mut bases, 1003 + 300 * copy + 12 * i) }
+	}
+	let w = mapping_world(bases)
+	for (from, to, first, last) in [(1u64, 5u64, 1u64, 5u64), (0, 5, 0, 3), (0, 4, 0, 4)] {
+		for forward in [true, false] {
+			let z = mapping_waiting(w, if forward { own.clone() } else { mapping_turned(own) }, own)
+			z.batch.push(0)
+			z.begins.push(0)
+			for copy in from..to { z.places2.push(place_from(MAPPING_START + 1000 + 300 * copy, 100, forward)) }
+			z.places2.push(9)
+			z.begins.push(to - from)
+			z.choose_anchors(w.d, w.ix, MAPPING_RULES, 1000)
+			let want: Vec<u64> = []
+			for copy in first..last { want.push(place_from(MAPPING_START + 1000 + 300 * copy, 100, forward)) }
+			assert z.places1 == want
+			assert (z.begins[0], z.begins[1]) == (0, want.len())
+			assert z.addresses.len() == 4 * want.len()
+		}
+	}
+	let z = mapping_waiting(w, mapping_bases(mut state, 100), own)
+	z.batch.push(0)
+	z.begins.push(0)
+	z.places2.push((MAPPING_START + 1000) << 1)
+	z.begins.push(1)
+	z.choose_anchors(w.d, w.ix, MAPPING_RULES, 1000)
+	assert z.places1.len() == 0 && z.begins[1] == 0
+}
+
+/// A genome with its table, in which the bases from 1000 to 1500 come again at 7000 and those from 2000 to 2500 at 7600, there with
+/// a change in every 40 bases.
+fn mapping_repeats(mut state: u64) -> MappingWorld {
+	let bases = mapping_bases(mut state, 9000)
+	for i in 0..500u64 { bases[7000 + i] = bases[1000 + i]; bases[7600 + i] = bases[2000 + i] }
+	for i in 0..12u64 { mapping_change(mut bases, 7620 + 40 * i) }
+	let w = mapping_world(bases)
+	w.add_seeds()
+	w
+}
+
+/// Puts a pair of this fragment into a mapper, the mates of which are given from the left one on.
+fn PairMapper.push_mates(mut z: PairMapper, one: [u8], two: [u8], forward: bool) {
+	let p = mapping_pair(one, two, forward)
+	z.push(p.reads[0], p.reads[1], 0)
+}
+
+test "pairs are mapped to where they come from" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	let from: Vec<(u64, u64, bool)> = []
+	let errors: Vec<(u64, u64)> = []
+	for i in 0..60u64 {
+		let len = [32u64, 50, 76, 100, 150][i % 5]
+		let size = [40u64, 90, 200, 600, 1000][i / 5 % 5]
+		let start = MAPPING_START + 2700 + mapping_random(mut state) % 3000
+		let (one, two) = mapping_mates(w, start, size, len)
+		let (n, m) = if len < 76 || size < 200 { (0u64, 0u64) } else { (i % 3, i / 3 % 4) }
+		for j in 0..n { mapping_change(mut one, 5 + (len - 8) * j / 4) }
+		for j in 0..m { mapping_change(mut two, 5 + (len - 8) * j / 4) }
+		let forward = i % 4 < 2
+		z.push_mates(one, two, forward)
+		from.push((start, size, forward))
+		errors.push(if forward { (n, m) } else { (m, n) })
+	}
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	for i in 0..from.len() {
+		let x = z.pairs[i].now
+		assert x.by != PlacedBy.Nothing
+		assert (x.at.start, x.at.len, x.at.forward) == from[i]
+		assert (x.at.errors[0], x.at.errors[1]) == errors[i]
+		assert x.quality >= 30
+		if x.at.sum() < 2 { assert x.by == PlacedBy.Seeds && x.quality == 60 }
+	}
+}
+
+test "a pair in a repeat has no quality, unless a mate lies beside it or tells the copies apart" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	for (start, size) in [(1100u64, 300u64), (900, 400), (1300, 600), (7610, 400), (2010, 400)] {
+		let (one, two) = mapping_mates(w, MAPPING_START + start, size, 100)
+		z.push_mates(one, two, seed % 2 == 0)
+	}
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	assert z.pairs[0].now.by == PlacedBy.Lists && z.pairs[0].now.quality == 0
+	for (i, start, size) in [(1u64, 900u64, 400u64), (2, 1300, 600), (3, 7610, 400), (4, 2010, 400)] {
+		let x = z.pairs[i].now
+		assert (x.at.start, x.at.len, x.at.sum()) == (MAPPING_START + start, size, 0)
+		assert x.quality >= 30
+	}
+}
+
+test "a mate whose seeds all have errors is found beside the other" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	for i in 0..4u64 {
+		let start = MAPPING_START + 3000 + 500 * i
+		let (one, two) = mapping_mates(w, start, 350, 100)
+		for j in 0..5u64 { if i % 2 == 0 { mapping_change(mut two, 10 + 19 * j) } else { mapping_change(mut one, 10 + 19 * j) } }
+		z.push_mates(one, two, i < 2)
+	}
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	for i in 0..4u64 {
+		let x = z.pairs[i].now
+		assert x.by == PlacedBy.Partner
+		assert (x.at.start, x.at.len, x.at.sum()) == (MAPPING_START + 3000 + 500 * i, 350, 5)
+	}
+}
+
+test "pairs that belong nowhere are not placed" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	z.push_mates(mapping_bases(mut state, 100), mapping_bases(mut state, 100), true)
+	z.push_mates(w.piece(MAPPING_START + 3000, 100), mapping_turned(w.piece(MAPPING_START + 5000, 100)), true)
+	z.push_mates(w.piece(MAPPING_START + 3000, 100), w.piece(MAPPING_START + 3200, 100), true)
+	z.push_mates(mapping_bases(mut state, 10), [], true)
+	z.push_mates(Vec.filled<u8>(100, 4), Vec.filled<u8>(100, 4), true)
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	for p in z.pairs { assert p.now.by == PlacedBy.Nothing }
+}
+
+test "a tail of G is cut before a pair is mapped" {
+	let state: u64 = 11
+	let w = mapping_repeats(mut state)
+	let start = MAPPING_START + 3000
+	while w.codes[start + 59] == 2 || w.codes[start] == 1 { start += 1 }
+	let (one, two) = mapping_mates(w, start, 60, 60)
+	one.push_bytes(Vec.filled<u8>(40, 2))
+	two.push_bytes(Vec.filled<u8>(40, 2))
+	let z = PairMapper.new()
+	z.push_mates(one, two, true)
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	assert (z.pairs[0].reads[0].len, z.pairs[0].reads[1].len) == (60, 60)
+	assert (z.pairs[0].now.at.start, z.pairs[0].now.at.len) == (start, 60)
+}
+
+test "a mate with a gap is placed with it" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	let start = MAPPING_START + 3000 + 10 * seed
+	let (_one, two) = mapping_mates(w, start, 400, 100)
+	z.push_mates(mapping_gapped(w, mut state, start, 100, 50, 3, true, 0), two, true)
+	z.push_mates(mapping_gapped(w, mut state, start, 100, 50, 3, false, 0), two, true)
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	for p in z.pairs { assert (p.now.at.start, p.now.at.len, p.now.at.sum(), p.now.at.gaps[0]) == (start, 400, 3, 3) }
+}
+
+test "the anchors of each mate are judged by their own number and errors" {
+	let state: u64 = 10
+	let bases = mapping_bases(mut state, 3000)
+	let own = bases.view_of()[500..600].to_vec()
+	for i in 0..100u64 { bases[1500 + i] = own[i] }
+	for i in 0..5u64 { mapping_change(mut bases, 1505 + 9 * i) }
+	let w = mapping_world(bases)
+	let (near, far) = ((MAPPING_START + 500) << 1, (MAPPING_START + 1500) << 1)
+	let z = mapping_waiting(w, own, mapping_bases(mut state, 100))
+	z.batch = [1, 0]
+	z.places2 = [near, far, near, far]
+	z.begins = [0, 2, 4]
+	z.choose_anchors(w.d, w.ix, MAPPING_RULES, 1000)
+	assert z.places1 == [near, far] && z.begins == [0, 0, 2]
+}
+
+test "a mapper takes several batches" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	let logs = Logs.new()
+	for batch in 0..3u64 {
+		z.pairs.clear()
+		z.codes.clear()
+		let n = 8 - 3 * batch
+		for i in 0..n {
+			let start = MAPPING_START + 2700 + 400 * ((i + batch) % 8)
+			let (one, two) = mapping_mates(w, start, 300, 100)
+			if i % 3 == 1 { for j in 0..5u64 { mapping_change(mut two, 10 + 19 * j) } }
+			z.push_mates(one, two, true)
+		}
+		z.map(w.d, w.ix, MAPPING_RULES, w.lay, logs)
+		for i in 0..n {
+			let x = z.pairs[i].now
+			assert (x.at.start, x.at.len) == (MAPPING_START + 2700 + 400 * ((i + batch) % 8), 300)
+			assert x.by == if i % 3 == 1 { PlacedBy.Partner } else { PlacedBy.Seeds }
+		}
+	}
+}
+
+test "mates too short for a window are mapped by all of their k-mers" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	let from: Vec<(u64, u64)> = []
+	for i in 0..20u64 {
+		let start = MAPPING_START + 2700 + 150 * i
+		let (one, two) = mapping_mates(w, start, 30 + 5 * i, 30)
+		z.push_mates(one, two, i % 2 == 0)
+		from.push((start, 30 + 5 * i))
+	}
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	let placed: u64 = 0
+	for i in 0..20u64 {
+		let x = z.pairs[i].now
+		if x.by == PlacedBy.Nothing { continue }
+		placed += 1
+		assert (x.at.start, x.at.len, x.at.forward, x.at.sum()) == (from[i].0, from[i].1, i % 2 == 0, 0)
+	}
+	assert placed >= 15
+}
+
+test "a pair is placed by a second seed though the first one of a mate has another place" {
+	let state: u64 = 12
+	let w = mapping_repeats(mut state)
+	let start = MAPPING_START + 3000
+	for wrong in 0..2u64 {
+		let (one, two) = mapping_mates(w, start, 300, 100)
+		let z = mapping_waiting(w, one, two)
+		z.pairs[0].seeds[wrong].add(mapping_single(start + 2000, 0), 0)
+		z.place_by_second_seeds(w.d, w.ix, MAPPING_RULES, w.lay)
+		assert z.pairs[0].seeds[wrong].other != 0
+		assert z.pairs[0].now.by == PlacedBy.Seeds && z.pairs[0].now.at.start == start
+	}
+}
+
+test "the second seed of a read shorter than two windows is its last one" {
+	let state: u64 = 12
+	let w = mapping_repeats(mut state)
+	let start = MAPPING_START + 3000
+	let (one, two) = mapping_mates(w, start, 300, 50)
+	let z = mapping_waiting(w, one, two)
+	z.place_by_second_seeds(w.d, w.ix, MAPPING_RULES, w.lay)
+	assert z.pairs[0].seeds[0].votes == 1 && z.pairs[0].seeds[1].votes == 1
+	assert z.pairs[0].now.by == PlacedBy.Seeds && z.pairs[0].now.at.start == start
+}
+
+test "third seeds place a pair whose first two all have errors, and a mate beside such a one" (seed: u64) {
+	let state = seed
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	let start = MAPPING_START + 3000
+	for spoiled in [false, true] {
+		let (one, two) = mapping_mates(w, start, 350, 100)
+		for i in [15u64, 47] { mapping_change(mut one, i) }
+		for i in if spoiled { [10u64, 29, 48, 67, 86].to_vec() } else { [15u64, 47].to_vec() } { mapping_change(mut two, i) }
+		z.push_mates(one, two, true)
+	}
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	for (i, by, errors) in [(0u64, PlacedBy.Lists, 4u64), (1, PlacedBy.Partner, 7)] {
+		let x = z.pairs[i].now
+		assert x.by == by
+		assert (x.at.start, x.at.len, x.at.sum()) == (start, 350, errors)
+	}
+}
+
+test "the first seeds place clean pairs, in every batch, and leave the others" {
+	let state: u64 = 14
+	let w = mapping_repeats(mut state)
+	let z = PairMapper.new()
+	for batch in 0..3u64 {
+		z.pairs.clear()
+		z.unplaced.clear()
+		for i in 0..3 - batch {
+			let (one, two) = mapping_mates(w, MAPPING_START + 3000 + 700 * batch + 100 * i, 300, 100)
+			z.push_mates(one, two, i % 2 == 0)
+		}
+		z.push_mates(w.piece(MAPPING_START + 3000, 100), w.piece(MAPPING_START + 3000, 20), true)
+		z.push_mates(w.piece(MAPPING_START + 3000, 20), w.piece(MAPPING_START + 3000, 100), true)
+		z.place_by_first_seeds(w.d, w.ix, MAPPING_RULES, w.lay)
+		for i in 0..3 - batch { assert z.pairs[i].now.by == PlacedBy.Seeds }
+		assert z.unplaced == [(3 - batch).to_u32(), (4 - batch).to_u32()]
+		let (a, b) = (z.pairs[3 - batch].seeds, z.pairs[4 - batch].seeds)
+		assert (a[0].looked, a[1].looked) == (1, 0) && (b[0].looked, b[1].looked) == (0, 1)
+	}
+}

@@ -1,0 +1,224 @@
+/// Tests of the estimate of what deeper sequencing would find.
+namespace bloodmap
+
+/// Of `size` fragments that are read `m` times on average: how often in all, how many at least once, and how many once, from the chances
+/// of a negative binomial distribution of shape `r`, each from the one before.
+fn cells_spread_library(size: f64, r: f64, m: f64) -> (f64, f64, f64) {
+	let p = std.f64.pow(r / (r + m), r)
+	let (copies, seen, once): (f64, f64, f64) = (0.0, 0.0, p * r * m / (r + m))
+	for k in 1..3000u64 {
+		p = p * (k.to_f64() - 1.0 + r) / k.to_f64() * m / (r + m)
+		copies = copies + k.to_f64() * p
+		seen = seen + p
+	}
+	(size * copies, size * seen, size * once)
+}
+
+test "the share that is seen is that of a negative binomial distribution" {
+	for r in [0.3f64, 1.0, 2.5, 40.0] {
+		for m in [0.1f64, 1.0, 6.0] { assert cells_near(Spread { r }.seen(m), cells_spread_library(1.0, r, m).1, 0.000000001) }
+	}
+	assert Spread { r: 1.0 }.seen(0.0) == 0.0
+	assert cells_near(Spread { r: 1000000.0 }.seen(1.0), 1.0 - std.f64.exp(0.0 - 1.0), 0.000001)
+}
+
+test "the mean number of copies is found again" {
+	for r in [0.3f64, 2.0, 1000.0] {
+		for m in [0.01f64, 0.9, 1.0, 1.1, 7.0, 300.0] {
+			let copies = 1000000.0 * m
+			let got = Spread { r }.mean(copies, 1000000.0 * Spread { r }.seen(m))
+			assert cells_near(got / m, 1.0, 0.0000001)
+		}
+	}
+}
+
+test "the shape is found again from the fragments with one copy" {
+	for r in [0.4f64, 1.0, 5.0, 100.0] {
+		for m in [0.5f64, 3.0] {
+			let (copies, seen, once) = cells_spread_library(1000000.0, r, m)
+			assert cells_near(Spread.of(copies, seen, once).r / r, 1.0, 0.001)
+		}
+	}
+}
+
+test "the shape stays within its limits" {
+	let (copies, seen, once) = cells_spread_library(1000000.0, 0.1, 2.0)
+	assert cells_near(Spread.of(copies, seen, once).r, 0.3, 0.000001)
+	let even = 1000000.0 * (1.0 - std.f64.exp(0.0 - 2.0))
+	assert cells_near(Spread.of(2000000.0, even, 200000.0).r, 1000.0, 0.01)
+}
+
+test "the fragments at other depths are those of the same library" {
+	for r in [0.5f64, 3.0] {
+		let (copies, seen, _once) = cells_spread_library(1000000.0, r, 1.5)
+		assert cells_near(Spread { r }.expected(copies, seen, 1.0) / seen, 1.0, 0.0000001)
+		for depth in [0.2f64, 2.0, 5.0] {
+			let want = cells_spread_library(1000000.0, r, 1.5 * depth).1
+			assert cells_near(Spread { r }.expected(copies, seen, depth) / want, 1.0, 0.0000001)
+		}
+	}
+	assert Spread { r: 1.0 }.expected(500.0, 500.0, 3.0) == 1500.0
+}
+
+/// Reads fragments with the chances whose sums are `sums`, and returns how many were read and how many just once.
+fn cells_read_library(sums: [f64], reads: u64, mut state: u64) -> (u64, u64) {
+	let copies: Vec<u64> = Vec.filled<u64>(sums.len(), 0)
+	for _i in 0..reads {
+		let x = sums[sums.len() - 1] * cells_draw(mut state, 1000000007).to_f64() / 1000000007.0
+		copies[first_where(0, sums.len() - 1, { i => sums[i] > x })] += 1
+	}
+	let (seen, once) = (0u64, 0u64)
+	for n in copies { if n > 0 { seen += 1 }; if n == 1 { once += 1 } }
+	(seen, once)
+}
+
+test "a library that is read again has as many fragments as foreseen" (seed: u64) {
+	let state = seed + 900
+	let sums: Vec<f64> = []
+	let sum: f64 = 0.0
+	for _i in 0..20000u64 {
+		let u = (cells_draw(mut state, 1000000) + 1).to_f64() / 1000001.0
+		sum = sum + (if seed % 2 == 0 { 0.0 - std.f64.ln(u) } else { 1.0 })
+		sums.push(sum)
+	}
+	let (seen, once) = cells_read_library(sums, 24000, mut state)
+	let s = Spread.of(24000.0, seen.to_f64(), once.to_f64())
+	let deep = cells_read_library(sums, 72000, mut state).0
+	assert cells_near(s.expected(24000.0, seen.to_f64(), 3.0) / deep.to_f64(), 1.0, 0.04)
+}
+
+fn cells_known_counts(fragments: u64, mito: u64, copies: u64, single: u64) -> QualityCounts {
+	let t = QualityCounts.new()
+	t.fragments = fragments
+	t.mito = mito
+	t.copies = copies
+	t.single_copy = single
+	t
+}
+
+fn cells_no_tallies(n: u64) -> CellTallies {
+	CellTallies { duplicates: Vec.filled<u64>(n, 0), mito: Vec.filled<u64>(n, 0), excluded: Vec.filled<u64>(n, 0) }
+}
+
+test "nothing is foreseen without duplicates, for single reads and where copies are not known" {
+	let (s, none) = (cells_style(), CellTracks.none())
+	assert Saturation.of(s, cells_known_counts(100, 10, 200, 50), none, [], cells_no_tallies(0)).is_some()
+	assert Saturation.of(s, cells_known_counts(100, 10, 90, 90), none, [], cells_no_tallies(0)).is_none()
+	assert Saturation.of(s, cells_known_counts(100, 10, 91, 89), none, [], cells_no_tallies(0)).is_some()
+	assert Saturation.of(s, cells_known_counts(10, 10, 5, 0), none, [], cells_no_tallies(0)).is_none()
+	s.copies_known = false
+	assert Saturation.of(s, cells_known_counts(100, 10, 200, 50), none, [], cells_no_tallies(0)).is_none()
+	s.copies_known = true
+	s.marks.single = true
+	assert Saturation.of(s, cells_known_counts(100, 10, 200, 50), none, [], cells_no_tallies(0)).is_none()
+}
+
+test "a library is judged without chrM, and its cells with their excluded fragments and duplicates" {
+	let cells = CellTracks.none()
+	cells.fragments = [90, 1000, 50]
+	let tallies = CellTallies { duplicates: [100, 7, 8], mito: [1, 1, 1], excluded: [10, 5, 0] }
+	let found = Saturation.of(cells_style(), cells_known_counts(600, 100, 1000, 250), cells, [true, false, true], tallies)
+	let x = found ?? cells_broken_saturation()
+	assert x.copies == 1000.0 && x.distinct == 500.0
+	assert cells_near(x.spread.r, 1.0, 0.00001)
+	assert x.cells.len() == 2
+	assert x.cells[0].shown == 90.0 && x.cells[0].distinct == 100.0 && x.cells[0].copies == 200.0
+	assert x.cells[1].shown == 50.0 && x.cells[1].distinct == 50.0 && x.cells[1].copies == 58.0
+}
+
+fn cells_broken_saturation() -> Saturation { Saturation { spread: Spread { r: 1.0 }, copies: 0.0, distinct: 0.0 } }
+
+test "of very many cells only a part is looked at" {
+	let cells = CellTracks.none()
+	for (n, want) in [(19999u64, 19999u64), (20000, 10000), (45000, 15000)] {
+		cells.fragments = Vec.filled<u64>(n, 90)
+		let x = Saturation.of(cells_style(), cells_known_counts(600, 100, 1000, 250), cells, Vec.filled<bool>(n, true), cells_no_tallies(n))
+		assert (x ?? cells_broken_saturation()).cells.len() == want
+	}
+}
+
+/// 1000 fragments read once on average, of shape 1, so that at depth d the share d / (1 + d) is seen, and three cells.
+fn cells_small_saturation() -> Saturation {
+	Saturation {
+		spread: Spread { r: 1.0 }, copies: 1000.0, distinct: 500.0,
+		cells: [
+			CellDepth { shown: 90.0, distinct: 100.0, copies: 200.0 }, CellDepth { shown: 10.0, distinct: 10.0, copies: 10.0 },
+			CellDepth { shown: 500.0, distinct: 500.0, copies: 1000.0 },
+		],
+	}
+}
+
+test "the library and the median cell at other depths" {
+	let x = cells_small_saturation()
+	assert cells_near(x.library(3.0), 750.0, 0.00001)
+	assert x.median_cell([1.0, 2.0, 3.0, 5.0]) == [90.0, 120.0, 135.0, 150.0]
+	x.cells = [CellDepth { shown: 10.0, distinct: 10.0, copies: 10.0 }]
+	assert x.median_cell([0.0, 1.0, 2.5]) == [0.0, 10.0, 25.0]
+	x.cells = []
+	assert x.median_cell([1.0]) == [0.0]
+}
+
+test "the table of depths has fragments, duplicates and the median cell" {
+	let x = cells_small_saturation()
+	let lines = x.table().lines()
+	assert lines[0].contains("<th>Median per cell</th>")
+	let num = "</td><td class=\"num\">"
+	assert lines[1] == "<tr><td>This run${num}500${num}50.0%${num}90</td></tr>"
+	assert lines[2] == "<tr><td>2 times, expected${num}667${num}66.7%${num}120</td></tr>"
+	assert lines[3] == "<tr><td>3 times, expected${num}750${num}75.0%${num}135</td></tr>"
+	assert lines[4] == "<tr><td>5 times, expected${num}833${num}83.3%${num}150</td></tr>"
+	assert lines[5] == "</table>"
+	x.cells = []
+	assert !x.table().contains("Median")
+	assert x.table().lines()[1] == "<tr><td>This run${num}500${num}50.0%</td></tr>"
+}
+
+/// The numbers of the `k`-th line of a plot.
+fn cells_plot_points(plot: str, k: u64) -> Vec<f64> {
+	let part = plot.split(" points=\"")[k + 1].clone()
+	let out: Vec<f64> = []
+	for pair in part.split("\"")[0].split_whitespace() {
+		for x in pair.split(",") { out.push(std.num.parse_f64(x) ?? -1.0) }
+	}
+	out
+}
+
+test "a curve of depths is solid up to the dot at the present one, and broken after it" {
+	let values: Vec<f64> = []
+	for i in 0..51u64 { values.push(i.to_f64() * 2.0) }
+	let plot = draw_depths(values, "T", "L", "C")
+	let (solid, broken) = (cells_plot_points(plot, 0), cells_plot_points(plot, 1))
+	assert solid.len() == 22 && broken.len() == 82
+	assert solid[0] == 64.0 && solid[1] == 252.0
+	assert solid[20] == 141.6 && solid[21] == 206.3
+	assert broken[0] == 141.6 && broken[1] == 206.3
+	assert broken[80] == 452.0 && broken[81] == 23.4
+	assert plot.contains("<circle class=\"cell\" cx=\"141.6\" cy=\"206.3\" r=\"4\"/>")
+	assert plot.contains("class=\"series guess\"")
+	assert plot.contains(">L</text>") && plot.contains("data-axes=\"0|5|false|0|105|false\"")
+}
+
+test "large numbers of fragments are drawn in millions" {
+	let values: Vec<f64> = Vec.filled<f64>(51, 1904761.0)
+	assert !draw_depths(values, "T", "L", "C").contains("millions")
+	values = Vec.filled<f64>(51, 2000000.0)
+	let plot = draw_depths(values, "T", "L", "C")
+	assert plot.contains(">L (millions)</text>") && plot.contains("data-axes=\"0|5|false|0|2.1|false\"")
+	assert cells_plot_points(plot, 0)[1] == 23.4
+}
+
+test "there is a plot of the library, and one of the median cell if there are cells" {
+	let x = cells_small_saturation()
+	let both = x.plots()
+	assert both.contains("Sequencing depth</h2>") && both.contains("Sequencing depth per cell</h2>")
+	let library = cells_plot_points(both, 0)
+	let top = x.library(5.0) * 1.05
+	assert library.len() == 22
+	assert cells_near(library[21], 252.0 - 240.0 * 500.0 / top, 0.051)
+	assert cells_near(cells_plot_points(both, 1)[81], 252.0 - 240.0 / 1.05, 0.051)
+	assert cells_near(cells_plot_points(both, 2)[21], 252.0 - 240.0 * 90.0 / (150.0 * 1.05), 0.051)
+	x.cells = [CellDepth { shown: 10.0, distinct: 10.0, copies: 10.0 }]
+	assert x.plots().contains("per cell") && x.table().contains("Median per cell")
+	x.cells = []
+	assert !x.plots().contains("per cell")
+}

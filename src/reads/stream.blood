@@ -1,0 +1,446 @@
+/// The reads of one or more files as a stream of records, whose pieces are decoded by many threads and put in order.
+namespace bloodmap
+
+/// One input stream: the files of read 1, read 2 or the barcodes, in order.
+struct Stream {
+	id: u64, names: Vec<str>, fds: Vec<i32> = [], sizes: Vec<u64> = [], bgzf: Vec<bool> = [],
+	/// Whether each file has to be decoded from its start on, and whether the stream has such a file, so that its files are
+	/// decoded in order, and whether any of them is a pipe.
+	in_order: Vec<bool> = [], serial: bool = false, pipe: bool = false,
+	/// The names of the first reads of each file, and the BGZF files without the block that should end them.
+	heads: Vec<Vec<str>> = [], cut: Vec<str> = [],
+	/// The next job: its file, where it begins there, and its number. `ended` says that there are no more.
+	file: u64 = 0, at: u64 = 0, order: u64 = 0, ended: bool = false,
+	/// Bytes of the files that jobs were planned for, and bytes of text that have arrived.
+	bytes: u64 = 0, text_bytes: u64 = 0,
+	/// The pieces of text that have arrived and are still needed, the lines that have arrived, those of them that belong to the
+	/// last file, and where in that file the next piece must begin, or 0 if anywhere.
+	segs: Vec<DecodedPiece> = [], lines: u64 = 0, file_lines: u64 = 0, next_from: u64 = 0,
+	/// Whether what has arrived ends with a whole line.
+	whole: bool = true,
+	/// Whether reads are packed as they are decoded. If so, `packed` holds them in place of `segs`, and `loose` the text at the
+	/// ends of pieces that is not packed yet.
+	packs: bool = false, packed: Vec<PackedReads> = [], loose: Vec<u8> = [],
+}
+
+/// What is wrong with the input or the options, as shown to the user.
+struct InputError { message: str }
+
+/// Opens the files and decides how to decode them from their first bytes. Those that give none, pipes and empty files, are
+/// decoded in order, which works for both.
+fn Stream.open(id: u64, paths: Vec<str>) -> Stream needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let s = Stream { id, names: paths.clone() }
+	for p in paths {
+		let fd = try { std.sys.Fs.open(p, std.sys.OpenHow.Read)? } catch {
+			std.sys.IoError { kind, .. } => fail wrong("cannot open $p${reason(kind)}")
+		}
+		let kind = try { std.sys.Fs.stat_fd(fd)?.kind } catch { _ => std.sys.FileKind.Other }
+		if kind == std.sys.FileKind.Dir {
+			std.sys.Fs.close_quiet(move fd)
+			fail wrong("$p is a folder")
+		}
+		if kind != std.sys.FileKind.File { s.pipe = true }
+		let size = std.sys.Fs.size(fd) ?? 0
+		let head: Vec<u8> = Vec.filled<u8>(BGZF_BLOCK, 0)
+		let got = fd.pread(mut head.view_of_mut(), 0) ?? 0
+		s.sizes.push(size)
+		head.truncate(got)
+		let block = bgzf_at(head, 0)
+		s.bgzf.push(block)
+		if block && size >= BGZF_SHORTEST {
+			let last: Vec<u8> = Vec.filled<u8>(BGZF_SHORTEST, 0)
+			let n = fd.pread(mut last.view_of_mut(), size - BGZF_SHORTEST) ?? 0
+			if n == BGZF_SHORTEST && last != press_end() { s.cut.push(p.clone()) }
+		}
+		let text = first_text(head)
+		let odd = not_reads(head, text)
+		if odd.len() > 0 {
+			std.sys.Fs.close_quiet(move fd)
+			fail wrong("$p: $odd")
+		}
+		s.in_order.push(got == 0 || (is_gzip(head) && !block) || !four_line(text))
+		s.heads.push(first_names(text))
+		s.fds.push(std.os.into_raw(move fd))
+	}
+	if s.fds.len() == 0 { s.ended = true }
+	for x in s.in_order { if x { s.serial = true } }
+	s
+}
+
+/// The files `[from, to)` of a stream that was just opened, as a stream of their own.
+fn Stream.part(s: Stream, id: u64, from: u64, to: u64) -> Stream {
+	let out = Stream { id, names: s.names.view_of()[from..to].to_vec() }
+	for i in from..to {
+		out.fds.push(s.fds[i])
+		out.sizes.push(s.sizes[i])
+		out.bgzf.push(s.bgzf[i])
+		out.in_order.push(s.in_order[i])
+		if s.in_order[i] { out.serial = true }
+	}
+	out
+}
+
+/// The error number of Linux for too many open files.
+const EMFILE: i32 = 24
+
+/// Why a file could not be opened, to put behind its name.
+fn reason(kind: std.sys.IoKind) -> str {
+	match kind {
+		.NotFound => ": it does not exist",
+		.Denied => ": permission denied",
+		.Other { code } => if code == EMFILE { ": too many open files; raise the limit with ulimit -n" } else { "" },
+		_ => "",
+	}
+}
+
+/// The text at the start of a file, of which `head` holds the first bytes. The decoder keeps the end of its text until it is
+/// told that no more comes; that is an error where the file goes on, but gives the text.
+fn first_text(head: [u8]) -> Vec<u8> {
+	if !is_gzip(head) { return head.to_vec() }
+	let text: Vec<u8> = []
+	let dec = gzip_decoder()
+	let _ = dec.push_bounded(head, BGZF_BLOCK, mut text) ?? (0, 0)
+	let _ = dec.finish_bounded(BGZF_BLOCK, mut text) ?? 0
+	text
+}
+
+/// Bytes of the UTF-8 byte order mark that some editors put at the start of a text, or 0.
+fn mark_length(d: [u8]) -> u64 { if d.len() >= 3 && d[0] == 239 && d[1] == 187 && d[2] == 191 { 3 } else { 0 } }
+
+fn begins(d: [u8], with: [u8]) -> bool { d.len() >= with.len() && d[0..with.len()] == with }
+
+/// What a file is, if it cannot hold reads: its first bytes are `head` and its first text is `text`. Otherwise an empty string.
+fn not_reads(head: [u8], text: [u8]) -> str {
+	if begins(head, b"BZh") { return "compressed with bzip2, which this program does not read; give it as <(bzcat FILE)" }
+	if begins(head, b"\x28\xB5\x2F\xFD") { return "compressed with zstd, which this program does not read; give it as <(zstdcat FILE)" }
+	if begins(head, b"\xFD7zXZ") { return "compressed with xz, which this program does not read; give it as <(xzcat FILE)" }
+	if begins(text, b"BAM\x01") || begins(head, b"CRAM") { return "a BAM or CRAM file; turn it into FASTQ with samtools fastq" }
+	let i = mark_length(text)
+	while i < text.len() && text[i] <= 32 { i += 1 }
+	if i == text.len() { return "" }
+	if text[i] != '>' && text[i] != '@' { return "neither FASTQ nor FASTA" }
+	for x in [b"@HD\t", b"@SQ\t", b"@RG\t", b"@PG\t", b"@CO\t"] {
+		if begins(text[i..text.len()], x) { return "a SAM file; turn it into FASTQ with samtools fastq" }
+	}
+	""
+}
+
+/// Reads of each file whose names are compared.
+const NAMES_COMPARED: u64 = 100
+
+/// Names of the first reads in a text of four-line records, or none if it is something else.
+fn first_names(text: [u8]) -> Vec<str> {
+	let out: Vec<str> = []
+	if !four_line(text) { return out }
+	let l = Lines {}
+	while out.len() < NAMES_COMPARED && l.step(text) {
+		if l.next > text.len() { break }
+		if l.number % 4 != 1 || l.to == l.from { continue }
+		let at = l.from + 1
+		out.push(text_of(text[at..at + name_length(text, at, l.to)]))
+	}
+	out
+}
+
+/// Whether two names belong to one fragment: they are the same, or differ only in a last digit that numbers the read, as
+/// in /1 and /2.
+fn same_fragment(a: [u8], b: [u8]) -> bool {
+	let n = a.len()
+	if a == b { return true }
+	if n != b.len() || n < 3 || a[0..n - 1] != b[0..n - 1] { return false }
+	let (x, y, before) = (a[n - 1], b[n - 1], a[n - 2])
+	x >= '1' && x <= '4' && y >= '1' && y <= '4' && is_mate_sign(before)
+}
+
+/// Whether a character can stand between a name and the number of the read.
+@inline(always)
+fn is_mate_sign(c: u8) -> bool { c == '/' || c == '.' || c == '_' || c == ':' }
+
+/// Compares the names of the first reads of both streams, file by file.
+fn Stream.match_names(s: Stream, t: Stream) fails { InputError } {
+	for i in 0..std.num.min(s.heads.len(), t.heads.len()) {
+		for j in 0..std.num.min(s.heads[i].len(), t.heads[i].len()) {
+			let (a, b) = (s.heads[i][j].clone(), t.heads[i][j].clone())
+			if same_fragment(std.bytes.of_str(a), std.bytes.of_str(b)) { continue }
+			fail wrong(names_differ(j + 1, a, b, "${s.names[i]} and ${t.names[i]}"))
+		}
+	}
+}
+
+/// The message about a read that has names of different fragments in two files. Both are empty if they are not known any more.
+fn names_differ(number: u64, a: str, b: str, files: str) -> str {
+	let advice = "the files must hold the same reads in the same order, or use --force"
+	if a == b { return "read $number has different names in the two files ($files); $advice" }
+	"read $number has the name $a in one file and $b in the other ($files); $advice"
+}
+
+/// What to call a stream in a message.
+fn Stream.label(s: Stream) -> str { if s.names.len() == 1 { s.names[0].clone() } else { "${s.names[0]} or a file after it" } }
+
+/// True when the text starts with four-line FASTQ records as far as it goes.
+fn four_line(d: [u8]) -> bool {
+	let at: u64 = 0
+	let n = d.len()
+	while at < n {
+		if d[at] != '@' { return false }
+		let h = std.bytes.find_byte(d, at, n, '\n')
+		if h == n { return true }
+		let e = std.bytes.find_byte(d, h + 1, n, '\n')
+		if e + 1 >= n { return true }
+		if d[e + 1] != '+' { return false }
+		let p = std.bytes.find_byte(d, e + 1, n, '\n')
+		let end = p + e - h
+		if end >= n { return true }
+		if d[end] != '\n' { return false }
+		at = end + 1
+	}
+	true
+}
+
+/// Closes the files, except those that are the standard streams.
+fn Stream.close(mut s: Stream) needs { std.sys.Fs } {
+	for raw in s.fds { if raw > 2 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } }
+	s.fds.clear()
+}
+
+/// A decoder that decodes the files of the stream in order.
+fn Stream.reader(s: Stream) -> InOrderDecoder { InOrderDecoder.new(s.id, s.names.clone(), s.fds.clone()) }
+
+/// Plans jobs for about `want` more bytes of the files; none if they have to be decoded in order.
+fn Stream.plan(mut s: Stream, want: u64, mut jobs: Vec<Job>) {
+	let left = want
+	while left > 0 && !s.serial && s.file < s.fds.len() {
+		let size = s.sizes[s.file]
+		let to = std.num.min(size, s.at + JOB_BYTES)
+		let (file, fd, bgzf) = (s.file, s.fds[s.file], s.bgzf[s.file])
+		jobs.push(Job { stream: s.id, file, order: s.order, fd, from: s.at, to, size, bgzf })
+		s.order += 1
+		left -= std.num.min(left, to - s.at)
+		s.bytes += to - s.at
+		s.at = to
+		if to == size {
+			s.file += 1
+			s.at = 0
+		}
+	}
+}
+
+/// Checks that a piece begins where the one before it ended, which fails if a block is damaged. Returns what is wrong, or an
+/// empty string.
+fn Stream.check_seam(mut s: Stream, g: DecodedPiece) -> str {
+	if !s.serial && s.next_from != 0 && g.from != s.next_from && g.own > 0 {
+		return "damaged BGZF block near byte ${s.next_from} of an input file"
+	}
+	if g.end_of_file { s.next_from = 0 } else if g.own > 0 || g.to > g.from { s.next_from = g.to }
+	""
+}
+
+/// Whether the last `n` lines are blank.
+fn DecodedPiece.ends_blank(g: DecodedPiece, n: u64, whole: bool) -> bool {
+	if g.own < n || (g.own == n && !whole) { return false }
+	for i in 0..std.num.min(n + 1, g.own) { if g.text[g.own - 1 - i] != '\n' { return false } }
+	true
+}
+
+/// Ends the last line of a file whose last piece is `g`, and drops the blank lines after the last record, for which
+/// `file_lines` is the number of lines in the file. `whole` says whether a line begins with the piece. Four blank lines are no record.
+fn DecodedPiece.end_file(mut g: DecodedPiece, mut file_lines: u64, whole: bool) {
+	if g.own > 0 && g.text[g.own - 1] != '\n' {
+		g.text.truncate(g.own)
+		g.text.push('\n')
+		g.own += 1
+		g.lines += 1
+		file_lines += 1
+		if g.lines % LINES_PER_MARK == 0 { g.marks.push(g.own.to_u32()) }
+	}
+	while g.ends_blank(1, whole) && (file_lines % 4 != 0 || g.ends_blank(4, whole)) {
+		g.own -= 1
+		g.lines -= 1
+		file_lines -= 1
+	}
+	g.text.truncate(g.own)
+	g.marks.truncate(std.num.min(g.marks.len(), g.lines / LINES_PER_MARK))
+}
+
+/// Appends a decoded piece; pieces arrive in order. Ends every file on a whole line. Returns
+/// what is wrong with the input, or an empty string.
+fn Stream.accept(mut s: Stream, move g: DecodedPiece) -> str {
+	let bad = s.check_seam(g)
+	if bad.len() > 0 { return bad }
+	s.file_lines += g.lines
+	if g.end_of_file {
+		g.end_file(mut s.file_lines, s.whole)
+		if s.file_lines % 4 != 0 { return "an input file ends in the middle of a record" }
+		s.file_lines = 0
+	}
+	if g.own > 0 { s.whole = g.text[g.own - 1] == '\n' }
+	g.first = s.lines
+	s.lines += g.lines
+	s.text_bytes += g.own
+	if g.own > 0 { s.segs.push(move g) }
+	""
+}
+
+/// Takes the pieces decoded in a round, in any order. Returns what is wrong with the input, or an empty string.
+fn Stream.receive(mut s: Stream, move made: Vec<DecodedPiece>) -> str {
+	made.sort_by_key({ g => g.order })
+	for g in move made {
+		let bad = if s.packs { s.accept_packed(move g) } else { s.accept(move g) }
+		if bad.len() > 0 { return bad }
+	}
+	if !s.serial && s.file == s.fds.len() { s.ended = true }
+	if !s.packs { s.join() }
+	""
+}
+
+/// Completes the pieces' tails with the text that has arrived since. The pieces are always indexed, as binding one to a name
+/// would copy its text.
+fn Stream.join(mut s: Stream) {
+	let n = s.segs.len()
+	for i in 0..n {
+		if s.segs[i].tail >= 4 && s.segs[i].text.len() >= s.segs[i].own + SPARE_BYTES { continue }
+		let extra: Vec<u8> = []
+		let lines: u64 = 0
+		let j = i + 1
+		while lines < 4 && j < n {
+			let own = s.segs[j].own
+			let at: u64 = 0
+			while lines < 4 && at < own {
+				let e = std.bytes.find_byte(s.segs[j].text, at, own, '\n')
+				if e < own { lines += 1; e += 1 }
+				extra.push_bytes(s.segs[j].text.view_of()[at..e])
+				at = e
+			}
+			j += 1
+		}
+		for _k in 0..SPARE_BYTES { extra.push(0) }
+		let own = s.segs[i].own
+		s.segs[i].text.truncate(own)
+		s.segs[i].text.push_bytes(extra)
+		s.segs[i].tail = lines
+	}
+}
+
+/// Complete records that have arrived so far, counted from the stream's start.
+fn Stream.records(s: Stream) -> u64 { s.lines / 4 }
+
+/// Drops the pieces that end before record `r` and gives their texts to `spare`. The line end before that record is kept, as
+/// `find` needs it, unless the stream ends there.
+fn Stream.release(mut s: Stream, r: u64, mut spare: Vec<Vec<u8>>) {
+	let keep: Vec<DecodedPiece> = []
+	let old = std.mem.take(mut s.segs)
+	for g in move old {
+		let end = g.first + g.lines
+		let over = end < 4 * r || (end == 4 * r && s.ended && s.lines == 4 * r)
+		if over { spare.push(move g.text) } else { keep.push(move g) }
+	}
+	s.segs = move keep
+}
+
+/// Reading position in a stream: a piece, and a place in its text or the number of a packed read in it.
+@derive(Copy)
+struct Cursor { seg: u64, at: u64 }
+
+/// Moves a cursor that is behind the text of its piece to the piece that holds its place.
+@inline
+@overflow(wrap)
+fn to_own_piece(segs: [DecodedPiece], mut c: Cursor) {
+	while c.seg + 1 < segs.len() && c.at >= segs[c.seg].own {
+		c.at -= segs[c.seg].own
+		c.seg += 1
+	}
+}
+
+/// The start of record `r`, which is behind line end `4 * r - 1`, counted from 0.
+@overflow(wrap)
+fn Stream.find(s: Stream, r: u64) -> Cursor {
+	if r == 0 {
+		let c = Cursor { seg: 0, at: 0 }
+		to_own_piece(s.segs, mut c)
+		return c
+	}
+	let nl = 4 * r - 1
+	let lo = first_where(1, s.segs.len(), { i => s.segs[i].first > nl }) - 1
+	let k = nl - s.segs[lo].first + 1
+	let at: u64 = if k >= LINES_PER_MARK { s.segs[lo].marks[k / LINES_PER_MARK - 1].to_u64() } else { 0 }
+	let end = s.segs[lo].text.len()
+	for _i in 0..k % LINES_PER_MARK { at = std.bytes.find_byte(s.segs[lo].text, at, end, '\n') + 1 }
+	let c = Cursor { seg: lo, at }
+	to_own_piece(s.segs, mut c)
+	c
+}
+
+/// Where a record's parts lie in its piece's text, and whether it is well formed.
+@derive(Copy)
+struct Record { name: u64 = 0, name_end: u64 = 0, seq: u64 = 0, len: u64 = 0, qual: u64 = 0, good: bool }
+
+fn Record.none(good: bool) -> Record { Record { good } }
+
+/// Reads the record at the cursor and moves past it.
+@inline
+@overflow(wrap)
+fn next_record(segs: [DecodedPiece], mut c: Cursor) -> Record {
+	let t = segs[c.seg].text.view_of()
+	let n = t.len()
+	let h = std.bytes.find_byte(t, c.at, n, '\n')
+	if h + 1 >= n { return Record.none(false) }
+	let e = std.bytes.find_byte(t, h + 1, n, '\n')
+	if e + 3 >= n { return Record.none(false) }
+	let q = if t[e + 2] == '\n' { e + 3 } else { std.bytes.find_byte(t, e + 1, n, '\n') + 1 }
+	let len = e - h - 1
+	let good = t[c.at] == '@' && t[e + 1] == '+' && q + len < n && t[q + len] == '\n'
+	let r = Record { name: c.at + 1, name_end: h, seq: h + 1, len, qual: q, good }
+	if len > 0 && t[e - 1] == '\r' { r.len = len - 1 }
+	c.at = q + len + 1
+	to_own_piece(segs, mut c)
+	r
+}
+
+/// The length of the name in `d[from..to]` without the comment after it, at most 65535.
+@inline
+fn name_length(d: [u8], from: u64, to: u64) -> u64 {
+	let i = from
+	while i < to && d[i] > 32 { i += 1 }
+	std.num.min(i - from, 65535)
+}
+
+/// A record's name without the comment.
+fn name_of(t: [u8], x: Record) -> [u8] { t[x.name..x.name + name_length(t, x.name, x.name_end)] }
+
+fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+/// Bases of the stream's first read after cutting it; NONE if the read is malformed.
+fn Stream.first_length(s: Stream, span: Piece) -> u64 {
+	if s.packs { return s.packed[0].length(0) }
+	let c = s.find(0)
+	let g = c.seg
+	let x = next_record(s.segs, mut c)
+	if !x.good { return NONE }
+	let part: Vec<u8> = []
+	span.cut(s.segs[g].text, x.seq, x.len, true, mut part)
+	part.len()
+}
+
+/// The length of the longest read in `[from, to)` after cutting it. Malformed records are reported when they are mapped.
+fn Stream.longest(s: Stream, from: u64, to: u64, span: Piece) -> u64 {
+	let top: u64 = 0
+	if from >= to { return top }
+	if s.packs {
+		let c = s.find_packed(from)
+		for _i in from..to {
+			top = std.num.max(top, s.packed[c.seg].length(c.at))
+			step_packed(s.packed, mut c)
+		}
+		return top
+	}
+	let c = s.find(from)
+	let part: Vec<u8> = []
+	for _i in from..to {
+		let g = c.seg
+		let x = next_record(s.segs, mut c)
+		if !x.good { break }
+		if !span.plain() { cut_record(span, s.segs[g].text, mut x, mut part) }
+		top = std.num.max(top, x.len)
+	}
+	top
+}

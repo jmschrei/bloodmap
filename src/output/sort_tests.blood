@@ -1,0 +1,222 @@
+/// Tests of sorting the fragments of a bin and of removing duplicates.
+namespace bloodmap
+
+/// Two sequences of four pages each.
+fn files_layout() -> Layout {
+	Layout {
+		starts: [PAD, 5 * PAD], lens: [3 * PAD, 2 * PAD], names: [std.bytes.of_str("chr1"), std.bytes.of_str("II")],
+		page: [NO_SEQ, 0, 0, 0, NO_SEQ, 1, 1, NO_SEQ, NO_SEQ],
+	}
+}
+
+/// A store that holds these words in bin 0, as an even bin.
+fn files_store(recs: [u64], codes: [u64], s: Style) -> Store {
+	let k = Worker.new()
+	k.out = recs.to_vec()
+	k.out_bc = codes.to_vec()
+	k.bin(Borders { bounds: [], spans: [] }, s)
+	std.mem.replace(mut k.store, Store.new())
+}
+
+/// A kept fragment.
+@derive(Copy, Eq, Show)
+struct FilesKept { x: u64, code: u64, q: u64, seq: u64, copies: u64 }
+
+/// Every kept fragment of a bin.
+fn files_kept(mut k: Worker, s: Style, all: [Store]) -> Vec<FilesKept> {
+	let lay = files_layout()
+	let b = k.open_bin(s, BinPart.whole(0), all)
+	let out: Vec<FilesKept> = []
+	while k.next_kept(mut b, s, lay) { out.push(FilesKept { x: b.x, code: b.code, q: b.q, seq: b.seq, copies: b.copies }) }
+	k.close_bin(s, BinPart.whole(0), move b)
+	out
+}
+
+test "fragments without barcodes are sorted by their words" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let s = files_style()
+	s.even = true
+	let k = Worker.new()
+	for n in [0u64, 1, 700] {
+		let (x, y): (Vec<u64>, Vec<u64>) = ([], [])
+		for _i in 0..n { x.push(r.pick(1 << 44)); y.push(r.pick(1 << 44)) }
+		let b = k.open_bin(s, BinPart.whole(0), [files_store(x, [], s), Store.new(), files_store(y, [], s)])
+		x.append_copy(y)
+		x.sort_u64()
+		assert b.n == 2 * n && b.recs == x
+	}
+}
+
+test "fragments with barcodes are sorted by place, barcode and record" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let s = files_style()
+	s.even = true
+	s.cells = true
+	let k = Worker.new()
+	for (n, places) in [(0u64, 1u64), (1, 1), (2, 1), (24, 1), (25, 1), (500, 1), (500, 200), (500, 1 << 20)] {
+		let all: Vec<Store> = []
+		let want: Vec<(u64, u64, u64)> = []
+		for _t in 0..2u64 {
+			let (x, c): (Vec<u64>, Vec<u64>) = ([], [])
+			for _i in 0..n {
+				x.push(pack_record(r.pick(places), 40 + r.pick(2) * 65000, r.pick(61), r.pick(2) == 1))
+				c.push(if r.pick(2) == 0 { r.pick(4) } else { r.pick_any() })
+				want.push((x[x.len() - 1] >> 8, c[c.len() - 1], x[x.len() - 1]))
+			}
+			all.push(files_store(x, c, s))
+		}
+		want.sort_unstable()
+		let b = k.open_bin(s, BinPart.whole(0), all)
+		assert b.n == 2 * n && b.recs.len() == 4 * n
+		for i in 0..b.n { assert b.recs[2 * i] == want[i].2 && b.recs[2 * i + 1] == want[i].1 }
+		k.close_bin(s, BinPart.whole(0), move b)
+	}
+}
+
+test "only the records of one place are sorted by barcode" {
+	for n in [3u64, 30] {
+		let recs: Vec<u64> = [9, 9]
+		for i in 0..n { recs.push(100 - i); recs.push((n - i) / 2) }
+		recs.push(1)
+		recs.push(1)
+		sort_cells(mut recs, 1, n + 1)
+		assert recs[0] == 9 && recs[1] == 9 && recs[2 * n + 2] == 1 && recs[2 * n + 3] == 1
+		for i in 2..n + 1 {
+			let (a, b) = (recs[2 * i - 1], recs[2 * i + 1])
+			assert a < b || (a == b && recs[2 * i - 2] < recs[2 * i])
+		}
+	}
+}
+
+test "packed fragments come back sorted by place, length and barcode, with all or no quality" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let s = files_style()
+	s.packed = true
+	s.cells = true
+	s.quality = 30
+	let bin: u64 = 3 << 20
+	let k = Worker.new()
+	let want: Vec<(u64, u64, u64)> = []
+	let all: Vec<Store> = []
+	for _t in 0..2u64 {
+		for _i in 0..[1u64, 255, 256, 700][seed % 4] {
+			let (start, len) = (bin + [r.pick(50), 1048575 - r.pick(50)][r.pick(2)], [50u64, 51, 2047][r.pick(3)])
+			let (quality, code) = (r.pick(61), [0u64, 1, 4294967295][r.pick(3)])
+			k.out.push(pack_record(start, len, quality, r.pick(2) == 1))
+			k.out_bc.push(code)
+			want.push(((start << 24) | (len << 8), code, if quality >= 30 { 252 } else { 0 }))
+		}
+		k.bin(Borders { bounds: [], spans: [] }, s)
+		all.push(std.mem.replace(mut k.store, Store.new()))
+	}
+	want.sort_unstable()
+	let first = k.open_bin(s, BinPart.whole(3), all)
+	k.close_bin(s, BinPart.whole(3), move first)
+	let b = k.open_bin(s, BinPart.whole(3), all)
+	assert b.n == want.len() && b.recs.len() == 2 * b.n
+	for i in 0..b.n { assert b.recs[2 * i] == want[i].0 | want[i].2 && b.recs[2 * i + 1] == want[i].1 }
+}
+
+test "pairs at one place have the same start and length, single reads the same start and strand" {
+	let x = pack_record(100, 50, 9, true)
+	assert same_place(x, pack_record(100, 50, 30, false), false)
+	assert !same_place(x, pack_record(100, 51, 9, true), false)
+	assert !same_place(x, pack_record(101, 50, 9, true), false)
+	assert same_place(x, pack_record(100, 51, 30, true), true)
+	assert !same_place(x, pack_record(100, 50, 9, false), true)
+	assert !same_place(x, pack_record(101, 50, 9, true), true)
+}
+
+test "the best of the copies is kept, the first among equals, and they are counted" {
+	let s = files_style()
+	s.even = true
+	s.dedup = true
+	s.quality = 30
+	let at = PAD + 100
+	let x: Vec<u64> = [
+		pack_record(at, 50, 40, true), pack_record(at, 50, 60, false), pack_record(at, 50, 60, true), pack_record(at, 50, 3, true),
+		pack_record(at, 51, 29, true), pack_record(at + 1, 50, 30, true), pack_record(5 * PAD, 50, 33, false),
+		pack_record(at, 51, 28, false),
+	]
+	let k = Worker.new()
+	assert files_kept(mut k, s, [files_store(x, [], s)]) == [
+		FilesKept { x: x[1], code: 0, q: 60, seq: 0, copies: 4 },
+		FilesKept { x: x[5], code: 0, q: 30, seq: 0, copies: 1 },
+		FilesKept { x: x[6], code: 0, q: 33, seq: 1, copies: 1 },
+	]
+	s.dedup = false
+	s.quality = 0
+	let all = files_kept(mut k, s, [files_store(x, [], s)])
+	assert all.len() == 8
+	for y in all { assert y.copies == 1 }
+}
+
+test "copies are those within a cell" {
+	let s = files_style()
+	s.even = true
+	s.dedup = true
+	s.cells = true
+	let x = pack_record(PAD, 50, 40, true)
+	let k = Worker.new()
+	let got = files_kept(mut k, s, [files_store([x, x, x, x, x + (1 << 24)], [5, 6, 5, 5, 5], s)])
+	assert got == [
+		FilesKept { x: x, code: 5, q: 40, seq: 0, copies: 3 },
+		FilesKept { x: x, code: 6, q: 40, seq: 0, copies: 1 },
+		FilesKept { x: x + (1 << 24), code: 5, q: 40, seq: 0, copies: 1 },
+	]
+}
+
+test "records of a file have their number of copies in the lowest byte" {
+	let s = files_style()
+	s.even = true
+	s.dedup = true
+	s.counted = true
+	let x = (PAD << 24) | (50 << 8)
+	let k = Worker.new()
+	assert files_kept(mut k, s, [files_store([x | 3, x | 255, x + (1 << 24) + 7], [], s)]) == [
+		FilesKept { x: x | 255, code: 0, q: 63, seq: 0, copies: 258 },
+		FilesKept { x: x + (1 << 24) + 7, code: 0, q: 1, seq: 0, copies: 7 },
+	]
+}
+
+test "single reads that share start and strand are copies whatever their lengths" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let s = files_style()
+	s.even = true
+	s.dedup = true
+	s.marks.single = true
+	s.cells = seed % 2 == 1
+	let (x, c): (Vec<u64>, Vec<u64>) = ([], [])
+	for _i in 0..300u64 {
+		x.push(pack_record(PAD + r.pick(if seed < 4 { 20 } else { 300 }), 40 + r.pick(5), r.pick(61), r.pick(2) == 1))
+		c.push(if s.cells { r.pick(3) } else { 0 })
+	}
+	let k = Worker.new()
+	let got = files_kept(mut k, s, [files_store(x, c, s)])
+	let sum: u64 = 0
+	for i in 0..got.len() {
+		let y = got[i]
+		let (n, best) = (0u64, 0u64)
+		for j in 0..x.len() {
+			if start_in(x[j]) != start_in(y.x) || is_forward(x[j]) != is_forward(y.x) || c[j] != y.code { continue }
+			n += 1
+			best = std.num.max(best, quality_of(x[j]))
+		}
+		assert y.copies == n && y.q == best
+		sum += n
+		if i == 0 { continue }
+		let last = got[i - 1]
+		assert (start_in(last.x), is_forward(last.x), last.code) < (start_in(y.x), is_forward(y.x), y.code)
+	}
+	assert sum == 300
+}
+
+test "the buffers of a bin are used again" {
+	let s = files_style()
+	s.even = true
+	let k = Worker.new()
+	let b = k.open_bin(s, BinPart.whole(0), [files_store([3, 2], [], s)])
+	k.close_bin(s, BinPart.whole(0), move b)
+	assert k.order == [2, 3]
+	assert k.open_bin(s, BinPart.whole(0), [files_store([4], [], s)]).recs == [4]
+}

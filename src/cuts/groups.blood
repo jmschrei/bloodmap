@@ -1,0 +1,141 @@
+/// Peaks of each group of cells, and the one set that they are merged into.
+///
+/// Peaks that only a small group has are lost among the cuts of all cells. So they are called on the cuts of each group by itself.
+/// To count in, one set is needed whose peaks do not overlap, so those of all groups are joined where they do. To keep only the best of
+/// them, as ArchR does, would favour short ones: on 12 groups of a PBMC library it left 45% of the cuts in peaks, and this 55%.
+namespace bloodmap
+
+/// The cuts of a group in bins like those of the library, and how many of them count for peaks, as they are not on chrM.
+struct GroupCuts { bins: Vec<Cuts> = [], used: u64 = 0 }
+
+/// Deals the cuts of a bin out to the groups. `starts` and `ends` have a buffer for each group.
+@overflow(wrap)
+fn Cuts.deal(
+	c: Cuts, s: CutSettings, lay: Layout, slots: BarcodeCounts, mut starts: Vec<Vec<u64>>, mut ends: Vec<Vec<u64>>, mut used: Vec<u64>,
+) {
+	for i in 0..c.places.len() {
+		let at = slots.find(c.codes[i].to_u64())
+		if slots.keys[at] == NONE { continue }
+		let g = slots.counts[at]
+		let seq = lay.page[c.places[i].to_u64() / PAD].to_u64()
+		let (up, down, one, two) = c.of_fragment(s, i)
+		if one { starts[g].push(up) }
+		if two { ends[g].push(down) }
+		if seq != s.mito { used[g] += (if one { 1 } else { 0 }) + (if two { 1 } else { 0 }) }
+	}
+}
+
+/// The cuts of each group, in the order of the tracks.
+fn split_cuts(s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], groups: CellTracks) -> Vec<GroupCuts>
+	needs { std.tasks.Tasks }
+{
+	let n = groups.names.len()
+	let next = std.sync.Atomic.new<u64>(0)
+	let all: Vec<GroupCuts> = []
+	for _g in 0..n { all.push(GroupCuts {}) }
+	let done = std.sync.Mutex.new(move all)
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let starts: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(n, [])
+		let ends: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(n, [])
+		let used: Vec<u64> = Vec.filled<u64>(n, 0)
+		let mine: Vec<(u64, Cuts)> = []
+		let i: u64 = 0
+		while ws[0].claim(next, bins.len(), mut i) {
+			bins[i].deal(s, lay, groups.slots, mut starts, mut ends, mut used)
+			for g in 0..n {
+				if starts[g].len() + ends[g].len() == 0 { continue }
+				mine.push((g, Cuts.pack(bins[i].bin, starts[g], mut ends[g])))
+				starts[g].clear()
+				ends[g].clear()
+			}
+		}
+		done.with({ mut d =>
+			for (g, c) in move std.mem.take(mut mine) { d[g].bins.push(move c) }
+			for g in 0..n { d[g].used += used[g] }
+		})
+	})
+	let out = std.sync.Mutex.into_inner(move done)
+	for g in 0..n { out[g].bins.sort_by_key({ c => c.bin }) }
+	out
+}
+
+/// A peak of a group, and the share that its score has in the sum of the group's scores: as scores grow with the cuts of a group, those
+/// of a large group would seem better otherwise.
+struct GroupPeak { called: ScoredPeak, share: f64 }
+
+/// Joins peaks that overlap or touch into one, with the summit, scores and name of the best of them.
+fn join_peaks(move all: Vec<GroupPeak>) -> Vec<ScoredPeak> {
+	all.sort_by_key({ x => (x.called.peak.start, x.called.peak.end) })
+	let out: Vec<ScoredPeak> = []
+	let best: f64 = 0.0
+	for x in all {
+		let n = out.len()
+		if n == 0 || x.called.peak.start > out[n - 1].peak.end {
+			out.push(x.called.clone())
+			best = x.share
+			continue
+		}
+		let (start, end) = (out[n - 1].peak.start, std.num.max(out[n - 1].peak.end, x.called.peak.end))
+		if x.share > best { out[n - 1] = x.called.clone(); best = x.share }
+		out[n - 1].peak.start = start
+		out[n - 1].peak.end = end
+	}
+	out
+}
+
+/// The name of a group as a part of a file's name.
+fn file_name(group: str) -> str {
+	let out: Vec<u8> = []
+	for c in std.bytes.of_str(group) {
+		let plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-' || c >= 128
+		out.push(if plain { c } else { '_' })
+	}
+	text_of(out)
+}
+
+/// The path of the peaks of each group.
+fn group_files(folder: str, groups: [str]) -> Vec<str> fails { InputError } {
+	let out: Vec<str> = []
+	for x in groups {
+		let path = "$folder/${file_name(x)}.narrowPeak"
+		if is_one_of(path, out) { fail wrong("--group-peaks: two of the names would both be written to $path; change one") }
+		out.push(path)
+	}
+	out
+}
+
+/// Calls the peaks of each group, writes them into the folder of --group-peaks, and merges them. Writes the merged ones as
+/// --call-peaks and returns them to count in.
+fn call_groups(
+	mut outs: Outputs, o: Options, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], groups: CellTracks, what: str,
+) -> Vec<Peak> needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let begun = std.perf.now_ns()
+	let quiet = o.clone()
+	quiet.signal = ""
+	quiet.bigwig = ""
+	let files = group_files(o.group_peaks, groups.names)?
+	try { std.sys.Fs.make_dir_all(o.group_peaks)? } catch { _ => fail wrong("cannot make the folder ${o.group_peaks}") }
+	let all: Vec<GroupPeak> = []
+	let cuts = split_cuts(s, mut workers, lay, bins, groups)
+	for g in 0..files.len() {
+		let t = PeakTest.of(o, cuts[g].used, lay)
+		let hills = scan_genome(mut outs, quiet, true, s, t, mut workers, lay, cuts[g].bins)?
+		let lines = t.scored(pick_lines(o, t, mut workers, lay, cuts[g].bins, move hills)?)
+		write_peaks(mut outs, files[g], lines, lay)?
+		let kind = if o.summits { "summits" } else { "peaks" }
+		std.sys.Stdio.eprintln("${groups.names[g]}: ${groups.fragments[g]} fragments, ${lines.len()} $kind.")
+		let sum: f64 = 0.0
+		for x in lines { sum = sum + x.score }
+		for x in highest_summits(lines) {
+			let called = x.clone()
+			called.name = "${groups.names[g]}_${x.name}"
+			all.push(GroupPeak { called, share: x.score / sum })
+		}
+	}
+	let merged = join_peaks(move all)
+	if o.peaks.len() > 0 { write_peaks(mut outs, o.peaks, merged, lay)? }
+	std.sys.Stdio.eprintln("Merged the peaks of ${files.len()} ${what}s into ${merged.len()} in ${seconds(begun)}.")
+	let out: Vec<Peak> = []
+	for x in merged { out.push(x.peak.clone()) }
+	out
+}

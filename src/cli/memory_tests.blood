@@ -1,0 +1,99 @@
+/// Tests of what is known about memory and CPUs, with files as Linux writes them.
+namespace bloodmap
+
+/// Puts a file where Linux has it.
+fn cli_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+	std.sys.Fs.make_dir_all(folder_name(folder_of(path)))?
+	std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "the number behind a word in a file" {
+	provide { std.sys.MemFs } {
+		cli_put("/p/a", "MemTotal:   7 kB\nMemFree:12 kB\nLast: 340")?
+		assert first_number("/p/a", "MemTotal:") == 7 && first_number("/p/a", "MemFree:") == 12 && first_number("/p/a", "Last:") == 340
+		assert first_number("/p/a", "Swap:") == NONE && first_number("/p/a", "") == NONE && first_number("/p/b", "") == NONE
+		cli_put("/p/f", "Last:")?
+		assert first_number("/p/f", "Last:") == NONE
+		cli_put("/p/c", "109\n")?
+		assert first_number("/p/c", "") == 109
+		cli_put("/p/d", "max\n")?
+		assert first_number("/p/d", "") == NONE
+		cli_put("/p/e", "123456789012345678901234567890")?
+		assert first_number("/p/e", "") == 123456789012345678
+	}
+}
+
+test "without control groups the machine says how much memory is free" {
+	provide { std.sys.MemFs } {
+		assert free_memory() == NONE
+		cli_put("/proc/meminfo", "MemTotal: 100 kB\nMemAvailable:      50 kB\n")?
+		assert free_memory() == 51200
+		cli_put("/proc/self/cgroup", "4:memory:/job\n0::/\n")?
+		cli_put("/sys/fs/cgroup/job/memory.max", "1000\n")?
+		cli_put("/sys/fs/cgroup/job/memory.stat", "anon 0\n")?
+		assert free_memory() == 51200
+	}
+}
+
+test "every control group above a process can limit its memory" {
+	provide { std.sys.MemFs } {
+		cli_put("/proc/meminfo", "MemAvailable: 50 kB\n")?
+		cli_put("/proc/self/cgroup", "0::/a/b\n")?
+		cli_put("/sys/fs/cgroup/a/memory.max", "9000\n")?
+		assert free_memory() == 51200
+		cli_put("/sys/fs/cgroup/a/memory.stat", "anon 1000\nfile 5\n")?
+		cli_put("/sys/fs/cgroup/a/b/memory.max", "max\n")?
+		cli_put("/sys/fs/cgroup/a/b/memory.stat", "anon 700\n")?
+		assert free_memory() == 8000
+		cli_put("/sys/fs/cgroup/a/b/memory.max", "2000\n")?
+		assert free_memory() == 1300
+		cli_put("/sys/fs/cgroup/a/b/memory.max", "600\n")?
+		assert free_memory() == 0
+		cli_put("/sys/fs/cgroup/a/b/memory.max", "900000\n")?
+		cli_put("/sys/fs/cgroup/a/memory.max", "900000\n")?
+		assert free_memory() == 51200
+	}
+}
+
+test "tenths of a gigabyte, rounded down" {
+	assert gigabytes(0) == "0.0 GB" && gigabytes(99999999) == "0.0 GB" && gigabytes(100000000) == "0.1 GB"
+	assert gigabytes(1999999999) == "1.9 GB" && gigabytes(12345678901) == "12.3 GB"
+}
+
+test "the CPUs of a process are the bits of its mask" {
+	provide { std.sys.MemFs } {
+		assert own_cpus() == 1
+		for (mask, n) in [
+			("1", 1u64), ("2", 1), ("4", 1), ("8", 1), ("7", 3), ("9", 2), ("a", 2), ("f", 4), ("ff,ffffffff", 40),
+			("80000000,00000001", 2), ("0", 1),
+		] {
+			cli_put("/proc/self/status", "Name:\tx\nCpus_allowed:\t$mask\nCpus_allowed_list:\t0-99\n")?
+			assert own_cpus() == n
+		}
+		cli_put("/proc/self/status", "Name:\tffff\nCpus_allowed_list:\t0-99\n")?
+		assert own_cpus() == 1
+	}
+}
+
+test "an index that does not fit stops a run, unless it is forced" {
+	provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+		demand_memory(NONE - 1, false)?
+		cli_put("/proc/meminfo", "MemAvailable: 1000000 kB\n")?
+		demand_memory(1024000000, false)?
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		let state = "this index takes 1.0 GB of memory, and 1.0 GB can be used"
+		assert cli_said(try demand_memory(1024000001, false)) == "$state; ask for more, or try all the same with --force"
+		demand_memory(1024000001, true)?
+		assert std.sys.Stdio.Capture.stderr_text()? == "Note: $state.\n"
+	}
+}
+
+test "a warning if there is less memory than needed" {
+	provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+		cli_put("/proc/meminfo", "MemAvailable: 1000000 kB\n")?
+		warn_of_memory(1024000000, "it takes", "so")
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		warn_of_memory(2500000000, "it takes", "so")
+		assert std.sys.Stdio.Capture.stderr_text()? == "Note: it takes about 2.5 GB of memory, and 1.0 GB can be used; so.\n"
+	}
+}

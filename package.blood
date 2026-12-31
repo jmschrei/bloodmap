@@ -1,0 +1,7 @@
+Package {
+	name: "bloodmap"
+	version: "0.1.0"
+	entry: "bloodmap.main"
+	toolchain: "0.0.23"
+	ffi: Ffi { symbols: ["madvise"] }
+}

@@ -1,0 +1,256 @@
+/// Tests of the parts of a mapping run that need no index.
+namespace bloodmap
+
+/// A stream that has received these pieces of one file.
+fn run_stream(name: str, pieces: [str]) -> Stream {
+	let s = Stream { id: 0, names: [name.clone()] }
+	let made: Vec<DecodedPiece> = []
+	for i in 0..pieces.len() {
+		let g = DecodedPiece.new(std.bytes.of_str(pieces[i]), 0, i)
+		g.own = pieces[i].len()
+		g.end_of_file = i + 1 == pieces.len()
+		g.count_lines()
+		made.push(move g)
+	}
+	let bad = s.receive(move made)
+	assert bad == ""
+	s
+}
+
+/// The record of a read with qualities of 40, or of 5 for bases in lower case, which become capitals.
+fn run_record(name: str, bases: str) -> str {
+	let (seq, qual) = ("", "")
+	for c in std.bytes.of_str(bases) {
+		let low = c >= 'a'
+		seq.push(text_of([if low { c - 32 } else { c }]))
+		qual.push(if low { "&" } else { "I" })
+	}
+	"@$name\n$seq\n+\n$qual\n"
+}
+
+/// The same stream with its reads packed.
+fn run_packed(name: str, text: str) -> Stream {
+	let s = Stream { id: 0, names: [name.clone()], packs: true }
+	s.loose = std.bytes.of_str(text)
+	let bad = s.pack_loose()
+	assert bad == ""
+	s.ended = true
+	s
+}
+
+/// The gate of a run with options `o` whose barcodes, of `bc_len` bases, are in the stream `cells`.
+fn run_gate(o: Options, cells: u64, bc_len: u64) -> Gate {
+	let known = Barcodes { span: o.span_bc.clone(), len: bc_len, lists: [], names: Translation.none() }
+	choose_gate(o, mut known, cells, AdapterPattern.none())
+}
+
+/// Two sequences, of 1000 and 500 bases.
+fn run_layout() -> Layout {
+	Layout { starts: [PAD, 3 * PAD], lens: [1000, 500], names: [b"chr1".to_vec(), b"chr2".to_vec()], page: [NO_SEQ, 0, NO_SEQ, 1, NO_SEQ] }
+}
+
+/// Settings of cuts that keep none.
+fn run_marks() -> CutSettings {
+	CutSettings {
+		on: false, cells: false, single: false, shift: Shift {}, quality: false, mito: NONE, cell_list: CellList.none(),
+	}
+}
+
+test "a worker takes each job once, and none behind the last or after a problem" {
+	let next = std.sync.Atomic.new<u64>(0)
+	let k = Worker.new()
+	let i: u64 = 9
+	assert k.claim(next, 2, mut i) && i == 0
+	assert k.claim(next, 2, mut i) && i == 1
+	assert !k.claim(next, 2, mut i)
+	k.problem = "x"
+	assert !k.claim(next, 100, mut i)
+}
+
+test "buffers go round, the last one first" {
+	let p = Pool {}
+	assert p.take().len() == 0
+	p.give([[1u8].to_vec(), [2u8].to_vec()], [])
+	assert p.take() == [2] && p.take() == [1] && p.take().len() == 0
+}
+
+test "packed buffers come back empty if they held more than 8 reads, and else not" {
+	let (small, large) = (PackedReads { recs: Vec.filled<u64>(8, 1) }, PackedReads { recs: Vec.filled<u64>(9, 1), first: 5 })
+	let p = Pool {}
+	p.give([], [move small, move large])
+	assert p.pads.len() == 1 && p.pads[0].recs.len() == 0 && p.pads[0].first == 0
+}
+
+test "a piece for a range of the input is of its stream and order" {
+	let j = Job { stream: 3, file: 0, order: 7, fd: 0, from: 0, to: 0, size: 0, bgzf: false }
+	let p = Pool {}
+	p.give([[1u8].to_vec()], [])
+	p.pads.push(PackedReads { first: 5 })
+	let packed = p.piece(j, true)
+	assert packed.stream == 3 && packed.order == 7 && packed.reads.first == 5 && p.free.len() == 1 && p.pads.len() == 0
+	assert p.piece(j, true).reads.first == 0
+	let text = p.piece(j, false)
+	assert text.stream == 3 && text.order == 7 && text.text == [1] && p.free.len() == 0
+}
+
+test "the problem of the earliest job is reported" {
+	let w = [Worker.new(), Worker.new(), Worker.new()]
+	assert first_problem(w) == ""
+	check_workers(w)?
+	w[2].problem = "late"
+	w[2].problem_at = 9
+	assert first_problem(w) == "late"
+	w[1].problem = "early"
+	w[1].problem_at = 3
+	assert first_problem(w) == "early"
+	w[0].problem = "first"
+	w[0].problem_at = 0
+	assert first_problem(w) == "first" && cli_said(try check_workers(w)) == "first"
+	w[0].problem = ""
+	assert cli_said(try check_workers(w)) == "early"
+}
+
+test "times have two decimal places" {
+	for (ms, text) in [(1u64, "0.00s"), (91, "0.09s"), (2341, "2.34s"), (61101, "61.10s")] {
+		let found = false
+		for _i in 0..1000u64 { if seconds(std.perf.now_ns() - ms * 1000000) == text { found = true } }
+		assert found
+	}
+}
+
+test "the numbers of reads and barcodes of all workers are added up" {
+	provide { std.sys.Stdio.Capture } {
+		let w = [Worker.new(), Worker.new()]
+		for i in 0..2u64 {
+			w[i].stats = Stats { mapped: 10 + i, unique: 5 + i }
+			w[i].listed = 1 + i
+			w[i].corrected = 20 + i
+			w[i].unlisted = 300 + i
+		}
+		let o = cli_map()
+		let g = run_gate(o, NONE, 0)
+		assert report_reads(50, w, g) == (21, 601)
+		let none = "Note: the input holds no reads.\n"
+		let counts = "Number of mapped reads: 21.\nNumber of uniquely mapped reads: 11.\n"
+		assert std.sys.Stdio.Capture.stderr_text()? == "Number of reads: 100.\n$counts"
+		std.sys.Stdio.Capture.clear_stderr()
+		g.paired = false
+		g.cells = 1
+		let _ = report_reads(50, w, g)
+		assert std.sys.Stdio.Capture.stderr_text()?
+			== "Number of reads: 50.\n${counts}Number of barcodes that are short, have an N or are of one base alone, left out: 601.\n"
+		std.sys.Stdio.Capture.clear_stderr()
+		g.listed = true
+		let _ = report_reads(0, w, g)
+		assert std.sys.Stdio.Capture.stderr_text()?
+			== "Number of reads: 0.\n${counts}Number of barcodes in whitelist: 3.\nNumber of corrected barcodes: 41.\n$none"
+	}
+}
+
+test "a small share of mapped reads is told, but not for a handful of reads" {
+	provide { std.sys.Stdio.Capture } {
+		let g = run_gate(cli_map(), NONE, 0)
+		for (mapped, records, single, told) in [
+			(199u64, 500u64, false, "19.9%"), (200, 500, false, ""), (0, 499, false, ""), (199, 1000, true, "19.9%"),
+			(2, 1000, false, "0.1%"),
+		] {
+			let w: Vec<Worker> = [Worker.new()]
+			w[0].stats.mapped = mapped
+			g.paired = !single
+			std.sys.Stdio.Capture.clear_stderr()
+			let _ = report_reads(records, w, g)
+			let text = std.sys.Stdio.Capture.stderr_text()?
+			assert text.contains("Note: only") == (told != "") && text.contains("only $told of the reads") == (told != "")
+			assert text.contains("two mates") == (told != "" && !single)
+		}
+	}
+}
+
+test "the gate has what the options say" {
+	let o = cli_map()
+	let g = run_gate(o, 2, 16)
+	assert g.paired && g.cells == 2 && g.bc_len == 16 && g.shift == Shift {} && !g.listed && g.errors == 1 && g.check_names && !g.tail.on
+	assert g.plain1 && g.plain2 && g.plain_bc && g.mates() == 2
+	o.span1 = Piece { from: [1], to: [-1], minus: false }
+	o.force = true
+	o.bc_errors = 0
+	o.whitelist.push("w")
+	let h = run_gate(o, 2, 16)
+	assert !h.plain1 && h.plain2 && h.plain_bc && h.span1.from == [1] && !h.check_names && h.errors == 0 && h.listed
+	o.span2 = Piece { from: [2], to: [-1], minus: false }
+	o.span_bc = Piece { from: [3], to: [-1], minus: false }
+	let i = run_gate(o, 2, 16)
+	assert !i.plain2 && !i.plain_bc && i.span2.from == [2] && i.span_bc.from == [3]
+}
+
+test "ends are moved as --shift says" {
+	let o = cli_map()
+	o.single = true
+	assert run_gate(o, NONE, 0).shift == Shift {} && run_gate(o, NONE, 0).mates() == 1
+	o.shift = Shift { start: 4, end: NONE - 4 }
+	assert run_gate(o, NONE, 0).shift == o.shift
+}
+
+test "the way fragments are written follows the options" {
+	provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+		let o = cli_map()
+		let known = Barcodes { span: Piece.whole(), len: 16, lists: [], names: Translation { from: std.Map.new<u64, str>(), len: 8 } }
+		let s = choose_style(o, mut known, run_layout(), run_marks())
+		assert s.quality == 30 && s.dedup && s.copies_known && !s.cells && !s.packed && !s.even && !s.counted && !s.gz
+		assert s.tabix == "" && s.bc_len == 16 && s.names.len == 8 && known.names.len == 0
+		let long = run_layout()
+		long.lens[1] = TABIX_LONGEST + 1
+		let plain = choose_style(o, mut known, long, run_marks())
+		assert plain.tabix == ""
+		o.output = "/w/o.bed.gz"
+		o.quality = 7
+		o.dedup = false
+		o.cells.push("b")
+		let t = choose_style(o, mut known, run_layout(), run_marks())
+		assert t.quality == 7 && !t.dedup && !t.copies_known && t.cells && t.gz && t.tabix == "/w/o.bed.gz.tbi"
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		let u = choose_style(o, mut known, long, run_marks())
+		assert u.gz && u.tabix == "" && std.sys.Stdio.Capture.stderr_text()?.starts_with("Note: a sequence is longer than 536870912 bases")
+	}
+}
+
+test "the length of barcodes comes from the first lane that has records" {
+	let o = cli_map()
+	let empty = Lane {}
+	let x = Rounds { streams: [], per: 2, lanes: [empty, Lane { from: 0, to: 1 }] }
+	for bases in ["", "", "ACGTACGT", "ACGTA"] { x.streams.push(run_stream("a", [if bases == "" { "" } else { run_record("r", bases) }])) }
+	let g = run_gate(o, 1, 0)
+	g.settle_barcode_length(o, x)?
+	assert g.bc_len == 5
+	o.span_bc = Piece { from: [1], to: [2], minus: false }
+	g.settle_barcode_length(o, x)?
+	assert g.bc_len == 2
+	o.span_bc = Piece.whole()
+	x.streams[3] = run_stream("a", [run_record("r", run_text("A", 33))])
+	assert cli_said(try g.settle_barcode_length(o, x)) == "barcodes must be 1 to 32 bases long"
+	x.lanes[1] = empty
+	g.bc_len = 0
+	g.settle_barcode_length(o, x)?
+	assert g.bc_len == 0
+}
+
+test "a problem in one of several lanes is said with the name of its file" {
+	let g = run_gate(cli_map(), NONE, 0)
+	g.paired = false
+	let ix = Index {
+		seqs: 0, total: 0, bucket_count: 0, table: 0, names: 0, bases: 0, unknown: 0, coarse: 0, buckets: 0, occ_base: 0, occ: 0, sums: 0,
+		murky: [0; 64],
+	}
+	let r = Rules { errors: 8, max_insert: 2000, min_len: 30 }
+	for (lanes, says) in [(1u64, "malformed record near number 1"), (2, "bad: malformed record near number 1")] {
+		let x = Rounds { streams: [run_stream("bad", ["@1\nA\n-\nI\n"])], per: 1, lanes: Vec.filled<Lane>(lanes, Lane {}) }
+		if lanes == 2 { x.streams.push(run_packed("good", run_record("1", "ACGT"))) }
+		let k = Worker.new()
+		if lanes == 2 {
+			k.map_part([], ix, r, run_layout(), Logs.new(), x, Share { lane: 1, from: 0, to: 1 }, g)
+			assert k.problem == ""
+		}
+		k.map_part([], ix, r, run_layout(), Logs.new(), x, Share { lane: 0, from: 0, to: 1 }, g)
+		assert k.problem == says
+	}
+}

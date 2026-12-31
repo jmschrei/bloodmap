@@ -1,0 +1,255 @@
+/// Tests of the fragments as text and of the order in which their pages are written.
+namespace bloodmap
+
+/// The fragment at hand of a bin that holds only this one.
+fn files_one(x: u64, code: u64, copies: u64) -> Sorted {
+	let seq = files_layout().page[start_in(x) / PAD].to_u64()
+	Sorted { recs: [x, code], n: 1, x, code, q: quality_of(x), seq, copies }
+}
+
+/// The line of a fragment, and what `put_line` says of its fields.
+fn files_line(s: Style, b: Sorted, label: str) -> (str, Fields) fails { std.Malformed } {
+	let out: Vec<u8> = Vec.filled<u8>(100, '.')
+	let x = s.put_line(Digits.new(), mut out, 2, b, files_layout(), label)
+	assert out[0] == '.' && out[1] == '.' && out[x.next] == '.'
+	(std.text.from_utf8_slice(out.view_of()[2..x.next])?, x)
+}
+
+/// The lines for fragments, made slowly and as described: sorted by place, barcode and record; of copies the best is kept.
+fn files_text(recs: [(u64, u64)], s: Style, lay: Layout) -> str {
+	let all = recs.to_vec()
+	all.sort_by { a, b =>
+		let first = (a.0 >> 8).cmp(b.0 >> 8)
+		if first != Ordering.Equal { first } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+	}
+	let out = ""
+	let i: u64 = 0
+	while i < all.len() {
+		let j = i + 1
+		let best = all[i].0
+		while s.dedup && j < all.len() && all[j].0 >> 8 == all[i].0 >> 8 && all[j].1 == all[i].1 {
+			if quality_of(all[j].0) > quality_of(best) { best = all[j].0 }
+			j += 1
+		}
+		let copies = j - i
+		let code = all[i].1
+		i = j
+		if quality_of(best) < s.quality { continue }
+		let seq = if start_in(best) >= lay.starts[1] { 1 } else { 0 }
+		let from = start_in(best) - lay.starts[seq]
+		let to = start_in(best) - lay.starts[seq] + length_of(best)
+		out.push("${std.text.from_utf8_lossy(lay.names[seq])}\t$from\t$to\t")
+		if s.cells {
+			for k in 0..s.bc_len { out.push(["A", "C", "G", "T"][(code >> (2 * (s.bc_len - 1 - k))) & 3]) }
+		} else { out.push("N\t${quality_of(best)}\t${if is_forward(best) { "+" } else { "-" }}") }
+		out.push("\t${std.num.min(copies, 255)}\n")
+	}
+	out
+}
+
+/// Workers that hold these fragments, in turns.
+fn files_workers(recs: [(u64, u64)], s: Style, n: u64) -> Vec<Worker> {
+	let workers: Vec<Worker> = []
+	for _i in 0..n { workers.push(Worker.new()) }
+	for i in 0..recs.len() {
+		workers[i % n].out.push(recs[i].0)
+		if s.cells { workers[i % n].out_bc.push(recs[i].1) }
+	}
+	workers
+}
+
+test "words of a fragment, and the bins that a style uses" {
+	let s = files_style()
+	assert s.words() == 1 && s.width() == 1 && s.bins() == BINS
+	s.cells = true
+	assert s.words() == 2 && s.width() == 2 && s.bins() == BINS
+	s.packed = true
+	assert s.words() == 2 && s.width() == 1 && s.bins() == EVEN
+	s.packed = false
+	s.even = true
+	assert s.width() == 2 && s.bins() == EVEN
+}
+
+test "the lines of a fragment" {
+	let s = files_style()
+	let b = files_one(pack_record(PAD + 99990, 50, 9, true), 0b00_01_10_11, 256)
+	let (text, x) = files_line(s, b, "")?
+	assert text == "chr1\t99990\t100040\tN\t9\t+\t255\n"
+	assert x.mid == 12 && x.end == 19 && x.tail == 25 && x.next == 30
+	assert files_line(s, files_one(pack_record(5 * PAD, 50, 60, false), 0, 254), "")?.0 == "II\t0\t50\tN\t60\t-\t254\n"
+	s.cells = true
+	s.bc_len = 4
+	let (cell, y) = files_line(s, b, "")?
+	assert cell == "chr1\t99990\t100040\tACGT\t255\n"
+	assert y.mid == 12 && y.end == 19 && y.tail == 24 && y.next == 29
+	s.names.len = 4
+	assert files_line(s, b, "cell-1")?.0 == "chr1\t99990\t100040\tcell-1\t255\n"
+}
+
+test "no line is longer than the bin's longest" {
+	let lay = files_layout()
+	lay.names[1] = Vec.filled<u8>(50, 'x')
+	let s = files_style()
+	for (cells, len, longest) in [(false, 0u64, 0u64), (true, 32, 0), (true, 16, 30)] {
+		s.cells = cells
+		s.bc_len = len
+		if longest > 0 { s.names = Translation { from: std.Map.new<u64, str>(), len: 8, longest } }
+		let (one, two) = (pack_record(PAD, 50, 60, true), pack_record(5 * PAD, 50, 60, true))
+		let label = if longest > 0 { 2 * longest + 1 } else if cells { len } else { 6 }
+		for (recs, name) in [([one, 0, two, 0], 50u64), ([one, 0, one, 0], 4), ([two, 0, two, 0], 50)] {
+			let b = Sorted { recs: if cells { recs.to_vec() } else { [recs[0], recs[2]] }, n: 2 }
+			let need = name + 1 + 10 + 1 + 10 + 1 + label + 1 + 3 + 1
+			assert s.line(b, lay) >= need && s.line(b, lay) < need + 10
+		}
+	}
+}
+
+test "barcodes without a name end the output" {
+	let s = files_style()
+	s.even = true
+	s.cells = true
+	s.bc_len = 1
+	s.names = Translation { from: std.Map.new<u64, str>(), len: 1, longest: 3 }
+	s.names.from.insert(0, "one")
+	s.names.from.insert(3, "two")
+	let lay = files_layout()
+	let x = pack_record(PAD, 50, 60, true)
+	let k = Worker.new()
+	let four = files_store([x, x + 256, x + 512, x + 1024], [0, 3, 3, 0], s)
+	k.format_bin(s, 0, BinPart.whole(0), [move four], lay, Digits.new(), Press.new(true))
+	assert k.problem == "" && k.pages.len() == 1 && k.pages[0].kept == 4
+	let text = std.text.from_utf8_slice(k.pages[0].text.view_of()[0..k.pages[0].len])?
+	assert text == "chr1\t0\t50\tone\t1\nchr1\t0\t51\ttwo\t1\nchr1\t0\t52\ttwo\t1\nchr1\t0\t54\tone\t1\n"
+	assert k.cuts.done.len() == 0
+	s.marks.on = true
+	k.format_bin(s, 0, BinPart.whole(0), [files_store([x, x + 256, x + 512], [0, 1, 0], s)], lay, Digits.new(), Press.new(true))
+	assert k.problem == "a barcode in the output is missing from the translation table"
+	assert k.pages[1].kept == 1 && k.cuts.done.len() == 1
+}
+
+test "a page is used again as an empty one" {
+	let k = Worker.new()
+	let old = Page { bin: 3, text: [1, 2], len: 2, kept: 9 }
+	old.tabix.add(0, 1, 2, 3)
+	k.blank.push(move old)
+	let p = k.new_page(8)
+	assert p.bin == 8 && p.len == 0 && p.kept == 0 && p.text.len() == 2 && p.tabix.chunks.len() == 0
+	let q = k.new_page(9)
+	assert q.bin == 9 && q.text.len() == 0
+}
+
+test "pages get their places in the order of the bins" {
+	let o = Outbox { end: 100 }
+	for (bin, len) in [(2u64, 7u64), (1, 5), (0, 3), (4, 1), (3, 0)] {
+		let p = Page { bin, len, kept: 10 * len }
+		if len > 0 { p.tabix.add(0, bin << WINDOW, (bin << WINDOW) + 1, 0) }
+		o.add(move p)
+		assert o.ready.len() == [0u64, 0, 3, 3, 5][[2u64, 1, 0, 4, 3][bin]]
+	}
+	assert o.end == 116 && o.kept == 160 && o.bin == 5 && o.early.len() == 0
+	let want: [(u64, u64); 5] = [(0, 100), (1, 103), (2, 108), (3, 115), (4, 115)]
+	for (bin, at) in want { let p = o.take(); assert p.bin == bin && p.at == at }
+	assert o.take().len == 0
+	for i in 0..4u64 { assert o.tabix.chunks[i].from == [100u64, 103, 108, 115][i] << 16 }
+}
+
+test "a thread writes only if there is a page for it and others are not too many" {
+	let o = Outbox { end: 0 }
+	assert !o.claim(NONE) && o.writers == 0
+	for bin in 0..2u64 { o.add(Page { bin, len: 1 }) }
+	assert o.claim(1) && o.writers == 1
+	assert !o.claim(1)
+	assert o.claim(NONE) && o.writers == 2
+	assert !o.claim(NONE)
+}
+
+test "cuts of a single read on the forward strand are noted at its start" {
+	let s = files_style()
+	s.even = true
+	s.marks.on = true
+	s.marks.single = true
+	let k = Worker.new()
+	let lay = files_layout()
+	let (a, b) = (pack_record(PAD + 100, 50, 60, true), pack_record(PAD + 200, 50, 60, false))
+	let sorted = k.open_bin(s, BinPart.whole(0), [files_store([a, b], [], s)])
+	while k.next_kept(mut sorted, s, lay) {}
+	assert k.cuts.starts == [PAD + 100 + ORIGIN] && k.cuts.ends == [PAD + 249 + ORIGIN]
+	k.close_bin(s, BinPart.whole(0), move sorted)
+	assert k.cuts.done.len() == 1 && k.cuts.done[0].n == 2
+	assert k.cut_bin(s, BinPart.whole(0), [files_store([a, b, b + 1024], [], s)], lay) == 3
+}
+
+test "all fragments are written in order, plain and compressed, by any number of threads" (seed: u64) {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let r = std.tape.fresh(seed)
+		let lay = files_layout()
+		let s = files_style()
+		s.cells = seed % 2 == 1
+		s.bc_len = 3
+		s.dedup = seed % 4 < 2
+		s.quality = 20
+		let recs: Vec<(u64, u64)> = []
+		for i in 0..[1u64, 300, 6000, 5][seed % 4] {
+			let at = if r.pick(2) == 0 { PAD + r.pick(3 * PAD - 2000) } else { 5 * PAD + r.pick(2 * PAD - 2000) }
+			let x = pack_record(at, 30 + r.pick(1900), 15 + r.pick(40), r.pick(2) == 1)
+			if i > 0 && r.pick(3) == 0 { x = recs[r.pick(i)].0 }
+			recs.push((x, if s.cells { r.pick(64) } else { 0 }))
+		}
+		let want = files_text(recs, s, lay)
+		let lines = want.lines().len()
+		let t = std.r#test.TempDir.with_prefix("fragments")?
+		defer t.close_quiet()
+		for (n, gz, even) in [(1u64, false, false), (3, false, true), (3, true, false), (2, true, true)] {
+			s.gz = gz
+			s.even = even
+			s.tabix = if gz { t.join("x.tbi")? } else { "" }
+			let path = t.join("x")?
+			let outs = Outputs.new()
+			let workers = files_workers(recs, s, n)
+			let none = Borders { bounds: [], spans: [] }
+			assert write_fragments(mut outs, path, s, mut workers, move none, lay)? == lines
+			outs.publish()?
+			let d = std.sys.Fs.read(path)?
+			assert (if gz { files_unpacked(d, true) } else { d.clone() }) == std.bytes.of_str(want)
+			if gz {
+				let index = files_parse_tabix(files_unpacked(std.sys.Fs.read(s.tabix)?, true))
+				assert index.len() == (if want.contains("chr1\t") { 1 } else { 0 }) + (if want.contains("II\t") { 1 } else { 0 })
+			}
+			let again = files_workers(recs, s, n)
+			let bounds = Borders.new(choose_bounds(again), lay.page.len())
+			assert write_fragments(mut outs, "", s, mut again, move bounds, lay)? == lines && outs.parts.len() == 0
+		}
+	}
+}
+
+test "an output that cannot be written" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		for gz in [false, true] {
+			let s = files_style()
+			s.gz = gz
+			let workers = files_workers([(pack_record(PAD, 50, 60, true), 0)], s, 2)
+			let outs = Outputs.new()
+			let none = Borders { bounds: [], spans: [] }
+			let said = try { let _ = write_fragments(mut outs, "/dev/full", s, mut workers, move none, files_layout())?; "" } catch {
+				InputError { message } => message
+			}
+			assert said == "cannot write the output"
+		}
+	}
+}
+
+test "bytes are written at their place, or behind the others" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.with_prefix("range")?
+		defer t.close_quiet()
+		let path = t.join("x")?
+		let raw = std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?)
+		assert write_range(raw, 3, ['a', 'b'], true)
+		assert write_range(raw, 1, ['c'], true)
+		assert write_range(raw, 9, [], true)
+		assert std.sys.Fs.read(path)? == [0, 'c', 0, 'a', 'b']
+		assert write_range(raw, 4, ['x', 'y'], false)
+		assert std.sys.Fs.read(path)? == ['x', 'y', 0, 'a', 'b']
+		std.sys.Fs.close_quiet(std.os.from_raw(raw))
+	}
+}

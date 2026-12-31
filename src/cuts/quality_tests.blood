@@ -1,0 +1,468 @@
+/// Tests of the figures on quality.
+namespace bloodmap
+
+test "a fragment is counted by length, copies, chrM and exclusion, in the library and in its cell" {
+	let s = cells_settings()
+	s.mito = 2
+	let t = QualityCounts.new()
+	t.add_fragment(s, 0, 100, 7, 1, false)
+	t.add_fragment(s, 0, 100, 7, 2, true)
+	t.add_fragment(s, 1, 65535, 8, 5, false)
+	t.add_fragment(s, 2, 100, 7, 3, false)
+	t.add_fragment(s, 2, 0, 8, 1, true)
+	assert t.fragments == 5 && t.duplicates == 7 && t.mito == 2 && t.excluded == 2
+	assert t.copies == 8 && t.mito_copies == 4 && t.single_copy == 1 && t.two_copies == 1
+	assert t.lens[100] == 3 && t.lens[65535] == 1 && t.lens[0] == 1 && t.mito_lens[100] == 1 && t.mito_lens[0] == 1
+	assert t.cell_duplicates.counts[t.cell_duplicates.find(7)] == 3 && t.cell_duplicates.counts[t.cell_duplicates.find(8)] == 4
+	assert t.cell_mito.counts[t.cell_mito.find(7)] == 1 && t.cell_mito.counts[t.cell_mito.find(8)] == 1
+	assert t.cell_excluded.counts[t.cell_excluded.find(7)] == 1 && t.cell_excluded.counts[t.cell_excluded.find(8)] == 1
+}
+
+test "barcodes are not counted where there are none, nor are cells without duplicates" {
+	let s = cells_settings()
+	let t = QualityCounts.new()
+	t.add_fragment(s, 0, 100, 7, 1, false)
+	assert t.cell_duplicates.size == 0 && t.cell_mito.size == 0 && t.cell_excluded.size == 0
+	s.cells = false
+	t.add_fragment(s, 0, 100, 7, 3, true)
+	assert t.cell_duplicates.size == 0 && t.cell_excluded.size == 0
+	assert t.fragments == 2 && t.duplicates == 2
+}
+
+test "counts of threads add up" {
+	let s = cells_settings()
+	s.mito = 2
+	let (a, b, all) = (QualityCounts.new(), QualityCounts.new(), QualityCounts.new())
+	all.make_room()
+	a.add_fragment(s, 0, 100, 7, 1, true)
+	a.add_fragment(s, 0, 120, 7, 2, false)
+	b.add_fragment(s, 2, 100, 7, 4, true)
+	b.add_fragment(s, 0, 100, 7, 2, false)
+	b.add_fragment(s, 0, 100, 7, 1, false)
+	all.join(a)
+	all.join(b)
+	all.join(QualityCounts.new())
+	assert all.fragments == 5 && all.duplicates == 5 && all.mito == 1 && all.excluded == 2
+	assert all.copies == 6 && all.mito_copies == 4 && all.single_copy == 2 && all.two_copies == 2
+	assert all.lens[100] == 4 && all.lens[120] == 1 && all.mito_lens[100] == 1
+}
+
+test "enrichment is the cuts per base in 101 bases over those in 200" {
+	assert enrichment(101, 200, "x") == "1.0000"
+	assert enrichment(303, 100, "x") == "6.0000"
+	assert enrichment(0, 100, "x") == "0.0000"
+	assert enrichment(5, 0, "x") == "x"
+}
+
+test "ENCODE's enrichment is the highest bin over the mean of the outermost ones, with cuts as wide as a read" (seed: u64) {
+	let state = seed + 1000
+	let read_len = [1u64, 2, 36, 51, 100, 0, 7, 150][seed]
+	let reach = 2000 + read_len
+	let around: Vec<u64> = []
+	for i in 0..2 * reach { around.push(cells_draw(mut state, if i > 1900 && i < 2200 { 9 } else { 3 })) }
+	let width = std.num.max(read_len, 1)
+	let bins: Vec<u64> = []
+	for b in 0..400u64 {
+		let bin: u64 = 0
+		for x in reach - 2000 + 10 * b..reach - 2000 + 10 * b + 10 {
+			for k in 0..width { if x + k >= width / 2 && x + k - width / 2 < 2 * reach { bin += around[x + k - width / 2] } }
+		}
+		bins.push(bin)
+	}
+	let (flanks, top) = (0u64, 0u64)
+	for i in 0..10u64 { flanks += bins[i] + bins[399 - i] }
+	for x in bins { top = std.num.max(top, x) }
+	assert cells_near(peak_enrichment(around, read_len), top.to_f64() / (flanks.to_f64() / 20.0), 0.000000001)
+}
+
+test "without cuts in the outermost bins there is no enrichment" {
+	let around: Vec<u64> = Vec.filled<u64>(4100, 0)
+	around[2050] = 8
+	assert peak_enrichment(around, 50) == 0.0
+	around[100] = 1
+	assert peak_enrichment(around, 50) == 32.0
+}
+
+test "a genome is known by the length of its first chromosome" {
+	let lay = cells_layout(["x", "chr1"], [248956422, 1000])
+	assert lay.limits() == NONE
+	lay.lens = [100, 248956422]
+	assert lay.limits() == 0
+	lay.lens = [100, 195471971]
+	assert lay.limits() == 1
+	lay.names[1] = std.bytes.of_str("1")
+	assert lay.limits() == 1
+	lay.lens = [100, 195471972]
+	assert lay.limits() == NONE
+	assert LIMITS[0].genome == "hg38" && LIMITS[1].genome == "mm10"
+}
+
+test "what is known of the adapters is written for each file" {
+	assert trimming_json([]) == "null"
+	let one = ReadSample { reads: 1000, hits: [0, 250, 3], shortest: 50, longest: 50 }
+	let two = ReadSample { reads: 1000, hits: [0, 0, 0], shortest: 20, longest: 50 }
+	let first = "{\"state\": \"untrimmed\", \"adapter\": \"nextera\", \"adapter_fraction\": 0.2500, \"shortest\": 50, "
+	let second = "{\"state\": \"trimmed\", \"adapter\": null, \"adapter_fraction\": 0.0000, \"shortest\": 20, "
+	let rest = "\"longest\": 50, \"reads\": 1000}"
+	assert trimming_json([one, two]) == "[$first$rest, $second$rest]"
+}
+
+test "a figure passes only above its limit" {
+	let c = EncodeChecks { known: true }
+	for x in [7.1f64, 7.0, 5.1, 5.0] { c.put("a", "1", x, 7.0, 5.0) }
+	c.put("b", "null", 9.0, 7.0, 5.0)
+	let got: Vec<str> = []
+	for x in c.rows { got.push(x.verdict.clone()) }
+	assert got == ["pass", "acceptable", "acceptable", "low", "pass"]
+	c.rows = [c.rows[0].clone(), c.rows[4].clone()]
+	assert c.json() == "{\n\t\t\"a\": {\"value\": 1, \"verdict\": \"pass\"},\n\t\t\"b\": {\"value\": null, \"verdict\": null}\n\t}"
+	c.known = false
+	assert c.json().contains("\"a\": {\"value\": 1, \"verdict\": null},")
+}
+
+test "fragments below 150 bases have no nucleosome, and those of 151 to 300 have one" {
+	let t = QualityCounts.new()
+	t.make_room()
+	for (len, n) in [(149u64, 1u64), (150, 10), (151, 100), (300, 1000), (301, 10000)] { t.lens[len] = 2 * n; t.mito_lens[len] = n }
+	assert t.nucleosomes() == (11111, 1, 1100)
+}
+
+test "the size of a library solves Picard's equation" {
+	for size in [1000.0f64, 5000000.0] {
+		for m in [0.05f64, 1.0, 4.0, 9.0] {
+			let distinct = size * (1.0 - std.f64.exp(0.0 - m))
+			assert cells_near(library_size(size * m, distinct).to_f64() / size, 1.0, 0.002)
+		}
+	}
+	assert library_size(100.0, 100.0) == 0
+	assert library_size(0.0, 0.0) == 0
+	assert library_size(100.0, 0.0) == 0
+	assert cells_near(seen_of(10.0, 10.0), 6.321205588285577, 0.000000001)
+}
+
+fn cells_no_places() -> CutPlaces { CutPlaces.new(0, 2000, 0) }
+
+fn cells_summary() -> ReadSummary { ReadSummary { reads: 1000, mapped: 900, bad_barcodes: 30, read_len: 0, looks: [] } }
+
+/// 100 fragments of a library, 10 of them on chrM: 60 with one copy, 20 with two and 10 with four.
+fn cells_library() -> QualityCounts {
+	let t = QualityCounts.new()
+	let s = cells_settings()
+	s.mito = 1
+	for i in 0..60u64 { t.add_fragment(s, 0, if i < 30 { 100 } else { 200 }, 0, 1, false) }
+	for _i in 0..20u64 { t.add_fragment(s, 0, 400, 0, 2, false) }
+	for i in 0..10u64 { t.add_fragment(s, 0, 100, 0, 4, i < 3) }
+	for _i in 0..10u64 { t.add_fragment(s, 1, 100, 0, 5, false) }
+	t
+}
+
+test "the figures of a library are its counts and their shares" {
+	let (o, s, lay) = (Options.new(), cells_style(), cells_layout(["chr1", "chrM"], [1000, 100]))
+	s.marks.mito = 1
+	s.marks.tss = [5, 6]
+	let places = cells_no_places()
+	places.library = ZoneCuts { all: 400, in_peaks: 100, near_tss: 101, in_flanks: 50 }
+	let (text, _checks) = library_quality(o, s, lay, cells_library(), cells_summary(), places, 12, "{}", "")
+	for (name, want) in [
+		("bloodmap", "\"$VERSION\""), ("settings", "{}"), ("reads", "1000"), ("mapped_reads", "900"), ("fragments", "100"),
+		("duplicates", "90"), ("duplicate_rate", "0.4737"), ("mitochondrial_fragments", "10"), ("mitochondrial_fraction", "0.1000"),
+		("excluded_fragments", "3"), ("peaks", "12"), ("cuts", "400"), ("cuts_in_peaks", "100"), ("fraction_in_peaks", "0.2500"),
+		("tss", "2"), ("tss_cuts", "101"), ("tss_flank_cuts", "50"), ("tss_enrichment", "4.0000"), ("nrf", "0.6429"),
+		("pbc1", "0.6667"), ("pbc2", "3.0000"), ("mitochondrial_fraction_with_duplicates", "0.2632"),
+		("nucleosome_free_fraction", "0.4444"), ("nucleosome_free_per_mononucleosomal", "1.3333"), ("regions", "{}"),
+		("reads_with_unusable_barcode", ""), ("trimming", ""), ("tss_enrichment_encode", ""), ("encode_genome", ""), ("replicates", ""),
+	] { assert json_entry(text, name) == want }
+	let size = std.num.parse_f64(json_entry(text, "estimated_library_size"))?
+	assert cells_near(size * (1.0 - std.f64.exp(0.0 - 140.0 / size)), 90.0, 0.7)
+	assert text.contains("\t\"fragment_lengths\": [0, 0,")
+	assert text.contains("\"replicates\"") == false
+	assert text.contains("\"reads_with_unusable_barcode\": null")
+}
+
+test "what is not known of a library is null" {
+	let (o, s, lay) = (Options.new(), cells_style(), cells_layout(["chr1"], [1000]))
+	let src = cells_summary()
+	src.reads = NONE
+	s.copies_known = false
+	s.marks.single = true
+	o.barcoded = true
+	let (text, checks) = library_quality(o, s, lay, cells_library(), src, cells_no_places(), 0, "{}", "{1}")
+	for name in ["reads", "reads_with_unusable_barcode", "mapped_reads", "duplicates", "duplicate_rate", "mitochondrial_fragments",
+		"mitochondrial_fraction", "fraction_in_peaks", "tss_enrichment", "nrf", "pbc1", "pbc2", "estimated_library_size",
+		"mitochondrial_fraction_with_duplicates", "nucleosome_free_fraction", "nucleosome_free_per_mononucleosomal"] {
+		assert text.contains("\n\t\"$name\": null,\n")
+	}
+	assert json_entry(text, "replicates") == "{1}"
+	assert text.contains("\t\"read_lengths\": [0, 0,")
+	assert !checks.known
+	s.copies_known = true
+	src.reads = 5
+	let text = library_quality(o, s, lay, cells_library(), src, cells_no_places(), 0, "{}", "").0
+	assert json_entry(text, "reads_with_unusable_barcode") == "30"
+	assert json_entry(text, "estimated_library_size") == ""
+	assert json_entry(text, "nrf") == "0.6429"
+	assert json_entry(text, "mitochondrial_fraction_with_duplicates") == ""
+}
+
+/// The verdicts on a library, in the order of the figures.
+fn cells_verdicts(o: Options, chr1: u64, places: CutPlaces, read_len: u64, t: QualityCounts) -> (Vec<str>, EncodeChecks, str) {
+	let lay = cells_layout(["chr1"], [1000])
+	lay.lens[0] = chr1
+	let src = cells_summary()
+	src.read_len = read_len
+	let j = JsonObject {}
+	let checks = j.put_encode_figures(o, cells_style(), lay, t, src, places)
+	let got: Vec<str> = []
+	for x in checks.rows { got.push("${x.name} ${x.verdict}") }
+	(got, checks, j.text)
+}
+
+test "figures are held against the limits of ENCODE" {
+	let o = Options.new()
+	o.regions = [("blue", "x"), ("red", "y")]
+	let places = CutPlaces.new(0, 2001, 2)
+	places.library = ZoneCuts { all: 1000, in_peaks: 201, near_tss: 0, in_flanks: 0 }
+	places.in_regions = [500, 250]
+	for i in 0..20u64 { places.around_tss[if i < 10 { 1 + 10 * i } else { 4000 - 10 * (i - 10) }] = 1 }
+	places.around_tss[2001] = 6
+	let (got, checks, text) = cells_verdicts(o, 248956422, places, 1, cells_library())
+	assert checks.known
+	assert got == [
+		"nrf low", "pbc1 low", "pbc2 low", "fraction_in_peaks acceptable", "tss_enrichment_encode acceptable",
+		"nucleosome_free_fraction pass", "nucleosome_free_per_mononucleosomal low",
+	]
+	assert checks.rows[4].value == "6.0000" && checks.rows[3].value == "0.2010"
+	assert text.contains("\"encode_genome\": \"hg38\"") && text.contains("\"regions\": {\"blue\": 0.5000, \"red\": 0.2500}")
+	assert text.contains("\"tss_enrichment_encode\": 6.0000,\n")
+	places.library.in_peaks = 301
+	let (mouse, _c, mouse_text) = cells_verdicts(o, 195471971, places, 1, cells_library())
+	assert mouse[3] == "fraction_in_peaks pass" && mouse[4] == "tss_enrichment_encode low"
+	assert mouse_text.contains("\"encode_genome\": \"mm10\"")
+	assert cells_verdicts(o, 195471971, places, 0, cells_library()).1.rows[4].value == "null"
+	o.barcoded = true
+	assert !cells_verdicts(o, 248956422, places, 1, cells_library()).1.known
+	assert !cells_verdicts(Options.new(), 1000, cells_no_places(), 1, cells_library()).1.known
+}
+
+test "a complex library passes the limits of its copies" {
+	let (t, s) = (QualityCounts.new(), cells_settings())
+	for i in 0..1000u64 {
+		t.add_fragment(s, 0, if i < 710 { 100 } else if i < 990 { 200 } else { 500 }, 0, if i < 910 { 1 } else { 2 }, false)
+	}
+	let got = cells_verdicts(Options.new(), 248956422, cells_no_places(), 1, t).0
+	assert got[0] == "nrf pass" && got[1] == "pbc1 pass" && got[2] == "pbc2 pass"
+	assert got[5] == "nucleosome_free_fraction pass" && got[6] == "nucleosome_free_per_mononucleosomal pass"
+	let free = QualityCounts.new()
+	for i in 0..100u64 { free.add_fragment(s, 0, if i < 42 { 100 } else { 400 }, 0, 1, false) }
+	assert cells_verdicts(Options.new(), 248956422, cells_no_places(), 1, free).0[5] == "nucleosome_free_fraction pass"
+	let poor = QualityCounts.new()
+	for i in 0..1000u64 {
+		poor.add_fragment(s, 0, if i < 400 { 100 } else if i < 560 { 200 } else { 500 }, 0, if i < 900 { 1 } else { 2 }, false)
+	}
+	let got = cells_verdicts(Options.new(), 248956422, cells_no_places(), 1, poor).0
+	assert got[0] == "nrf pass" && got[1] == "pbc1 low" && got[2] == "pbc2 pass"
+	assert got[5] == "nucleosome_free_fraction low" && got[6] == "nucleosome_free_per_mononucleosomal low"
+}
+
+test "lengths are written up to the longest" {
+	assert lengths_json([0, 3, 0, 5, 0, 0]) == "[0, 3, 0, 5]"
+	assert lengths_json([0, 0]) == "[]"
+	assert lengths_json([]) == "[]"
+	assert lengths_json([7]) == "[7]"
+}
+
+test "crowded places are scored by the chance of as many or more" {
+	assert multiplet_score(0, 3.0) == 0.0
+	assert cells_near(multiplet_score(1, 0.5), 0.0 - std.f64.log10(1.0 - std.f64.exp(0.0 - 0.5)), 0.000000001)
+	assert cells_near(multiplet_score(9, 1.5), cells_slow_tail(8, 1.5), 0.000000001)
+}
+
+test "the flanks of a cell count as twenty cuts at least" {
+	assert cell_enrichment(ZoneCuts { near_tss: 101, in_flanks: 3 }, "x") == "10.0000"
+	assert cell_enrichment(ZoneCuts { near_tss: 101, in_flanks: 20 }, "x") == "10.0000"
+	assert cell_enrichment(ZoneCuts { near_tss: 101, in_flanks: 40 }, "x") == "5.0000"
+}
+
+test "what was left out of cells is summed over threads" {
+	let workers: Vec<Worker> = [Worker.new(), Worker.new()]
+	workers[0].cuts.quality.cell_duplicates.add(10, 5)
+	workers[1].cuts.quality.cell_duplicates.add(10, 6)
+	workers[1].cuts.quality.cell_mito.add(11, 7)
+	workers[1].cuts.quality.cell_excluded.add(12, 8)
+	workers[0].cuts.quality.cell_excluded.add(99, 8)
+	let t = CellTallies.of(cells_three_tracks(), workers)
+	assert t.duplicates == [11, 0, 0] && t.mito == [0, 7, 0] && t.excluded == [0, 0, 8]
+}
+
+/// The table of three cells, the last of which is none.
+fn cells_table_lines(s: Style) -> Vec<str> needs { std.tasks.Tasks } {
+	let tallies = CellTallies { duplicates: [10, 20, 30], mito: [1, 0, 5], excluded: [3, 0, 7] }
+	let cells = cells_three_tracks()
+	cells.fragments = [7, 100, 3]
+	let places = [
+		CellPlaces { cuts: ZoneCuts { all: 12, in_peaks: 3, near_tss: 101, in_flanks: 100 }, free: 4, mono: 2, crowded: 1 },
+		CellPlaces { cuts: ZoneCuts {}, free: 0, mono: 2, crowded: 0 },
+		CellPlaces { cuts: ZoneCuts { all: 2, in_peaks: 2 }, free: 1, mono: 0, crowded: 9 },
+	]
+	cell_quality(s, 2, cells, tallies, places, [true, true, false]).lines()
+}
+
+test "the table of cells has a line for each, with NA for what is not known" {
+	provide { std.tasks.PoolTasks } {
+		let s = cells_style()
+		s.marks.mito = 1
+		s.marks.tss = [5]
+		let lines = cells_table_lines(s)
+		assert lines.len() == 4
+		assert lines[0].starts_with("barcode\tis_cell\tfragments\tduplicates\tmitochondrial_fragments\tmitochondrial_fraction\texcluded_")
+		assert lines[0].split("\t").len() == 16 && lines[0].ends_with("\tcrowded_places\tmultiplet_score")
+		let score = decimal(0.0 - std.f64.log10(1.0 - std.f64.exp(0.0 - 0.5)), 4)
+		assert lines[1] == "a\t1\t10\t10\t1\t0.1000\t3\t12\t3\t0.2500\t101\t100\t2.0000\t0.5000\t1\t$score"
+		assert lines[2] == "b\t1\t100\t20\t0\t0.0000\t0\t0\t0\tNA\t0\t0\t0.0000\tNA\t0\t0.0000"
+		assert lines[3] == "c\t0\t10\t30\t5\t0.5000\t7\t2\t2\t1.0000\t0\t0\t0.0000\t0.0000\t9\tNA"
+		s = cells_style()
+		s.copies_known = false
+		s.marks.single = true
+		let lines = cells_table_lines(s)
+		assert lines[1] == "a\t1\t10\tNA\tNA\tNA\t3\t12\t3\t0.2500\t101\t100\tNA\tNA\tNA\tNA"
+	}
+}
+
+test "a long table has all cells in order" {
+	let n: u64 = 2049
+	let cells = CellTracks.none()
+	for i in 0..n { cells.names.push("c$i"); cells.fragments.push(i) }
+	let places: Vec<CellPlaces> = Vec.filled<CellPlaces>(n, CellPlaces {})
+	provide { std.tasks.PoolTasks } {
+		let lines = cell_quality(cells_style(), 3, cells, cells_no_tallies(n), places, Vec.filled<bool>(n, true)).lines()
+		assert lines.len() == n + 1
+		for i in 0..n { assert lines[i + 1].starts_with("c$i\t1\t$i\t") }
+	}
+}
+
+test "cuts of the library and of cells are counted by place" {
+	let lay = cells_layout(["chr1", "chrM"], [3000000, 100000])
+	let (one, two) = (lay.starts[0], lay.starts[1])
+	let s = cells_settings()
+	s.mito = 1
+	let site = one + ORIGIN + 50000
+	s.tss = [site]
+	s.stranded_tss = [pack_site(site, false)]
+	s.regions = [Areas { starts: [one + ORIGIN + 100], ends: [one + ORIGIN + 200] }]
+	let peaks = [Peak { start: one + ORIGIN + 2100000, end: one + ORIGIN + 2100100, summit: one + ORIGIN + 2100000 }]
+	let bins = [
+		cells_bin(s, 0, [(one + 100, 92, 10), (one + 50000, 192, 11), (one + 52000, 2, 99)]),
+		cells_bin(s, 2, [(one + 2100000, 300, 11)]),
+		cells_bin(s, two >> 20, [(two + 100, 100, 10)]),
+	]
+	let workers: Vec<Worker> = [Worker.new(), Worker.new()]
+	provide { std.tasks.PoolTasks } {
+		let p = place_cuts(true, s, mut workers, lay, bins, peaks, cells_three_tracks(), 25)
+		assert p.library.all == 8 && p.library.in_peaks == 1 && p.library.near_tss == 1 && p.library.in_flanks == 1
+		assert p.in_regions == [2]
+		assert p.around_tss.len() == 4050
+		assert p.around_tss[2025] == 1 && p.around_tss[2025 + 191] == 1 && p.around_tss[2025 + 2000] == 1 && p.around_tss[2025 + 2001] == 1
+		assert p.cells[0].cuts.all == 2 && p.cells[1].cuts.all == 4 && p.cells[2].cuts.all == 0
+		assert p.cells[1].cuts.in_peaks == 1 && p.cells[1].cuts.near_tss == 1
+		let only_cells = place_cuts(false, s, mut workers, lay, bins, peaks, cells_three_tracks(), 0)
+		assert only_cells.library.all == 0 && only_cells.cells[1].cuts.all == 4
+		let only_library = place_cuts(true, s, mut workers, lay, bins, peaks, CellTracks.none(), 0)
+		assert only_library.library.all == 8 && only_library.cells.len() == 0
+		let one = cells_three_tracks().only([false, true, false])
+		assert place_cuts(false, s, mut workers, lay, bins, peaks, one, 0).cells[0].cuts.all == 4
+	}
+}
+
+test "cells with a lower TSS enrichment than asked for are dropped" {
+	let lay = cells_layout(["chr1"], [3000000])
+	let one = lay.starts[0]
+	let s = cells_settings()
+	s.tss = [one + ORIGIN + 50000]
+	let fragments: Vec<(u64, u64, u64)> = []
+	for i in 0..101u64 { fragments.push((one + 49996, 500 + i, 10)); if i < 100 { fragments.push((one + 49996, 500 + i, 11)) } }
+	for i in 0..101u64 { fragments.push((one + 49996, 1955 + (i % 50), 12)) }
+	let bins = [cells_bin(s, 0, fragments)]
+	let workers: Vec<Worker> = [Worker.new()]
+	let o = Options.new()
+	provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+		o.cell_rise = 10.0
+		assert drop_poor_cells(o, s, mut workers, lay, bins, cells_three_tracks()).names == ["a"]
+		assert std.sys.Stdio.Capture.stderr_text()? == "Of these, 1 have a TSS enrichment of 10.0 or more.\n"
+		o.cell_rise = 1.98
+		assert drop_poor_cells(o, s, mut workers, lay, bins, cells_three_tracks()).names == ["a", "b", "c"]
+		o.cell_rise = 1.99
+		assert drop_poor_cells(o, s, mut workers, lay, bins, cells_three_tracks()).names == ["a", "b"]
+	}
+}
+
+test "a mouse library is acceptable above 10" {
+	let places = CutPlaces.new(0, 2001, 0)
+	for i in 0..20u64 { places.around_tss[if i < 10 { 1 + 10 * i } else { 4000 - 10 * (i - 10) }] = 2 }
+	for (n, want) in [(20u64, "low"), (21, "acceptable"), (30, "acceptable"), (31, "pass")] {
+		places.around_tss[2001] = n
+		assert cells_verdicts(Options.new(), 195471971, places, 1, cells_library()).1.rows[4].verdict == want
+	}
+}
+
+/// The second column of --cell-qc, which says what is a cell, by barcode.
+fn cells_marked(o: Options, s: Style, cells: CellTracks, path: str) -> str
+	needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError, std.sys.IoError, std.Malformed }
+{
+	let lay = cells_layout(["chr1"], [100000])
+	let bins = [cells_bin(s.marks, 0, [(lay.starts[0] + 100, 50, 27)])]
+	let workers = cells_workers(2)
+	let outs = Outputs.new()
+	let counts = cells_counts_of([(27, 12), (228, 10), (1, 9)])
+	write_quality(
+		mut outs, o, s, mut workers, lay, bins, [], cells, counts, CellTracks.none(), cells_summary(), "{}", "",
+	)?
+	outs.publish()?
+	let out = ""
+	for x in std.sys.Fs.read_text(path)?.lines() { let f = x.split("\t"); out.push("${f[0]} ${f[1]},") }
+	out
+}
+
+test "the table has all barcodes with ten fragments, or as many as asked for, or those of a list, which are all cells" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("cells")?
+		defer std.r#test.TempDir.close_quiet(move t)
+		let (o, path) = (Options.new(), t.join("x.tsv")?)
+		o.cell_qc = path.clone()
+		let cells = CellTracks.none()
+		cells.names = ["ACGT"]
+		cells.slots.add(27, 0)
+		assert cells_marked(o, cells_style(), cells, path)? == "barcode is_cell,ACGT 1,TGCA 0,"
+		o.cell_least = 9
+		assert cells_marked(o, cells_style(), cells, path)? == "barcode is_cell,AAAC 0,ACGT 1,TGCA 0,"
+		o.cell_least = 500
+		assert cells_marked(o, cells_style(), cells, path)? == "barcode is_cell,ACGT 1,TGCA 0,"
+		o.cell_least = 1
+		assert cells_marked(o, cells_style(), cells, path)? == "barcode is_cell,AAAC 0,ACGT 1,TGCA 0,"
+		let one = cells_style()
+		one.marks.cell_list.names = ["ACGT"]
+		one.marks.cell_list.ranks.insert("ACGT", 0)
+		one.marks.cell_list.group_names = ["g"]
+		one.marks.cell_list.groups = [0]
+		assert cells_marked(o, one, CellTracks.none(), path)? == "barcode is_cell,ACGT 1,"
+		assert cells_marked(o, cells_listed_style(), CellTracks.none(), path)? == "barcode is_cell,ACGT 1,AAAA 1,CCCC 1,TGCA 1,"
+	}
+}
+
+test "limits hold up to the last digit" {
+	let places = CutPlaces.new(0, 2001, 0)
+	for i in 0..20u64 { places.around_tss[if i < 10 { 1 + 10 * i } else { 4000 - 10 * (i - 10) }] = 2 }
+	for (n, want) in [(1u64, "low"), (10, "low"), (11, "acceptable"), (14, "acceptable"), (15, "pass")] {
+		places.around_tss[2001] = n
+		let row = cells_verdicts(Options.new(), 248956422, places, 1, cells_library()).1.rows[4].clone()
+		assert row.verdict == want && row.value == "${decimal(std.f64.max(n.to_f64() / 2.0, 1.0), 4)}"
+	}
+	let t = QualityCounts.new()
+	for i in 0..131u64 { t.add_fragment(cells_settings(), 0, 100, 0, if i < 100 { 1 } else { 2 }, false) }
+	assert cells_verdicts(Options.new(), 248956422, cells_no_places(), 1, t).0[2] == "pbc2 pass"
+}
+
+test "a library with one fragment that was read twice has a size" {
+	let t = QualityCounts.new()
+	t.add_fragment(cells_settings(), 0, 100, 0, 2, false)
+	assert cells_verdicts(Options.new(), 1000, cells_no_places(), 1, t).2.contains("\"estimated_library_size\": 1,")
+}

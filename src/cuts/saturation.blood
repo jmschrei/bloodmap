@@ -1,0 +1,145 @@
+/// How many more fragments deeper sequencing would find, for --report.
+namespace bloodmap
+
+/// How unevenly the fragments of a library are read: the numbers of their copies are taken to follow a negative binomial distribution of
+/// shape `r`. Large ones stand for even reading, as Picard assumes, which finds too few fragments for deep libraries of cells.
+struct Spread { r: f64 }
+
+/// The limits of the shape. Fragments in repeats, with very many copies, push it down in bulk libraries; below the first limit the
+/// expected numbers become too high.
+const LEAST_SPREAD: f64 = 0.3
+const MOST_SPREAD: f64 = 1000.0
+
+/// The share of all fragments that is seen when each is read `m` times on average.
+fn Spread.seen(s: Spread, m: f64) -> f64 { 1.0 - std.f64.exp(0.0 - s.r * std.f64.ln(1.0 + m / s.r)) }
+
+/// How often a fragment was read on average, with those that were not seen, if `distinct` of them have `copies` copies.
+fn Spread.mean(s: Spread, copies: f64, distinct: f64) -> f64 {
+	let (low, high) = (0.0f64, 1.0f64)
+	while s.seen(high) * copies > distinct * high && high < 1000000000.0 { low = high; high = 2.0 * high }
+	for _i in 0..50u64 {
+		let mid = (low + high) / 2.0
+		if s.seen(mid) * copies > distinct * mid { low = mid } else { high = mid }
+	}
+	high
+}
+
+/// The fragments expected at `depth` times the reads.
+fn Spread.expected(s: Spread, copies: f64, distinct: f64, depth: f64) -> f64 {
+	if copies <= distinct { return distinct * depth }
+	let m = s.mean(copies, distinct)
+	copies / m * s.seen(m * depth)
+}
+
+/// The spread that gives as many fragments with a single copy as there are.
+fn Spread.of(copies: f64, distinct: f64, single: f64) -> Spread {
+	let (low, high) = (LEAST_SPREAD, MOST_SPREAD)
+	for _i in 0..40u64 {
+		let s = Spread { r: std.f64.exp((std.f64.ln(low) + std.f64.ln(high)) / 2.0) }
+		let m = s.mean(copies, distinct)
+		if copies * std.f64.exp(0.0 - (s.r + 1.0) * std.f64.ln(1.0 + m / s.r)) > single { low = s.r } else { high = s.r }
+	}
+	Spread { r: high }
+}
+
+/// Fragments and copies of a cell; `shown` is how many of the fragments its figures count.
+struct CellDepth { shown: f64, distinct: f64, copies: f64 }
+
+/// What is expected of a library, and of its cells if there are any. Fragments on chrM do not count for the library.
+struct Saturation { spread: Spread, copies: f64, distinct: f64, cells: Vec<CellDepth> = [] }
+
+/// Cells to look at, at most: the median of so many is as good as that of all.
+const CELLS_ASKED: u64 = 20000
+
+/// `None` if the library has no duplicates to judge by, or they are not known.
+fn Saturation.of(s: Style, t: QualityCounts, cells: CellTracks, called: [bool], tallies: CellTallies) -> Option<Saturation> {
+	let (copies, distinct) = (t.copies.to_f64(), (t.fragments - t.mito).to_f64())
+	if s.marks.single || !s.copies_known || distinct <= 0.0 || copies <= distinct { return .None }
+	let out = Saturation { spread: Spread.of(copies, distinct, t.single_copy.to_f64()), copies, distinct }
+	let n: u64 = 0
+	for x in called { if x { n += 1 } }
+	let (step, k) = (n / CELLS_ASKED + 1, 0u64)
+	for i in 0..called.len() {
+		if !called[i] { continue }
+		k += 1
+		if k % step != 0 { continue }
+		let all = cells.fragments[i] + tallies.excluded[i]
+		let copies = all + tallies.duplicates[i]
+		out.cells.push(CellDepth { shown: cells.fragments[i].to_f64(), distinct: all.to_f64(), copies: copies.to_f64() })
+	}
+	.Some(out)
+}
+
+fn Saturation.library(x: Saturation, depth: f64) -> f64 { x.spread.expected(x.copies, x.distinct, depth) }
+
+/// The median cell at some depths.
+fn Saturation.median_cell(x: Saturation, depths: [f64]) -> Vec<f64> {
+	let found: Vec<Vec<u64>> = []
+	for _d in depths { found.push([]) }
+	for c in x.cells {
+		let m = if c.copies > c.distinct { x.spread.mean(c.copies, c.distinct) } else { 0.0 }
+		for i in 0..depths.len() {
+			let more = if m > 0.0 { c.copies / m * x.spread.seen(m * depths[i]) / c.distinct } else { depths[i] }
+			found[i].push((c.shown * more + 0.5).to_u64())
+		}
+	}
+	let out: Vec<f64> = []
+	for y in move found { out.push(middle_of(move y).to_f64()) }
+	out
+}
+
+/// The deepest sequencing that is drawn, as a multiple of what there is, and points of the curve per multiple.
+const DEEPEST: u64 = 5
+const POINTS_PER_DEPTH: u64 = 10
+
+/// A curve of `values` at the depths from 0 on, broken after the present one.
+fn draw_depths(values: [f64], title: str, label: str, caption: str) -> str {
+	let top = values[values.len() - 1] * 1.05
+	let millions = top >= 2000000.0
+	let unit = if millions { 1000000.0 } else { 1.0 }
+	let p = Plot {
+		x: Axis { from: 0.0, to: DEEPEST.to_f64(), label: "Sequencing, as a multiple of this run" },
+		y: Axis { from: 0.0, to: top / unit, label: if millions { "$label (millions)" } else { label.clone() } },
+	}
+	let points: Vec<(f64, f64)> = []
+	for i in 0..values.len() { points.push((i.to_f64() / POINTS_PER_DEPTH.to_f64(), values[i] / unit)) }
+	p.line(points[0..POINTS_PER_DEPTH + 1], "series")
+	p.line(points[POINTS_PER_DEPTH..points.len()], "series guess")
+	let now = points[POINTS_PER_DEPTH]
+	p.body.push("<circle class=\"cell\" cx=\"${p.left(now.0)}\" cy=\"${p.top(now.1)}\" r=\"4\"/>\n")
+	p.finish(title, caption, true)
+}
+
+/// The curves of the library and of the median cell.
+fn Saturation.plots(x: Saturation) -> str {
+	let depths: Vec<f64> = []
+	for i in 0..DEEPEST * POINTS_PER_DEPTH + 1 { depths.push(i.to_f64() / POINTS_PER_DEPTH.to_f64()) }
+	let values: Vec<f64> = []
+	for d in depths { values.push(x.library(d)) }
+	let out = draw_depths(values, "Sequencing depth", "Different fragments", one_line("Fragments of the library expected with less or more
+		sequencing; the dot is this run. The estimate is from the duplicates, without chrM. It allows for some fragments being read more
+		easily than others, so it can pass the estimated size of the library above, which does not."))
+	if x.cells.len() > 0 {
+		out.push(draw_depths(x.median_cell(depths), "Sequencing depth per cell", "Median fragments per cell",
+			"The same for the median cell, if the same barcodes stay cells."))
+	}
+	out
+}
+
+/// The same at a few depths, as a table.
+fn Saturation.table(x: Saturation) -> str {
+	let depths: [f64; 4] = [1.0, 2.0, 3.0, 5.0]
+	let medians = x.median_cell(depths)
+	let cells = x.cells.len() > 0
+	let out = "<table><tr><th>Sequencing</th><th>Different fragments</th><th>Duplicates, not on chrM</th>"
+	out.push("${if cells { "<th>Median per cell</th>" } else { "" }}</tr>\n")
+	for i in 0..depths.len() {
+		let seen = x.library(depths[i])
+		let name = if i == 0 { "This run" } else { "${short_number(depths[i])} times, expected" }
+		out.push("<tr><td>$name</td><td class=\"num\">${thousands((seen + 0.5).to_u64())}</td>")
+		out.push("<td class=\"num\">${decimal(100.0 * (1.0 - seen / (x.copies * depths[i])), 1)}%</td>")
+		out.push("${if cells { "<td class=\"num\">${thousands(medians[i].to_u64())}</td>" } else { "" }}</tr>\n")
+	}
+	out.push("</table>\n")
+	out
+}

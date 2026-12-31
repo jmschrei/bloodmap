@@ -1,0 +1,155 @@
+/// The table of all options. Parsing, the notes on options without effect and the help text are made from it.
+namespace bloodmap
+
+/// Where the help lists an option.
+@derive(Copy, Eq)
+enum Group { Input, Index, Mapping, Output, Cuts, Advanced }
+
+/// What an option can need to have an effect.
+@derive(Copy, Eq)
+enum Need { Nothing, Peaks, Signal, Cells, Mito, List, Single, Paired, Tiles }
+
+/// The commands: each is one bit, so that an option can belong to several.
+const INDEX: u64 = 1
+const MAP: u64 = 2
+const PEAKS: u64 = 4
+
+/// An option of the commands `on`: `letter` is empty if it has none, and so is `value`, what its value is called, for a switch.
+struct Choice { group: Group, on: u64, name: str, letter: str, value: str, need: Need, help: str }
+
+/// Every option.
+const CHOICES: [Choice; 55] = [
+	Choice { group: Group.Input, on: INDEX, name: "ref", letter: "r", value: "FILE", need: Need.Nothing, help: "reference FASTA" },
+	Choice { group: Group.Input, on: INDEX | MAP | PEAKS, name: "index", letter: "x", value: "FILE", need: Need.Nothing,
+		help: "the index, built by bloodmap index" },
+	Choice { group: Group.Input, on: MAP, name: "read1", letter: "1", value: "FILES", need: Need.Nothing,
+		help: "first or only reads; lists a.fq,b.fq and patterns allowed, - for standard input" },
+	Choice { group: Group.Input, on: MAP, name: "read2", letter: "2", value: "FILES", need: Need.Nothing, help: "second reads" },
+	Choice { group: Group.Input, on: MAP, name: "barcode", letter: "b", value: "FILES", need: Need.Nothing, help: "cell barcodes" },
+	Choice { group: Group.Input, on: PEAKS, name: "fragments", letter: "", value: "FILES", need: Need.Nothing,
+		help: "fragment files of paired reads from bloodmap map or from another program. Files with names, as in a=1.bed.gz,b=2.bed.gz, are
+		samples: each is taken by itself, and its name comes before its barcodes. Without names all files are one library" },
+	Choice { group: Group.Input, on: MAP, name: "barcode-whitelist", letter: "", value: "FILES", need: Need.Nothing,
+		help: "known barcodes, one per line. Where barcodes are joined from pieces, it can hold those of a piece; or a file for each piece,
+		cut by commas" },
+	Choice { group: Group.Input, on: MAP, name: "chemistry", letter: "", value: "KIT", need: Need.Nothing,
+		help: "where the barcodes of a kit are in their reads: 10x-atac, 10x-multiome or share-seq; others need --read-format" },
+	Choice { group: Group.Input, on: MAP, name: "read-format", letter: "", value: "STR", need: Need.Nothing,
+		help: "parts to use, such as r1:0:-1,bc:0:15 or bc:0:15:-" },
+	Choice { group: Group.Input, on: INDEX | MAP | PEAKS, name: "version", letter: "v", value: "", need: Need.Nothing,
+		help: "print the version" },
+	Choice { group: Group.Input, on: INDEX | MAP | PEAKS, name: "help", letter: "h", value: "", need: Need.Nothing,
+		help: "print this text" },
+	Choice { group: Group.Index, on: INDEX, name: "check-index", letter: "", value: "", need: Need.Nothing,
+		help: "compare an index (-x) with its checksums instead of building one" },
+	Choice { group: Group.Mapping, on: INDEX | MAP | PEAKS, name: "num-threads", letter: "t", value: "INT", need: Need.Nothing,
+		help: "threads [8, or as many CPUs as there are if that is less]" },
+	Choice { group: Group.Mapping, on: MAP, name: "error-threshold", letter: "e", value: "INT", need: Need.Nothing,
+		help: "most errors in a read, where a bad 3' end counts as a few [8]" },
+	Choice { group: Group.Mapping, on: MAP, name: "max-insert-size", letter: "l", value: "INT", need: Need.Paired,
+		help: "longest fragment [2000]" },
+	Choice { group: Group.Mapping, on: MAP, name: "MAPQ-threshold", letter: "q", value: "INT", need: Need.Nothing,
+		help: "lowest quality to write [30]" },
+	Choice { group: Group.Mapping, on: MAP, name: "adapter", letter: "", value: "SEQ", need: Need.Single,
+		help: "adapter to cut from single reads; none; or auto: the commonest of three in the first reads [auto]" },
+	Choice { group: Group.Mapping, on: MAP | PEAKS, name: "keep-duplicates", letter: "", value: "", need: Need.Nothing,
+		help: "keep all copies of a fragment, which are otherwise written once, with barcodes once per cell" },
+	Choice { group: Group.Mapping, on: MAP | PEAKS, name: "shift", letter: "", value: "A,B", need: Need.Nothing,
+		help: "bases to add to the start and the end of each fragment, in all outputs: 4,-5 is usual for ATAC-seq fragment files [0,0]" },
+	Choice { group: Group.Output, on: MAP | PEAKS, name: "outdir", letter: "", value: "FOLDER", need: Need.Nothing,
+		help: "write all usual files into this folder: fragments (bloodmap map), peaks, signal, --qc and --report; with barcodes also
+		--cell-qc and the matrices of peaks and genes; and with groups or samples the files of each. The options for single files change
+		their names" },
+	Choice { group: Group.Output, on: INDEX | MAP, name: "output", letter: "o", value: "FILE", need: Need.Nothing,
+		help: "output file, - for standard output; BGZF if it ends in .gz, as the tables and peaks below" },
+	Choice { group: Group.Output, on: MAP | PEAKS, name: "chr-order", letter: "", value: "FILE", need: Need.Nothing,
+		help: "order of the sequences in the output" },
+	Choice { group: Group.Output, on: MAP, name: "barcode-translate", letter: "", value: "FILE", need: Need.Nothing,
+		help: "replace barcodes in the output: lines of a new and an old barcode, cut by a tab" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "call-peaks", letter: "", value: "FILE", need: Need.Nothing,
+		help: "call peaks and write them as narrowPeak, without q-values" },
+	Choice { group: Group.Cuts, on: PEAKS, name: "replicated-peaks", letter: "", value: "", need: Need.Nothing,
+		help: "take the samples of --fragments, or files without names, as replicates: only peaks that two of them have are kept, or those
+		in both halves of all fragments if these are more; --qc tells how many there are" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "signal", letter: "", value: "FILE", need: Need.Nothing,
+		help: "cuts at each base, both strands together: a figwig file (.fw), a bigWig file (.bw), or both, cut by a comma" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "signal-stranded", letter: "", value: "", need: Need.Nothing,
+		help: "two tracks in --signal: cuts at the starts of fragments (+) and at the ends (-)" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "qc", letter: "", value: "FILE", need: Need.Nothing,
+		help: "fragments, duplicates, chrM, fraction in peaks, TSS enrichment and lengths, as JSON" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "report", letter: "", value: "FILE", need: Need.Nothing,
+		help: "the main figures and plots of --qc and --cell-qc as a web page" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "cell-signal", letter: "", value: "FILE", need: Need.Nothing,
+		help: "cuts at each base in each cell as a figwig file: a track per cell" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "peak-matrix", letter: "", value: "FOLDER", need: Need.Nothing,
+		help: "cuts per cell and peak as 10x writes them, matrix.mtx.gz, barcodes.tsv.gz and features.tsv.gz; or a figwig file (.fw) with a
+		track per cell and counts at the summits; or both, cut by a comma" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "tile-matrix", letter: "", value: "FOLDER", need: Need.Nothing,
+		help: "cuts per cell and stretch of the genome in the same files, to cluster cells by before there are peaks" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "tile-size", letter: "", value: "INT", need: Need.Tiles,
+		help: "bases of such a stretch [500]" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "gene-matrix", letter: "", value: "FOLDER", need: Need.Nothing,
+		help: "cuts per cell and gene, with the 2,000 bases before it, in the same files; needs a GTF or GFF3 file as --tss" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "group-signal", letter: "", value: "FILE", need: Need.Nothing,
+		help: "cuts at each base in each group of cells, or without --cell-groups in each sample, as a figwig file with a track for each"
+		},
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "group-peaks", letter: "", value: "FOLDER", need: Need.Nothing,
+		help: "call peaks in each group, or sample, and write a narrowPeak file for each; --call-peaks and all counts then use the peaks of
+		all, joined where they overlap" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "group-counts", letter: "", value: "FILE", need: Need.Nothing,
+		help: "a table of the cuts in each peak in each group, or sample, for programs such as DESeq2" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "cell-qc", letter: "", value: "FILE", need: Need.Nothing,
+		help: "a table of the figures of --qc for each barcode with 10 fragments or more; is_cell is 1 for cells" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "cell-groups", letter: "", value: "FILE", need: Need.Nothing,
+		help: "lines of a barcode and its group: the cells to use, instead of --min-cell-fragments; the group can be left out where no
+		output is per group" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "use-peaks", letter: "", value: "FILE", need: Need.Nothing,
+		help: "BED file of peaks to count in, instead of those found" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "call-summits", letter: "", value: "", need: Need.Peaks,
+		help: "a line for each summit of a peak, as with macs3 callpeak --call-summits" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "max-peaks", letter: "", value: "INT", need: Need.Peaks,
+		help: "write only so many lines, those with the smallest p-values" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "mito", letter: "", value: "NAME", need: Need.Mito,
+		help: "the mitochondrial sequence, whose cuts are left out of peaks, the fraction in peaks and TSS enrichment but not of signals;
+		none: treat all sequences alike [chrM, MT, ...]" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "regions", letter: "", value: "NAME=FILE,...", need: Need.Nothing,
+		help: "BED files of kinds of regions, such as promoters: the share of cuts in each, for --qc" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "exclude", letter: "", value: "LIST", need: Need.Nothing,
+		help: "sequences and BED files, cut by commas; fragments with a cut there are kept in -o but not used for anything in this section.
+		not-main stands for all but the main chromosomes: numbers, Roman numerals, X, Y, W, Z and arms such as 2L, with or without chr, and
+		RefSeq's NC_ sequences" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "tss", letter: "", value: "FILE", need: Need.Nothing,
+		help: "GTF or GFF3 file of genes, or BED file of start sites or genes with strands, for --qc and --cell-qc" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "peak-pvalue", letter: "", value: "FLOAT", need: Need.Peaks,
+		help: "largest p-value of a base in a peak [1e-5]" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "min-cell-fragments", letter: "", value: "INT", need: Need.Cells,
+		help: "fewest fragments of a barcode in the outputs per cell [where barcodes are rarest between cells and background, in each
+		sample]" },
+	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "min-cell-tss", letter: "", value: "FLOAT", need: Need.Cells,
+		help: "least TSS enrichment of a cell in the outputs per cell; needs --tss [0]" },
+	Choice { group: Group.Advanced, on: MAP, name: "min-read-length", letter: "", value: "INT", need: Need.Nothing,
+		help: "shortest read to map, at least 24, and shortest fragment [30]" },
+	Choice { group: Group.Advanced, on: MAP, name: "bc-error-threshold", letter: "", value: "INT", need: Need.List,
+		help: "0: do not correct a wrong base of a barcode [1]" },
+	Choice { group: Group.Advanced, on: MAP, name: "force", letter: "", value: "", need: Need.Nothing,
+		help: "go on where the names of mates differ, where few barcodes are known, or where the index does not fit in memory, which can
+		take hours" },
+	Choice { group: Group.Advanced, on: MAP | PEAKS, name: "genome-size", letter: "", value: "SIZE", need: Need.Peaks,
+		help: "mappable bases, or hs, mm, ce, dm [94% of the reference]" },
+	Choice { group: Group.Advanced, on: MAP | PEAKS, name: "peak-extend", letter: "", value: "INT", need: Need.Peaks,
+		help: "bases a cut counts for, centered on it [150]" },
+	Choice { group: Group.Advanced, on: MAP | PEAKS, name: "peak-merge-max-length", letter: "", value: "INT", need: Need.Peaks,
+		help: "largest gap within a peak [100]" },
+]
+
+/// Where an option stands in the table by its long name; NONE if there is none.
+fn choice_named(name: str) -> u64 {
+	for i in 0..CHOICES.len() { if CHOICES[i].name == name { return i } }
+	NONE
+}
+
+/// The same by its letter.
+fn choice_lettered(letter: str) -> u64 {
+	for i in 0..CHOICES.len() { if CHOICES[i].letter == letter { return i } }
+	NONE
+}

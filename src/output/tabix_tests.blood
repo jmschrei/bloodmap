@@ -1,0 +1,245 @@
+/// Tests of the index of compressed fragments against the published description of tabix files and of the bins of BAM indexes.
+namespace bloodmap
+
+/// The bin of `[from, to)`, as the specification of SAM computes it.
+fn files_bin(from: u64, to: u64) -> u64 {
+	let last = to - 1
+	if from >> 14 == last >> 14 { return 4681 + (from >> 14) }
+	if from >> 17 == last >> 17 { return 585 + (from >> 17) }
+	if from >> 20 == last >> 20 { return 73 + (from >> 20) }
+	if from >> 23 == last >> 23 { return 9 + (from >> 23) }
+	if from >> 26 == last >> 26 { return 1 + (from >> 26) }
+	0
+}
+
+/// One sequence of a parsed index: its bins with their chunks, and its windows.
+struct FilesTabix { name: str, bins: Vec<(u64, Vec<(u64, u64)>)> = [], windows: Vec<u64> = [] }
+
+/// Steps through numbers with the lowest byte first.
+struct FilesNumbers { d: Vec<u8>, at: u64 = 0 }
+
+fn FilesNumbers.next(mut x: FilesNumbers, bytes: u64) -> u64 {
+	let out: u64 = 0
+	for i in 0..bytes { out = out | (x.d[x.at + i].to_u64() << (8 * i)) }
+	x.at += bytes
+	out
+}
+
+/// Reads an index as its description says, and checks its fixed parts.
+fn files_parse_tabix(d: [u8]) -> Vec<FilesTabix> {
+	let x = FilesNumbers { d: d.to_vec() }
+	assert x.next(4) == 0x01494254
+	let n = x.next(4)
+	let settings: [u64; 6] = [65536, 1, 2, 3, 35, 0]
+	for want in settings { assert x.next(4) == want }
+	let names_end = x.next(4) + x.at
+	let out: Vec<FilesTabix> = []
+	while x.at < names_end {
+		let name = ""
+		loop {
+			let c = x.next(1)
+			if c == 0 { break }
+			name.push(std.text.from_utf8_lossy([c.to_u8()]))
+		}
+		out.push(FilesTabix { name })
+	}
+	assert out.len() == n
+	for i in 0..n {
+		for _b in 0..x.next(4) {
+			let bin = x.next(4)
+			let chunks: Vec<(u64, u64)> = []
+			for _c in 0..x.next(4) { let from = x.next(8); chunks.push((from, x.next(8))) }
+			out[i].bins.push((bin, move chunks))
+		}
+		for _w in 0..x.next(4) { out[i].windows.push(x.next(8)) }
+	}
+	assert x.at == d.len()
+	out
+}
+
+/// Whether a reader that asks for `[from, to)` comes to the line at `place`: a chunk of an overlapping bin holds it, and the window of
+/// `from` does not begin behind it.
+fn files_reaches(t: FilesTabix, from: u64, to: u64, place: u64) -> bool {
+	let least = if t.windows.len() == 0 { 0 } else { t.windows[std.num.min(from >> 14, t.windows.len() - 1)] }
+	if place < least { return false }
+	for (bin, chunks) in t.bins {
+		let (first, shift) = (0u64, 29u64)
+		for level in [(1u64, 26u64), (9, 23), (73, 20), (585, 17), (4681, 14)] { if bin >= level.0 { first = level.0; shift = level.1 } }
+		if bin - first < from >> shift || bin - first > (to - 1) >> shift { continue }
+		for (a, b) in chunks { if a <= place && place < b { return true } }
+	}
+	false
+}
+
+test "the smallest bin that holds a stretch" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	assert tabix_bin(0, 0) == 4681
+	assert tabix_bin(32767, 32767) == 37448
+	assert tabix_bin(0, 32767) == 0
+	for _i in 0..500u64 {
+		let from = r.pick(TABIX_LONGEST - 1)
+		let to = std.num.min(TABIX_LONGEST, from + 1 + r.pick(1 << r.pick(30)))
+		assert tabix_bin(from >> WINDOW, (to - 1) >> WINDOW) == files_bin(from, to)
+	}
+}
+
+test "an index of a small file, byte by byte" {
+	let t = TabixPart {}
+	t.add(1, 100, 200, 0)
+	t.add(1, 100, 16384, 20)
+	t.add(1, 16300, 16400, 40)
+	t.add(1, 40000, 40001, (500 << 16) | 3)
+	t.end(900 << 16)
+	let want = std.bytes.of_str("TBI\u{1}")
+	want.push_bytes(half_words([1, 65536, 1, 2, 3, 35, 0, 3]))
+	want.push_bytes(['I', 'I', 0])
+	want.push_bytes(half_words([3, 585, 1]))
+	want.push_bytes(words([40, (500 << 16) | 3]))
+	want.push_bytes(half_words([4681, 1]))
+	want.push_bytes(words([0, 40]))
+	want.push_bytes(half_words([4683, 1]))
+	want.push_bytes(words([(500 << 16) | 3, 900 << 16]))
+	want.push_bytes(half_words([3]))
+	want.push_bytes(words([0, 40, (500 << 16) | 3]))
+	assert t.bytes(files_layout()) == want
+}
+
+test "an index without lines" {
+	let t = TabixPart {}
+	t.end(77)
+	t.join(TabixPart {}, 0)
+	let got = files_parse_tabix(t.bytes(files_layout()))
+	assert got.len() == 0
+}
+
+test "windows before the first line and between lines have a place at or before the next line" {
+	let t = TabixPart {}
+	t.add(0, 3 << WINDOW, (3 << WINDOW) + 1, 70)
+	t.add(0, 6 << WINDOW, (8 << WINDOW) + 1, 90)
+	t.end(99)
+	assert files_parse_tabix(t.bytes(files_layout()))[0].windows == [70, 70, 70, 70, 70, 70, 90, 90, 90]
+}
+
+test "a chunk goes on if its bin comes again within the block" {
+	let t = TabixPart {}
+	let block = 5u64 << 16
+	for i in 0..6u64 {
+		t.add(0, 10 + i, 20, block + 1000 * i)
+		t.add(0, 11 + i, 16385, block + 1000 * i + 500)
+	}
+	t.add(0, 17, 20, 9 << 16)
+	t.add(1, 17, 20, (9 << 16) + 9)
+	t.end(10 << 16)
+	let got = files_parse_tabix(t.bytes(files_layout()))
+	assert t.chunks.len() == 4 && t.firsts.len() == 3
+	assert got[0].bins.len() == 2 && got[1].bins.len() == 1
+	assert got[0].bins[0].0 == 585 && got[0].bins[0].1 == [(block + 500, 9 << 16)]
+	assert got[0].bins[1].0 == 4681 && got[0].bins[1].1 == [(block, block + 5500), (9 << 16, (9 << 16) + 9)]
+}
+
+test "chunks of a bin that share a block are one" {
+	let out: Vec<u8> = []
+	let (block, own) = (1u64 << 16, [(3u64, 10u64, 20u64), (3, 30, 40), (3, 35, 38)].to_vec())
+	own.push((3, block + 5, 9 * block))
+	own.push((3, 9 * block + 1, 10 * block))
+	own.push((4, 10 * block + 2, 11 * block))
+	put_bins(own, mut out)
+	let want = half_words([2, 3, 2])
+	want.push_bytes(words([10, 40, block + 5, 10 * block]))
+	want.push_bytes(half_words([4, 1]))
+	want.push_bytes(words([10 * block + 2, 11 * block]))
+	assert out == want
+}
+
+test "every line is found through the index, by any region that it overlaps" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let all = TabixPart {}
+	let lines: Vec<(u64, u64, u64, u64)> = []
+	let page_at: u64 = 0
+	let (seq, at) = (0u64, 0u64)
+	for _page in 0..6u64 {
+		let part = TabixPart {}
+		let place: u64 = 0
+		for _i in 0..r.pick(120) {
+			if r.pick(150) == 0 && seq == 0 { seq = 1; at = 0 }
+			at += r.pick([50u64, 5000, 200000][r.pick(3)])
+			let end = at + 1 + r.pick([60u64, 20000, 2000000][r.pick(3)])
+			part.add(seq, at, end, place)
+			lines.push((seq, at, end, (page_at << 16) + place))
+			place += 1 + r.pick(90)
+			if r.pick(9) == 0 { place = ((place >> 16) + 40 + r.pick(5000)) << 16 }
+		}
+		let len = (place >> 16) + 100
+		part.end(len << 16)
+		all.join(part, page_at)
+		page_at += len
+	}
+	let got = files_parse_tabix(all.bytes(files_layout()))
+	for (s, from, to, place) in lines {
+		let t = 0
+		while got[t].name != ["chr1", "II"][s] { t += 1 }
+		let bin = files_bin(from, to)
+		let held = false
+		for (b, chunks) in got[t].bins { if b == bin { for (x, y) in chunks { held = held || (x <= place && place < y) } } }
+		assert held
+		assert files_reaches(got[t], from, to, place)
+		assert files_reaches(got[t], to - 1, to, place)
+		assert files_reaches(got[t], from, from + 1, place)
+		assert files_reaches(got[t], if from > 9000 { from - 9000 } else { 0 }, from + 1, place)
+		for w in from >> 14..((to - 1) >> 14) + 1 { assert got[t].windows[w] <= place }
+	}
+}
+
+test "windows skip what lies before a region" {
+	let t = TabixPart {}
+	for i in 0..50u64 { t.add(0, i << WINDOW, (i << WINDOW) + 100, i << 16) }
+	t.end(50 << 16)
+	let got = files_parse_tabix(t.bytes(files_layout()))
+	for i in 0..50u64 { assert got[0].windows[i] == i << 16 }
+}
+
+test "the places in the index are those of the lines in the compressed page" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let s = files_style()
+	s.gz = true
+	s.tabix = "x.tbi"
+	let recs = files_lines(mut r, s, 6000)
+	let page = files_page(recs, s, files_layout(), Press.new(false))
+	let index = files_parse_tabix(page.tabix.bytes(files_layout()))
+	let scratch = std.compress.deflate.InflateScratch.new()
+	let (at, seen) = (0u64, 0u64)
+	let own = TabixPart {}
+	while at < page.len {
+		let block = at
+		let text: Vec<u8> = []
+		assert next_block(page.text.view_of()[0..page.len], mut at, mut scratch, mut text) == ""
+		let l = Lines {}
+		while l.step(text) {
+			let fields = std.text.from_utf8_slice(text.view_of()[l.from..l.to])?.split("\t")
+			let (from, to) = (std.num.parse_u64(fields[1])?, std.num.parse_u64(fields[2])?)
+			own.add(if fields[0] == "II" { 1 } else { 0 }, from, to, (block << 16) | l.from)
+			for t in index { if t.name == fields[0] { assert files_reaches(t, from, to, (block << 16) | l.from); seen += 1 } }
+		}
+	}
+	assert seen == page.kept && page.kept == recs.len()
+	own.end(page.len << 16)
+	assert page.tabix.bytes(files_layout()) == own.bytes(files_layout())
+}
+
+test "sequences of up to 2^29 bases fit the index" {
+	let l = files_layout()
+	l.lens[1] = 1 << 29
+	assert l.fits_tabix()
+	l.lens[0] = (1 << 29) + 1
+	assert !l.fits_tabix()
+}
+
+test "the index lies beside a compressed file and nothing else" {
+	provide { std.sys.MemFs } {
+		let o = Options.new()
+		for (path, want) in [("a.bed.gz", "a.bed.gz.tbi"), ("a.bed", ""), ("", ""), ("/dev/fd/3.gz", "")] {
+			o.output = path.clone()
+			assert o.tabix_path() == want
+		}
+	}
+}

@@ -1,0 +1,70 @@
+/// What the mappers have in common: the rules they follow, the word a placed fragment is kept in, and counts.
+///
+/// A fragment is one word, `start << 24 | length << 8 | quality << 2 | forward << 1`.
+/// With cells its barcode follows.
+namespace bloodmap
+
+/// The settings of a run.
+@derive(Copy)
+struct Rules {
+	errors: u64, max_insert: u64, min_len: u64,
+}
+
+/// The highest quality.
+const BEST_QUALITY: u64 = 60
+
+/// Highest quality of a pair or read placed by its lists or beside its partner, as nearly all wrong places are among these, and the
+/// lowest if no other place is as good.
+const UNSURE_QUALITY: u64 = 40
+const LISTED_QUALITY: u64 = 30
+
+/// The start of a fragment on the axis of all sequences.
+@inline(always)
+fn start_in(x: u64) -> u64 { x >> 24 }
+
+/// The length of a fragment.
+@inline(always)
+fn length_of(x: u64) -> u64 { (x >> 8) & 65535 }
+
+/// The quality of a fragment, 0 to 60.
+@inline(always)
+fn quality_of(x: u64) -> u64 { (x >> 2) & 63 }
+
+/// Whether the first read of a fragment is on the forward strand.
+@inline(always)
+fn is_forward(x: u64) -> bool { (x & 2) == 2 }
+
+/// Counters in reads, as chromap reports them, and the fragments of which --shift leaves nothing on their sequence.
+@derive(Copy)
+struct Stats { mapped: u64 = 0, unique: u64 = 0, moved_out: u64 = 0 }
+
+fn Stats.add(mut a: Stats, b: Stats) {
+	a.mapped += b.mapped
+	a.unique += b.unique
+	a.moved_out += b.moved_out
+}
+
+/// What --shift adds to the start and to the end of a fragment; negative numbers wrap.
+@derive(Copy, Eq)
+struct Shift { start: u64 = 0, end: u64 = 0 }
+
+/// The start and the length of a fragment on sequence `seq` once its ends are moved. Of a single read only the end moves where it was
+/// cut. The length is 0 if no base is left or an end lies outside the sequence.
+@inline
+@overflow(wrap)
+fn Shift.move_ends(z: Shift, lay: Layout, seq: u64, start: u64, len: u64, single: bool, forward: bool) -> (u64, u64) {
+	let from = start - lay.starts[seq] + (if single && !forward { 0 } else { z.start })
+	let to = start - lay.starts[seq] + len + (if single && forward { 0 } else { z.end })
+	if to > lay.lens[seq] || from >= to { return (start, 0) }
+	(lay.starts[seq] + from, to - from)
+}
+
+/// The most bases that a fragment of at most `len` has once its ends are moved.
+fn Shift.longest(z: Shift, len: u64) -> u64 { len + std.num.max(z.end.to_i64() - z.start.to_i64(), 0).to_u64() }
+
+/// Packs a fragment so that sorting the words gives chromap's record order.
+@inline
+@overflow(wrap)
+fn pack_record(start: u64, len: u64, q: u64, forward: bool) -> u64 {
+	(start << 24) | ((len & 65535) << 8) | (q << 2) | (if forward { 2 } else { 0 })
+}

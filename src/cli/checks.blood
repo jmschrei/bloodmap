@@ -1,0 +1,215 @@
+/// Checks of options against each other and against the files.
+namespace bloodmap
+
+/// What the note on an option without effect says is missing.
+fn Need.text(x: Need) -> str {
+	match x {
+		.Nothing => "",
+		.Peaks => "an output that needs peaks to be called, such as --call-peaks",
+		.Signal => "--signal",
+		.Cells => "an output per cell, or with --cell-groups",
+		.Mito => "peaks to call, --qc or --cell-qc",
+		.List => "a barcode whitelist",
+		.Single => "single reads: the adapters of pairs are found by their overlap",
+		.Paired => "paired reads",
+		.Tiles => "--tile-matrix",
+	}
+}
+
+/// Whether a run that maps has what an option needs.
+fn Options.has(o: Options, x: Need) -> bool {
+	match x {
+		.Nothing => true,
+		.Peaks => o.calling(),
+		.Signal => o.drawing(),
+		.Cells => o.with_cells() && o.cell_groups.len() == 0,
+		.Mito => o.calling() || o.scoring(),
+		.List => o.whitelist.len() > 0,
+		.Single => o.single,
+		.Paired => !o.single,
+		.Tiles => o.tile_matrix.len() > 0,
+	}
+}
+
+fn is_one_of(x: str, list: [str]) -> bool {
+	for y in list { if x == y { return true } }
+	false
+}
+
+/// Options that name an output, where - stands for standard output.
+const WRITES: [str; 12] = [
+	"output", "call-peaks", "signal", "peak-matrix", "gene-matrix", "tile-matrix", "cell-signal", "group-signal", "group-counts", "qc",
+	"cell-qc", "report",
+]
+
+/// All files that a run writes, with the options that name them. A folder that does not exist yet stands for the files in it.
+fn Options.outputs(o: Options) -> Vec<(str, str)> needs { std.sys.Fs } {
+	let out: Vec<(str, str)> = []
+	for (n, x) in [
+		("--output", o.output.clone()), ("the index of --output", o.tabix_path()),
+		("--call-peaks", o.peaks.clone()), ("--signal", o.signal.clone()),
+		("--signal", o.bigwig.clone()),
+		("--peak-matrix", o.matrix.clone()), ("--cell-signal", o.cell_signal.clone()), ("--group-signal", o.group_signal.clone()),
+		("--qc", o.qc.clone()), ("--cell-qc", o.cell_qc.clone()), ("--report", o.report.clone()),
+		("--group-counts", o.group_counts.clone()),
+	] {
+		if x.len() > 0 { out.push((n.clone(), x.clone())) }
+	}
+	for (n, folder) in [
+		("--peak-matrix", o.matrix_folder.clone()), ("--gene-matrix", o.gene_matrix.clone()), ("--tile-matrix", o.tile_matrix.clone()),
+	] {
+		if is_folder(follow(folder)) {
+			for x in matrix_files(folder) { out.push((n.clone(), x.clone())) }
+		} else if folder.len() > 0 { out.push((n.clone(), folder.clone())) }
+	}
+	if is_folder(follow(o.group_peaks)) { out.push(("--group-peaks", "${o.group_peaks}/a_group.narrowPeak")) }
+	else if o.group_peaks.len() > 0 { out.push(("--group-peaks", o.group_peaks.clone())) }
+	out
+}
+
+/// All files that a run reads. The list of --exclude holds names of sequences too, which are left out.
+fn Options.inputs(o: Options) -> Vec<(str, str)> needs { std.sys.Fs } {
+	let out: Vec<(str, str)> = []
+	for (n, x) in [
+		("--ref", o.reference.clone()), ("--index", o.index.clone()), ("--barcode-translate", o.translate.clone()),
+		("--chr-order", o.order.clone()), ("--use-peaks", o.given.clone()),
+		("--tss", o.tss.clone()), ("--cell-groups", o.cell_groups.clone()),
+	] {
+		if x.len() > 0 { out.push((n.clone(), x.clone())) }
+	}
+	for x in o.whitelist { out.push(("--barcode-whitelist", x.clone())) }
+	for x in o.fragments { out.push(("--fragments", x.clone())) }
+	for x in o.reads1 { out.push(("--read1", x.clone())) }
+	for x in o.reads2 { out.push(("--read2", x.clone())) }
+	for x in o.cells { out.push(("--barcode", x.clone())) }
+	for (_n, x) in o.regions { out.push(("--regions", x.clone())) }
+	for x in o.exclude.split(",") { if std.sys.Fs.exists(x) ?? false { out.push(("--exclude", x.clone())) } }
+	out
+}
+
+/// Makes sure that the outputs can be written and are of a kind that their names suggest.
+fn Options.check_files(o: Options) needs { std.sys.Fs } fails { InputError } {
+	if o.folder.len() > 0 && !is_folder(follow(o.folder)) {
+		try { std.sys.Fs.make_dir_all(o.folder)? } catch { _ => fail wrong("--outdir: cannot make the folder ${o.folder}") }
+	}
+	let outputs = o.outputs()
+	for (n, x) in outputs {
+		let figwig = x == o.signal || x == o.matrix || x == o.cell_signal || x == o.group_signal
+		let regular = x == "/dev/null" || takes_any_order(follow(x))
+		if figwig {
+			if !regular { fail wrong("$n writes a figwig file, which cannot go to a pipe") }
+			for end in [".bw", ".bigwig", ".bigWig", ".gz", ".bed", ".bedgraph"] {
+				if !x.ends_with(end) { continue }
+				let kinds = if n == "--signal" { "a figwig file (.fw) or a bigWig file (.bw)" } else { "a figwig file (.fw)" }
+				fail wrong("$n writes $kinds, not $end")
+			}
+		}
+		if x == o.bigwig && !regular { fail wrong("$n writes a bigWig file, which cannot go to a pipe") }
+		let folder = x == o.matrix_folder || x == o.gene_matrix || x == o.tile_matrix || x == o.group_peaks
+		if folder {
+			for end in [".narrowPeak", ".bed", ".mtx", ".gz", ".tsv", ".bw", ".h5", ".h5ad"] {
+				if x.ends_with(end) { fail wrong("$n writes several files into a folder, not $end") }
+			}
+		}
+		if folder && (std.sys.Fs.exists(follow(x)) ?? false) { fail wrong("$n needs a folder, and $x is not one") }
+		if x.ends_with(".sam") || x.ends_with(".bam") || x.ends_with(".cram") {
+			fail wrong("$x: this program writes BED, not alignments")
+		}
+	}
+	if o.command == MAP && o.span1.plain() && o.span2.plain() {
+		for i in 0..o.reads2.len() {
+			let own = identity(o.reads1[i])
+			let empty = try { std.sys.Fs.stat(follow(o.reads1[i]))?.len == 0 } catch { _ => true }
+			if !empty && own == identity(o.reads2[i]) { fail wrong("${o.reads1[i]} is given both as first and as second reads") }
+		}
+	}
+	for i in 1..o.fragments.len() {
+		for j in 0..i { if identity(o.fragments[i]) == identity(o.fragments[j]) { fail wrong("${o.fragments[i]} is given twice") } }
+	}
+	check_outputs(outputs, o.inputs())?
+}
+
+/// Warns of two or more named pipes among the reads: if one program fills them, it and this one can wait for each other for ever.
+fn Options.note_pipes(o: Options) needs { std.sys.Fs, std.sys.Stdio } {
+	let n: u64 = 0
+	for (name, x) in o.inputs() {
+		let reads = name == "--read1" || name == "--read2" || name == "--barcode"
+		if !reads || x.starts_with("/dev/") || x.starts_with("/proc/") { continue }
+		let pipe = try { std.sys.Fs.stat(follow(x))?.kind == std.sys.FileKind.Other } catch { _ => false }
+		if pipe { n += 1u64 }
+	}
+	if n >= 2 {
+		std.sys.Stdio.eprintln("Note: $n inputs are pipes. Each needs a program of its own that writes it, or the run can wait for ever.")
+	}
+}
+
+/// Stops if the reads, barcodes and the output of fragments do not go together.
+fn Options.check_inputs(o: Options) fails { InputError } {
+	if o.command == PEAKS {
+		if !o.marking() { fail wrong("bloodmap peaks needs an output, such as --outdir or --call-peaks") }
+		if o.index.len() == 0 { fail wrong("no index given (-x)") }
+		return
+	}
+	if o.output.len() == 0 && !o.marking() { fail wrong("no output file given (-o)") }
+	if o.reads1.len() == 0 { fail wrong("no reads given (-1)") }
+	if o.index.len() == 0 { fail wrong("no index given (-x)") }
+	let files = o.reads1.len()
+	if !o.single && files != o.reads2.len() { fail wrong("$files files of first reads but ${o.reads2.len()} of second reads") }
+	if o.cells.len() == 0 {
+		if o.whitelist.len() > 0 { fail wrong("a barcode whitelist needs barcode files (-b)") }
+		if o.translate.len() > 0 { fail wrong("--barcode-translate needs barcode files (-b)") }
+	} else {
+		if files != o.cells.len() { fail wrong("$files files of reads but ${o.cells.len()} of barcodes") }
+	}
+}
+
+/// A text that is broken into lines in the source, in one.
+fn one_line(text: str) -> str {
+	let out = ""
+	for word in text.split_whitespace() { out.push(if out.len() > 0 { " $word" } else { word }) }
+	out
+}
+
+/// Stops if an option about the cuts lacks an output to serve, or an output lacks what it needs.
+fn Options.check_cuts(o: Options) fails { InputError } {
+	let quality = o.scoring()
+	for (given, served, message) in [
+		(o.exclude.len() > 0, o.marking(), "--exclude does not change the fragments; it needs an output such as --signal or --call-peaks"),
+		(o.cell_groups.len() > 0, o.with_cells(), "--cell-groups needs an output per cell or group, such as --group-signal"),
+		(o.per_group(), o.cell_groups.len() + o.samples.len() > 0,
+			"--group-signal, --group-peaks and --group-counts need --cell-groups, or files with names as --fragments"),
+		(o.per_group() && o.cell_groups.len() > 0, o.cell_list.group_names.len() > 0,
+			"--group-signal, --group-peaks and --group-counts need a second column with groups in the file of --cell-groups"),
+		(o.group_peaks.len() > 0, o.given.len() == 0, "--group-peaks calls peaks, so --use-peaks cannot go with it"),
+		(o.replicated, o.given.len() + o.group_peaks.len() == 0,
+			"--replicated-peaks calls peaks of its own, so neither --use-peaks nor --group-peaks can go with it"),
+		(o.replicated, o.cell_list.group_names.len() == 0, "--replicated-peaks compares samples, so --cell-groups must not have groups"),
+		(o.replicated, o.calling(), "--replicated-peaks needs an output that needs peaks, such as --call-peaks"),
+		(o.stranded, o.signal.len() > 0, "--signal-stranded needs a figwig file (.fw) as --signal; a bigWig file holds one track"),
+		(o.tss.len() > 0, quality || o.gene_matrix.len() > 0 || o.cell_rise > 0.0,
+			"--tss needs --qc, --cell-qc, --report, --gene-matrix or --min-cell-tss"),
+		(o.regions.len() > 0, o.qc.len() > 0, "--regions needs --qc"),
+		(o.gene_matrix.len() > 0, o.tss.len() > 0, "--gene-matrix needs a GTF or GFF3 file of genes as --tss"),
+		(o.cell_rise > 0.0, o.tss.len() > 0, "--min-cell-tss needs --tss"),
+		(o.given.len() > 0, quality || o.counting() || o.group_counts.len() > 0,
+			"--use-peaks needs a peak matrix, --group-counts, --qc or --cell-qc"),
+		(o.per_cell() || o.cell_groups.len() > 0, o.barcoded, "output per cell needs barcode files (-b), or --fragments with barcodes"),
+	] {
+		if given && !served { fail wrong(one_line(message)) }
+	}
+}
+
+/// Notes what is odd about the barcodes, and which options were given in vain.
+fn Options.note_the_idle(mut o: Options) {
+	if o.cells.len() > 0 && o.whitelist.len() == 0 {
+		o.notes.push(one_line("no barcode whitelist given, so barcodes are used as they were read, and those with an N or of one base alone
+			are left out"))
+	}
+	if o.cells.len() == 0 && !o.span_bc.plain() {
+		o.notes.push("the part for barcodes in --read-format has no effect without barcodes (-b)")
+	}
+	for n in o.asked.clone() {
+		let need = CHOICES[choice_named(n)].need
+		if !o.has(need) { o.notes.push("--$n has no effect without ${need.text()}") }
+	}
+}

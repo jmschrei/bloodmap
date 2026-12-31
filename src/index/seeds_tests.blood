@@ -1,0 +1,315 @@
+/// Tests of the choice of seeds and of the table that holds them.
+namespace bloodmap
+
+/// The two bit planes of the bases `codes[at..at + n]`, the first base lowest.
+fn files_planes(codes: [u8], at: u64, n: u64) -> (u64, u64) {
+	let (a, b) = (0u64, 0u64)
+	for i in 0..n {
+		a = a | ((codes[at + i].to_u64() & 1) << i)
+		b = b | ((codes[at + i].to_u64() >> 1) << i)
+	}
+	(a, b)
+}
+
+/// The codes of the other strand.
+fn files_flip(codes: [u8]) -> Vec<u8> {
+	let out: Vec<u8> = []
+	for i in 0..codes.len() { out.push(3 - codes[codes.len() - 1 - i]) }
+	out
+}
+
+/// The four planes of a k-mer, those of its strand and of the other.
+fn files_kmer(codes: [u8], at: u64) -> [u32; 4] {
+	let (a, b) = files_planes(codes, at, SEED_K)
+	let (c, e) = files_planes(files_flip(codes[at..at + SEED_K]), 0, SEED_K)
+	[a.to_u32(), b.to_u32(), c.to_u32(), e.to_u32()]
+}
+
+fn files_order(codes: [u8], at: u64) -> u32 {
+	let x = files_kmer(codes, at)
+	order_of(x[0], x[1], x[2], x[3]) & ~15u32
+}
+
+/// The key of a k-mer and its strand.
+fn files_key(codes: [u8], at: u64) -> (u64, u64) {
+	let x = files_kmer(codes, at)
+	let minus: u64 = 0
+	let key = key_of(x[0], x[1], x[2], x[3], mut minus)
+	(key, minus)
+}
+
+fn files_codes(mut r: std.Tape, n: u64) -> Vec<u8> {
+	let out: Vec<u8> = []
+	for _i in 0..n { out.push(r.pick(4).to_u8()) }
+	out
+}
+
+/// The seeds of a sequence that covers `[from, to)`: the k-mers of least order in each window of known bases, sorted.
+fn files_seeds(codes: [u8], from: u64, to: u64) -> Vec<Entry> {
+	let chosen: Vec<bool> = Vec.filled<bool>(codes.len(), false)
+	for p in from..to {
+		if p + SEED_SPAN > to { break }
+		let known = true
+		for x in codes[p..p + SEED_SPAN] { known = known && x < 4 }
+		if !known { continue }
+		let least = NONE
+		for i in p..p + SEED_WINDOW { least = std.num.min(least, files_order(codes, i).to_u64()) }
+		for i in p..p + SEED_WINDOW { if files_order(codes, i).to_u64() == least { chosen[i] = true } }
+	}
+	let out: Vec<Entry> = []
+	for p in 0..codes.len() { if chosen[p] { let (key, minus) = files_key(codes, p); out.push(Entry { key, hit: (p << 1) | minus }) } }
+	out.sort_unstable()
+	out
+}
+
+/// The seeds that the jobs give in all passes, sorted.
+fn files_found(codes: [u8], jobs: [Span]) -> Vec<Entry> {
+	let out: Vec<Entry> = []
+	for j in jobs {
+		let n = out.len()
+		let all: u64 = 0
+		for pass in 0..PASSES {
+			let s = scatter_seeds(codes, j, pass)
+			for x in s.items { out.push(x) }
+			all = s.all
+		}
+		assert out.len() - n == all
+	}
+	out.sort_unstable()
+	out
+}
+
+test "order and key of a k-mer are those that the format fixes, as computed apart from their definition" {
+	let cases: [(str, u32, u64, u64); 4] = [
+		("ACGTACGTACGTACGTACGTACGT", 388779786, 6378648247573829618, 0),
+		("GATTACAGATTACAGATTACACCC", 3413373656, 10102956358467723676, 0),
+		("AAAAAAAAAAAAAAAAAAAAAAAA", 3790557817, 0, 0),
+		("TTTTTTTTTTTTTTTTTTTTTTTG", 215899754, 11400714819323198485, 1),
+	]
+	for (text, order, key, minus) in cases {
+		let codes = encode(std.bytes.of_str(text), 0, SEED_K)
+		let x = files_kmer(codes, 0)
+		assert order_of(x[0], x[1], x[2], x[3]) == order
+		assert files_key(codes, 0) == (key, minus)
+	}
+}
+
+test "the seed of 32 bases is the first k-mer of least order" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	for n in 0..200u64 {
+		let codes = files_codes(mut r, 32)
+		if n % 10 == 0 { for i in 3..32u64 { codes[i] = codes[i - 1 - n % 3] } }
+		let best: u64 = 0
+		for i in 1..SEED_WINDOW { if files_order(codes, i) < files_order(codes, best) { best = i } }
+		let (a, b) = files_planes(codes, 0, 32)
+		let at: u64 = 0
+		let key = pick_seed(a | (r.pick(1 << 32) << 32), b | (r.pick(1 << 32) << 32), mut at)
+		let (want, minus) = files_key(codes, best)
+		assert key == want && at == (best << 1) | minus
+	}
+}
+
+test "both strands of 32 bases have one seed" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	for _n in 0..100u64 {
+		let codes = files_codes(mut r, 32)
+		let (a, b) = files_planes(codes, 0, 32)
+		let (c, e) = files_planes(files_flip(codes), 0, 32)
+		let (at, back) = (0u64, 0u64)
+		assert pick_seed(a, b, mut at) == pick_seed(c, e, mut back)
+		assert at >> 1 == SEED_WINDOW - 1 - (back >> 1) && (at & 1) != (back & 1)
+	}
+}
+
+test "the key of a k-mer at a known place" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	for _n in 0..100u64 {
+		let codes = files_codes(mut r, SEED_K)
+		let (a, b) = files_planes(codes, 0, SEED_K)
+		let minus: u64 = 9
+		let key = seed_at(a | (r.pick(1 << 40) << 24), b | (r.pick(1 << 40) << 24), mut minus)
+		assert (key, minus) == files_key(codes, 0)
+	}
+}
+
+test "the seeds of a sequence" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	for n in [0u64, 1, 23, 24, 31, 32, 33, 40, 64, 300] {
+		let codes = Vec.filled<u8>(50, 2)
+		codes.append_copy(files_codes(mut r, n))
+		if n == 300 && seed > 1 { for _i in 0..seed { codes[50 + r.pick(n)] = 4 } }
+		if n == 300 && seed > 4 { for i in 100..200u64 { codes[i] = codes[i - seed + 4] } }
+		codes.append_copy(Vec.filled<u8>(10, 1))
+		let want = files_seeds(codes, 50, 50 + n)
+		assert files_found(codes, [Span { from: 50, to: 50 + n, lo: 50, hi: 50 + n }]) == want
+		if n < SEED_SPAN { assert want.len() == 0 }
+	}
+}
+
+test "a sequence in pieces has the seeds that it has as a whole" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let n: u64 = 400
+	let codes = files_codes(mut r, n)
+	let want = files_seeds(codes, 0, n)
+	let jobs: Vec<Span> = []
+	let at: u64 = 0
+	while at < n {
+		let hi = std.num.min(at + 1 + r.pick(if seed < 4 { 8 } else { 90 }), n)
+		jobs.push(Span { from: 0, to: n, lo: at, hi })
+		at = hi
+	}
+	assert files_found(codes, jobs) == want
+}
+
+test "the mark of a key is one of seven bits that a bucket's word has to spare" {
+	let seen: u32 = 0
+	for x in 0..256u64 {
+		let m = mark_of((x << 24) | 16777215)
+		assert m.popcount() == 1
+		assert m == mark_of((x << 24) | (NONE << 32))
+		seen = seen | m
+	}
+	let word: u32 = 0
+	for _i in 0..BUCKET_SLOTS { word = with_slot(word, 3) }
+	assert seen.popcount() == 7
+	assert seen & (word | (15u32 << META_USED) | (1u32 << META_FULL)) == 0
+}
+
+/// One part of a table alone in memory, with room before it for those of lower number.
+struct FilesPart { d: Vec<u8>, ix: Index, part: Part }
+
+fn files_part(es: [Entry], part: u64, total: u64) -> FilesPart {
+	let p = gather_part([Scatter.of(es, part / (1024 / PASSES))], part, total)
+	let skip = part * (total >> PART_BITS) * BUCKET
+	let d = Vec.filled<u8>(64 + skip, 0)
+	d.push_bytes(p.buckets)
+	let occ_base = d.len()
+	for _i in 0..part + 1 { d.push_u64_le(5) }
+	let occ = d.len()
+	d.push_bytes(half_words([1, 2, 3, 4, 5]))
+	d.push_bytes(half_words(p.occ))
+	d.push_bytes(Vec.filled<u8>(64, 0))
+	FilesPart {
+		ix: Index {
+			seqs: 0, total: 0, bucket_count: total, table: 0, names: 0, bases: 0, unknown: 0, coarse: 0, buckets: 64, occ_base, occ,
+			sums: 0, murky: [0; 64],
+		},
+		d, part: p,
+	}
+}
+
+/// Checks that a key gives the places of `es[i..j]`.
+fn files_check_places(d: [u8], ix: Index, es: [Entry], i: u64, j: u64) {
+	let v = look_up_seed(d, ix, es[i].key)
+	if j - i == 1 {
+		assert v == 1 | ((es[i].hit & 1) << 2) | ((es[i].hit >> 1) << 3)
+		return
+	}
+	assert v & 7 == 2
+	if j - i > MOST_PLACES { assert listed_places(v) == MOST_COUNTED; return }
+	assert listed_places(v) == j - i
+	let list = v >> 13
+	assert std.bytes.load_u32_le(d, list).to_u64() == j - i
+	for q in 0..j - i {
+		assert list_strand(d, list, q) == es[i + q].hit & 1
+		assert std.bytes.load_u32_le(d, list_places(list, j - i) + 4 * q).to_u64() == es[i + q].hit >> 1
+	}
+}
+
+/// Entries for keys with distinct tags in a part, in the bucket of the part that `home` gives, with places as `count` says.
+fn files_entries(mut r: std.Tape, part: u64, n: u64, home: (mut std.Tape) -> u64 from {}, count: u64 -> u64) -> Vec<Entry> {
+	let es: Vec<Entry> = []
+	for i in 0..n {
+		let key = (part << 54) | (home(mut r) << 50) | (r.pick(256) << 24) | ((i + 1) << 8) | r.pick(256)
+		let hits: Vec<u64> = []
+		for q in 0..count(i) { hits.push((q * 1000 + r.pick(1000)) << 1 | r.pick(2)) }
+		for x in hits { es.push(Entry { key, hit: x }) }
+	}
+	es
+}
+
+/// Checks all keys of a table, sorted `es`, and that no others are found.
+fn files_check_part(t: FilesPart, es: [Entry], part: u64, n: u64) {
+	let i: u64 = 0
+	let keys: u64 = 0
+	while i < es.len() {
+		let j = run_end(es, i)
+		files_check_places(t.d, t.ix, es, i, j)
+		assert look_up_seed(t.d, t.ix, es[i].key ^ ((n + 1024) << 8)) == 0
+		keys += 1
+		i = j
+	}
+	assert keys == n && t.part.keys == n && t.part.lost == 0
+	assert look_up_seed(t.d, t.ix, (part << 54) | (4096 << 8)) == 0
+}
+
+test "every key of a part is found with its places" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let part = [0u64, 1, 255, 256, 700, 1023, 3, 5][seed]
+	for n in [1u64, 100, 160] {
+		let es = files_entries(mut r, part, n, { mut t => t.pick(16) }, { i => if i % 3 > 0 { 1 } else { 2 + i } })
+		es.sort_unstable()
+		files_check_part(files_part(es, part, GROUP << PART_BITS), es, part, n)
+	}
+}
+
+test "lists of 2, 31 to 33, 63 to 65, 256 and more places" {
+	let r = std.tape.fresh(5)
+	let sizes: [u64; 10] = [2, 31, 32, 33, 63, 64, 65, 255, 256, 257]
+	let es = files_entries(mut r, 2, 10, { mut t => t.pick(16) }, { i => sizes[i] })
+	es.sort_unstable()
+	files_check_part(files_part(es, 2, 2 * GROUP << PART_BITS), es, 2, 10)
+}
+
+test "keys that find their bucket full go to others of its group" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	for n in [10u64, 11, 45, 160] {
+		let es = files_entries(mut r, 1, n, { mut _t => 5 + seed }, { _i => 1 })
+		es.sort_unstable()
+		let t = files_part(es, 1, GROUP << PART_BITS)
+		files_check_part(t, es, 1, n)
+		for b in 0..GROUP {
+			let used = slots_used(std.bytes.load_u32_le(t.part.buckets, b * BUCKET + BUCKET_META))
+			assert used == std.num.min(n - std.num.min(n, ((5 + seed) ^ b) * 10), 10)
+		}
+	}
+}
+
+test "keys keep their own bucket if it has room, whatever comes before them" {
+	let r = std.tape.fresh(1)
+	let es = files_entries(mut r, 0, 40, { mut _t => 0 }, { _i => 1 })
+	let late = Entry { key: (1 << 50) | (999 << 8), hit: 6 }
+	es.push(late)
+	let t = files_part(es, 0, GROUP << PART_BITS)
+	assert std.bytes.load_u16_le(t.part.buckets, BUCKET) == 999
+	assert std.bytes.load_u32_le(t.part.buckets, BUCKET + BUCKET_VALUES) == 3
+	assert t.part.lost == 0
+}
+
+test "keys without room in their group are counted" {
+	let r = std.tape.fresh(2)
+	let es = files_entries(mut r, 0, 170, { mut _t => 3 }, { _i => 1 })
+	let t = files_part(es, 0, 2 * GROUP << PART_BITS)
+	assert t.part.keys == 170 && t.part.lost == 10
+	let missing: u64 = 0
+	for x in es { if look_up_seed(t.d, t.ix, x.key) == 0 { missing += 1 } }
+	assert missing == 10
+	assert t.part.buckets.len() == 2 * GROUP * BUCKET
+	assert find_room(mut t.part.buckets, 6, 0) == NONE
+	assert find_room(mut t.part.buckets, 16, 0) == 16 * BUCKET
+}
+
+test "the search ends at a full bucket that the key did not pass" {
+	let buckets: Vec<u8> = Vec.filled<u8>(GROUP * BUCKET, 0)
+	for i in 0..BUCKET_SLOTS { fill_slot(mut buckets, 0, (i + 1) << 8, 7, 0) }
+	let (passed, other) = ((77u64 << 8), (77u64 << 8) | (255 << 24))
+	assert mark_of(passed) != mark_of(other)
+	assert find_room(mut buckets, 0, mark_of(passed)) == BUCKET
+	fill_slot(mut buckets, BUCKET, passed, 9, 1)
+	let ix = Index {
+		seqs: 0, total: 0, bucket_count: GROUP, table: 0, names: 0, bases: 0, unknown: 0, coarse: 0, buckets: 0, occ_base: 0, occ: 0,
+		sums: 0, murky: [0; 64],
+	}
+	assert look_up_seed(buckets, ix, passed) == 1 | (1 << 2) | (9 << 3)
+	assert look_up_seed(buckets, ix, other) == 0
+}

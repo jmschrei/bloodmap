@@ -1,0 +1,346 @@
+/// The cuts: the first and the last base of a written fragment is one each.
+///
+/// Positions here are those of the linear axis plus `ORIGIN`.
+/// Between the steps they are kept as differences of sorted positions, about a byte each.
+namespace bloodmap
+
+/// Added to every position on the axis of cuts, so that what lies before the first base is not negative.
+const ORIGIN: u64 = 1048576
+
+/// More than the longest fragment: one that starts this far before a base has no cut at or after it.
+const FARTHEST_CUT: u64 = 65536
+
+/// What the options say about the cuts, with the contents of the files they name.
+struct CutSettings {
+	/// Whether cuts are kept at all, whether each keeps its barcode, and whether the reads are single.
+	on: bool, cells: bool, single: bool,
+	/// Whether barcodes have more bases than fit 32 bits, so that numbers stand for them.
+	long: bool = false,
+	/// How the ends of the fragments were moved before, only to be noted in files.
+	shift: Shift,
+	/// Whether to count for the quality figures.
+	quality: bool,
+	/// Number of the mitochondrial sequence; NONE if there is none.
+	mito: u64,
+	/// Fragments with a cut in these regions give no cuts.
+	excluded: Areas = Areas {},
+	/// Peaks from a file, to count in.
+	given_peaks: Vec<Peak> = [],
+	/// Transcription start sites, sorted and each once.
+	tss: Vec<u64> = [],
+	/// Every line of the file of start sites, sorted, see `pack_site`.
+	stranded_tss: Vec<u64> = [],
+	/// The genes, if the start sites are from a file of genes.
+	genes: Vec<Gene> = [],
+	/// The regions of each kind that --regions names.
+	regions: Vec<Areas> = [],
+	/// The barcodes to use; empty for all.
+	cell_list: CellList,
+}
+
+/// The cuts of one genome bin: sorted starts and sorted last bases of fragments, as differences, see `put_steps`.
+/// `low` and `high` are the least and the greatest cut, `n` is the number of cuts.
+/// With cells also each fragment, by place, length and barcode; numbers stand for barcodes of more than 16 bases, which do not fit
+/// 32 bits. A single read has one cut: at its start with a length of 0, or at its end.
+struct Cuts {
+	bin: u64, low: u64 = NONE, high: u64 = 0, n: u64, starts: Vec<u8> = [], ends: Vec<u8> = [],
+	places: Vec<u32> = [], lens: Vec<u16> = [], codes: Vec<u32> = [],
+}
+
+/// A hash table from barcodes to numbers, mostly fragments per barcode. An empty slot has the key NONE.
+struct BarcodeCounts { keys: Vec<u64>, counts: Vec<u64>, mask: u64, size: u64 = 0 }
+
+/// An empty table with `room` slots, a power of two.
+fn BarcodeCounts.new(room: u64) -> BarcodeCounts {
+	BarcodeCounts { keys: Vec.filled<u64>(room, NONE), counts: Vec.filled<u64>(room, 0), mask: room - 1 }
+}
+
+/// The slot of `key`, or the empty slot where it belongs.
+@inline
+@overflow(wrap)
+fn BarcodeCounts.find(c: BarcodeCounts, key: u64) -> u64 {
+	let i = mix(key) & c.mask
+	while c.keys[i] != key && c.keys[i] != NONE { i = (i + 1) & c.mask }
+	i
+}
+
+/// Adds `n` to the number of `key`. The table grows when it is half full.
+@overflow(wrap)
+fn BarcodeCounts.add(mut c: BarcodeCounts, key: u64, n: u64) {
+	let i = c.find(key)
+	if c.keys[i] == NONE {
+		if 2 * c.size > c.mask {
+			let more = BarcodeCounts.new(4 * (c.mask + 1))
+			for j in 0..c.keys.len() { if c.keys[j] != NONE { more.add(c.keys[j], c.counts[j]) } }
+			more.add(key, n)
+			c = move more
+			return
+		}
+		c.keys[i] = key
+		c.size += 1
+	}
+	c.counts[i] += n
+}
+
+/// One thread's cuts, and its buffers for the steps that follow.
+struct CutCollector {
+	/// The cuts of the bin that is being written, and those of finished bins.
+	starts: Vec<u64> = [], ends: Vec<u64> = [], places: Vec<u32> = [], lens: Vec<u16> = [], codes: Vec<u32> = [],
+	done: Vec<Cuts> = [],
+	/// Fragments per barcode.
+	fragments: BarcodeCounts,
+	/// The long barcodes that this thread met, and the number of each.
+	long_codes: Vec<u64> = [], numbers: BarcodeCounts,
+	/// The excluded area, or the gap between two, that the last cut lay in, and which of both it is.
+	area_low: u64 = 0, area_high: u64 = 0, in_area: bool = false,
+	quality: QualityCounts,
+	/// Cuts on the mitochondrial sequence, which do not count for peaks.
+	mito_cuts: u64 = 0,
+	/// First bases of the stretches that the cuts count for; `end_windows` has those of fragment ends if strands are apart.
+	windows: Vec<u64> = [], end_windows: Vec<u64> = [],
+	buffer: Vec<u64> = [],
+	/// A tile of a figwig file: offsets in it and the values there, then its bytes before and after compression.
+	offsets: Vec<u32> = [], values: Vec<u32> = [], chunk: Vec<u8> = [], packed: Vec<u8> = [],
+	deflate: std.compress.deflate.CompressScratch,
+}
+
+fn CutCollector.new() -> CutCollector {
+	CutCollector {
+		fragments: BarcodeCounts.new(1024), numbers: BarcodeCounts.new(1024), quality: QualityCounts.new(),
+		deflate: std.compress.deflate.CompressScratch.new(),
+	}
+}
+
+/// Whether `x` lies in one of the areas. The answer for the last area or gap is kept, as neighbours mostly share it.
+@inline
+fn CutCollector.is_excluded(mut m: CutCollector, a: Areas, x: u64) -> bool {
+	if x >= m.area_low && x < m.area_high { return m.in_area }
+	let i = a.after(x)
+	m.in_area = i < a.ends.len() && a.starts[i] <= x
+	m.area_low = if m.in_area { a.starts[i] } else if i > 0 { a.ends[i - 1] } else { 0 }
+	m.area_high = if m.in_area { a.ends[i] } else if i < a.ends.len() { a.starts[i] } else { NONE }
+	m.in_area
+}
+
+/// The number of a long barcode, in the order in which this thread meets them.
+fn CutCollector.number(mut m: CutCollector, code: u64) -> u64 {
+	let at = m.numbers.find(code)
+	if m.numbers.keys[at] == code { return m.numbers.counts[at] }
+	let n = m.long_codes.len()
+	m.long_codes.push(code)
+	m.numbers.add(code, n)
+	n
+}
+
+/// The table with other keys: `to` has the new one for each old one.
+fn BarcodeCounts.renamed(c: BarcodeCounts, to: [u64]) -> BarcodeCounts {
+	let out = BarcodeCounts.new(c.mask + 1)
+	for j in 0..c.keys.len() { if c.keys[j] != NONE { out.add(to[c.keys[j]], c.counts[j]) } }
+	out
+}
+
+/// Gives long barcodes the same numbers in all threads, in the order of their bases. Returns the barcodes by number.
+fn number_barcodes(mut workers: Vec<Worker>) -> Vec<u64> needs { std.tasks.Tasks } {
+	let all: Vec<u64> = []
+	for w in workers { all.append_copy(w.cuts.long_codes) }
+	all.sort_u64()
+	all.dedup()
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let to: Vec<u64> = []
+		for code in ws[0].cuts.long_codes { to.push(first_where(0, all.len(), { i => all[i] >= code })) }
+		for i in 0..ws[0].cuts.done.len() {
+			for j in 0..ws[0].cuts.done[i].codes.len() {
+				let own = ws[0].cuts.done[i].codes[j].to_u64()
+				ws[0].cuts.done[i].codes[j] = to[own].to_u32()
+			}
+		}
+		ws[0].cuts.fragments = ws[0].cuts.fragments.renamed(to)
+		ws[0].cuts.quality.cell_duplicates = ws[0].cuts.quality.cell_duplicates.renamed(to)
+		ws[0].cuts.quality.cell_mito = ws[0].cuts.quality.cell_mito.renamed(to)
+		ws[0].cuts.quality.cell_excluded = ws[0].cuts.quality.cell_excluded.renamed(to)
+	})
+	all
+}
+
+/// Takes the cuts of a written fragment, which had `copies` copies before duplicates were removed. `record` is on sequence
+/// `seq`.
+@inline
+@overflow(wrap)
+fn CutCollector.add_fragment(
+	mut m: CutCollector, s: CutSettings, seq: u64, record: u64, barcode: u64, copies: u64,
+) {
+	let code = if s.long { m.number(barcode) } else { barcode }
+	let up = start_in(record) + ORIGIN
+	let len = length_of(record)
+	let down = up + len - 1
+	let forward = is_forward(record)
+	let one = !s.single || forward
+	let two = !s.single || !forward
+	let excluded = s.excluded.ends.len() > 0
+		&& ((one && m.is_excluded(s.excluded, up)) || (two && m.is_excluded(s.excluded, down)))
+	if s.quality { m.quality.add_fragment(s, seq, len, code, copies, excluded) }
+	if excluded { return }
+	if one { m.starts.push(up) }
+	if two { m.ends.push(down) }
+	if seq == s.mito { m.mito_cuts += (if one { 1 } else { 0 }) + (if two { 1 } else { 0 }) }
+	if s.cells {
+		m.places.push(start_in(record).to_u32())
+		m.lens.push((if s.single && forward { 0 } else { len }).to_u16())
+		m.codes.push(code.to_u32())
+		m.fragments.add(code, 1)
+	}
+}
+
+/// Appends the differences of sorted numbers, the first from `from`, with seven bits to a byte.
+@overflow(wrap)
+fn put_steps(xs: [u64], from: u64, mut out: Vec<u8>) {
+	let last = from
+	for x in xs {
+		let d = x - last
+		last = x
+		put_varint(mut out, d)
+	}
+}
+
+/// Appends those numbers of `d`, which `put_steps` wrote from `first` on, that lie in `[from, to)`.
+@overflow(wrap)
+fn take_steps(d: [u8], first: u64, from: u64, to: u64, mut out: Vec<u64>) {
+	let at: u64 = 0
+	let x = first
+	let end = d.len()
+	while at < end {
+		let b = d[at].to_u64()
+		at += 1
+		let v = b & 127
+		let shift: u32 = 7
+		while b > 127 {
+			b = d[at].to_u64()
+			at += 1
+			v = v | ((b & 127) << shift)
+			shift += 7
+		}
+		x += v
+		if x >= to { return }
+		if x >= from { out.push(x) }
+	}
+}
+
+/// Room for the differences of `n` cuts, most of which take one byte.
+fn room_for_steps(n: u64) -> u64 { n + n / 4 + 16 }
+
+/// Packs cuts at the starts of fragments, which are sorted, and at their ends, which it sorts.
+fn Cuts.pack(bin: u64, starts: [u64], mut ends: Vec<u64>) -> Cuts {
+	let c = Cuts { bin, n: starts.len() + ends.len() }
+	if ends.len() > 0 {
+		ends.sort_u64()
+		c.low = ends[0]
+		c.high = ends[ends.len() - 1]
+	}
+	if starts.len() > 0 {
+		c.low = std.num.min(c.low, starts[0])
+		c.high = std.num.max(c.high, starts[starts.len() - 1])
+	}
+	c.starts = Vec.with_capacity_u8(room_for_steps(starts.len()))
+	c.ends = Vec.with_capacity_u8(room_for_steps(ends.len()))
+	put_steps(starts, c.low, mut c.starts)
+	put_steps(ends, c.low, mut c.ends)
+	c
+}
+
+/// Packs the cuts of the bin that was just written.
+fn Worker.close_cuts(mut k: Worker, bin: u64) {
+	if k.cuts.starts.len() + k.cuts.ends.len() + k.cuts.places.len() == 0 { return }
+	let c = Cuts.pack(bin, k.cuts.starts, mut k.cuts.ends)
+	k.cuts.starts.clear()
+	k.cuts.ends.clear()
+	if k.cuts.places.len() > 0 {
+		c.places.append_copy(k.cuts.places)
+		c.lens.append_copy(k.cuts.lens)
+		c.codes.append_copy(k.cuts.codes)
+		k.cuts.places.clear()
+		k.cuts.lens.clear()
+		k.cuts.codes.clear()
+	}
+	k.cuts.done.push(move c)
+}
+
+/// Like `format_bin` where no fragments are wanted: only their cuts are kept. Returns the number of fragments.
+fn Worker.cut_bin(mut k: Worker, s: Style, p: BinPart, all: [Store], lay: Layout) -> u64 {
+	let b = k.open_bin(s, p, all)
+	let kept: u64 = 0
+	while k.next_kept(mut b, s, lay) { kept += 1 }
+	k.close_bin(s, p, move b)
+	kept
+}
+
+/// Collects the sorted cuts in `[from, to)` from bins in the order of the genome, into `starts` and `ends`.
+@overflow(wrap)
+fn CutCollector.gather(mut m: CutCollector, bins: [Cuts], from: u64, to: u64) {
+	m.starts.clear()
+	m.ends.clear()
+	for c in bins {
+		if c.high < from || c.low >= to { continue }
+		take_steps(c.starts, c.low, from, to, mut m.starts)
+		let old = m.ends.len()
+		take_steps(c.ends, c.low, from, to, mut m.ends)
+		if old > 0 && old < m.ends.len() { m.sort_border(old) }
+	}
+}
+
+/// Sorts `ends`, where the numbers before `old` and those from it on are each sorted. Fragments of one bin can end among
+/// those of the next, so only a few around `old` are out of order.
+@overflow(wrap)
+fn CutCollector.sort_border(mut m: CutCollector, old: u64) {
+	let last = m.ends[old - 1]
+	let first = m.ends[old]
+	if last <= first { return }
+	let a = old
+	while a > 0 && m.ends[a - 1] > first { a -= 1 }
+	let b = old
+	while b < m.ends.len() && m.ends[b] < last { b += 1 }
+	m.buffer.clear()
+	for i in a..b { m.buffer.push(m.ends[i]) }
+	m.buffer.sort_u64()
+	for i in a..b { m.ends[i] = m.buffer[i - a] }
+}
+
+/// Bases before a cut that it counts for, of `width` in all: at a fragment's start, and at its end. An odd base out lies
+/// on the fragment's side.
+fn bases_before(width: u64) -> (u64, u64) { (width / 2, width - width / 2 - 1) }
+
+/// Puts the first of the `width` bases that each cut counts for into `windows`, sorted.
+@overflow(wrap)
+fn CutCollector.widen(mut m: CutCollector, width: u64) {
+	let (up, down) = bases_before(width)
+	let i: u64 = 0
+	let j: u64 = 0
+	let n = m.starts.len()
+	let o = m.ends.len()
+	m.windows.clear()
+	m.windows.reserve(n + o)
+	while i < n && j < o {
+		let x = m.starts[i] - up
+		let y = m.ends[j] - down
+		if x <= y { m.windows.push(x); i += 1 } else { m.windows.push(y); j += 1 }
+	}
+	while i < n { m.windows.push(m.starts[i] - up); i += 1 }
+	while j < o { m.windows.push(m.ends[j] - down); j += 1 }
+}
+
+/// Like `widen` with one base, but the cuts at starts are in `windows` and those at ends in `end_windows`.
+@overflow(wrap)
+fn CutCollector.split_strands(mut m: CutCollector) {
+	m.windows.clear()
+	m.end_windows.clear()
+	m.windows.append_copy(m.starts)
+	m.end_windows.append_copy(m.ends)
+}
+
+/// The cuts of fragment `i`, and whether it has the first and the second.
+@inline(always)
+@overflow(wrap)
+fn Cuts.of_fragment(c: Cuts, s: CutSettings, i: u64) -> (u64, u64, bool, bool) {
+	let start = c.places[i].to_u64() + ORIGIN
+	let len = c.lens[i].to_u64()
+	(start, start + len - 1, !s.single || len == 0, !s.single || len > 0)
+}

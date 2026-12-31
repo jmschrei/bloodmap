@@ -1,0 +1,53 @@
+/// Tests of the points against a place.
+namespace bloodmap
+
+test "a gap counts as one event whatever its length" {
+	assert events(4, 0) == 4
+	assert events(4, 1) == 4
+	assert events(4, 3) == 2
+	assert events(8, 8) == 1
+}
+
+test "an entry behind the last one of a table is the last one" {
+	let points: [u8; 3] = [4, 5, 6]
+	assert points_of(points, 0) == 4
+	assert points_of(points, 2) == 6
+	assert points_of(points, 3) == 6
+	assert points_of(points, NONE) == 6
+}
+
+/// This freezes the fitted constants, which have no other source: the sum of all entries, each times its number.
+test "the fitted tables are unchanged" {
+	let (sum, n) = (0u64, 0u64)
+	let tables: Vec<Vec<u8>> = [
+		POINTS_RATE.to_vec(), POINTS_ERRORS.to_vec(), POINTS_GAP.to_vec(), POINTS_MARGIN.to_vec(), POINTS_AGREE[0].to_vec(),
+		POINTS_AGREE[1].to_vec(), POINTS_AGREE[2].to_vec(), POINTS_AGAINST.to_vec(), POINTS_UNLISTED.to_vec(), POINTS_COMMON.to_vec(),
+		POINTS_SEARCHED.to_vec(),
+	]
+	for table in tables {
+		for x in table {
+			n += 1
+			sum += n * x.to_u64()
+		}
+	}
+	assert (n, sum) == (107, 72849)
+}
+
+test "the points of all signals add up" {
+	let none = Votes {}
+	assert doubt_points(150, 0, 0, NO_RIVAL, none, none, false) == 0 + 27 + 7 + 2 + 20 + 0 + 0 + 12 + 3
+	let one = Votes { agree: 2, against: 1, unlisted: 0, fewest: 1 }
+	let two = Votes { agree: 1, against: 1, unlisted: 2, fewest: 5 }
+	assert doubt_points(200, 3, 2, 1, one, two, true) == 15 + 13 + 11 + 18 + 21 + 13 + 11 + 9 + 0
+	assert doubt_points(200, 3, 2, 1, two, one, true) == 15 + 13 + 11 + 18 + 21 + 13 + 11 + 9 + 0
+}
+
+test "seeds that agree are judged by the errors in 150 bases" {
+	let votes = Votes { agree: 3, against: 0, unlisted: 0, fewest: 256 }
+	let rest: u64 = 7 + 7 + 0 + 0 + 17 + 3
+	assert doubt_points(151, 1, 0, 0, votes, Votes {}, false) == rest + 0 + 24 + 11
+	assert doubt_points(300, 1, 0, 0, votes, Votes {}, false) == rest + 0 + 24 + 11
+	assert doubt_points(150, 1, 0, 0, votes, Votes {}, false) == rest + 13 + 24 + 13
+	assert doubt_points(75, 1, 0, 0, votes, Votes {}, false) == rest + 15 + 24 + 21
+	assert doubt_points(150, 20, 0, 0, votes, Votes {}, false) == rest + 76 + 0 + 21
+}

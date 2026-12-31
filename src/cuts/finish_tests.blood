@@ -1,0 +1,297 @@
+/// Tests of the steps from cuts to peaks.
+namespace bloodmap
+
+fn cells_three_sequences() -> Layout { cells_layout(["chr1", "chrM", "chr2"], [5000000, 100000, 600000]) }
+
+/// Bins of `1 << 20` bases with these fragments, given as place, length and barcode, which are sorted.
+fn cells_bins_of(s: CutSettings, all: [(u64, u64, u64)]) -> Vec<Cuts> {
+	let bins: Vec<Cuts> = []
+	let from: u64 = 0
+	for i in 0..all.len() {
+		if i + 1 < all.len() && all[i + 1].0 >> 20 == all[i].0 >> 20 { continue }
+		bins.push(cells_bin(s, all[i].0 >> 20, all[from..i + 1]))
+		from = i + 1
+	}
+	bins
+}
+
+/// A background and `n` heaps of fragments at random places, the first of which lies over the border of two spans, and many fragments on
+/// chrM.
+fn cells_heaps(lay: Layout, mut state: u64, n: u64) -> Vec<(u64, u64, u64)> {
+	let all: Vec<(u64, u64, u64)> = []
+	for _i in 0..3000u64 { all.push((lay.starts[0] + cells_draw(mut state, 4990000), 30 + cells_draw(mut state, 400), 10)) }
+	for _i in 0..1000u64 { all.push((lay.starts[1] + cells_draw(mut state, 90000), 30 + cells_draw(mut state, 400), 11)) }
+	for k in 0..n {
+		let seq: u64 = if k % 3 == 2 { 2 } else { 0 }
+		let at = if k == 0 { lay.starts[0] + SPAN_BASES } else { lay.starts[seq] + 2000 + cells_draw(mut state, lay.lens[seq] - 9000) }
+		for _i in 0..20 + cells_draw(mut state, 40) {
+			all.push((at - 500 + cells_draw(mut state, 700), 30 + cells_draw(mut state, 200), 10 + cells_draw(mut state, 3)))
+		}
+	}
+	all.sort_unstable()
+	all
+}
+
+/// The peaks and pieces of all sequences but chrM, each searched at once.
+fn cells_whole_scan(t: PeakTest, s: CutSettings, lay: Layout, all: [(u64, u64, u64)]) -> (Vec<Peak>, Vec<HillPiece>) {
+	let windows: Vec<u64> = []
+	for (place, len, _code) in all { windows.push(place + ORIGIN - 75); windows.push(place + ORIGIN + len - 1 - 74) }
+	windows.sort_u64()
+	let f = SpanResult { span: 0, keep_pieces: true }
+	for i in 0..lay.lens.len() {
+		if i != s.mito { find_hills(windows, t, lay.starts[i] + ORIGIN, lay.starts[i] + ORIGIN + lay.lens[i], mut f) }
+	}
+	(t.join_hills(f.hills, f.summits), f.pieces.clone())
+}
+
+fn cells_workers(n: u64) -> Vec<Worker> {
+	let out: Vec<Worker> = []
+	for _i in 0..n { out.push(Worker.new()) }
+	out
+}
+
+fn cells_same_peaks(a: [Peak], b: [Peak]) -> bool {
+	if a.len() != b.len() { return false }
+	for i in 0..a.len() {
+		if a[i].start != b[i].start || a[i].end != b[i].end || a[i].summit != b[i].summit { return false }
+		if a[i].depth != b[i].depth || a[i].local != b[i].local { return false }
+	}
+	true
+}
+
+test "the genome is scanned in spans with the same peaks as at once, without chrM" (seed: u64) {
+	let state = seed + 1200
+	let (lay, s, o) = (cells_three_sequences(), cells_settings(), Options.new())
+	s.mito = 1
+	let all = cells_heaps(lay, mut state, 60)
+	let bins = cells_bins_of(s, all)
+	let t = PeakTest.of(o, 2 * all.len() - 2000, lay)
+	let want = cells_whole_scan(t, s, lay, all).0
+	let workers = cells_workers(3)
+	let outs = Outputs.new()
+	let border = lay.starts[0] + ORIGIN + SPAN_BASES
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let got = scan_genome(mut outs, o, true, s, t, mut workers, lay, bins)?
+		assert got.len() > 30
+		assert cells_same_peaks(got, want)
+		let over = false
+		for p in got { if p.start < border && p.end > border { over = true } }
+		assert over
+		assert scan_genome(mut outs, o, false, s, t, mut workers, lay, bins)?.len() == 0
+	}
+}
+
+test "the summits of peaks in many spans are those that each peak has by itself" (seed: u64) {
+	let state = seed + 1300
+	let (lay, s, o) = (cells_three_sequences(), cells_settings(), Options.new())
+	s.mito = 1
+	let all = cells_heaps(lay, mut state, 700)
+	let bins = cells_bins_of(s, all)
+	let t = PeakTest.of(o, 2 * all.len() - 2000, lay)
+	let (peaks, pieces) = cells_whole_scan(t, s, lay, all)
+	assert peaks.len() > 300
+	let want: Vec<Peak> = []
+	let r = SummitFinder {}
+	for p in peaks {
+		let mine: Vec<HillPiece> = []
+		for x in pieces { if x.from >= p.start && x.to <= p.end { mine.push(x) } }
+		t.split_peak(p, lay.under(p.start).1, mine, mut r, mut want)
+	}
+	assert want.len() > peaks.len()
+	let workers = cells_workers(3)
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		assert cells_same_peaks(split_peaks(t, mut workers, lay, bins, peaks), want)
+		assert cells_same_peaks(pick_lines(o, t, mut workers, lay, bins, peaks.clone())?, peaks)
+		o.summits = true
+		assert cells_same_peaks(pick_lines(o, t, mut workers, lay, bins, peaks.clone())?, want)
+		o.peak_most = 5
+		assert pick_lines(o, t, mut workers, lay, bins, peaks.clone())?.len() == 5
+		o.peak_most = 0
+		let outs = Outputs.new()
+		let kept = finish_peaks(mut outs, o, t, mut workers, lay, bins, peaks.clone())?
+		assert kept.len() == peaks.len()
+		for i in 0..kept.len() {
+			let most: u64 = 0
+			for x in want { if x.start == kept[i].start { most = std.num.max(most, x.depth) } }
+			assert kept[i].start == peaks[i].start && kept[i].depth == most
+		}
+	}
+}
+
+test "the mappable part of a genome is 94 percent of its bases if its size is not given" {
+	let o = Options.new()
+	assert mappable_bases(o, cells_layout(["a", "b"], [1000, 150])) == 1081
+	o.genome_size = 77
+	assert mappable_bases(o, cells_layout(["a", "b"], [1000, 150])) == 77
+}
+
+test "the test for peaks follows the options" {
+	let o = Options.new()
+	o.genome_size = 1000000
+	o.peak_extend = 200
+	o.peak_gap = 30
+	o.peak_p = 0.01
+	let t = PeakTest.of(o, 5000, cells_three_sequences())
+	assert t.genome_mean == 1.0 && t.extend == 200 && t.half_local == 5000 && t.gap == 30 && t.shortest == 150
+	assert cells_near(t.cutoff, 2.0, 0.0000000001)
+}
+
+test "the bins of all threads are taken in the order of the genome" {
+	let workers = cells_workers(2)
+	let s = cells_settings()
+	workers[0].cuts.done = [cells_bin(s, 1, [(1048600, 50, 1)]), cells_bin(s, 4, [(4194400, 50, 1), (4194500, 50, 1)])]
+	workers[1].cuts.done = [cells_bin(s, 0, [(500, 50, 1)]), cells_bin(s, 3, [])]
+	workers[0].cuts.mito_cuts = 2
+	workers[1].cuts.mito_cuts = 1
+	let bins = take_bins(mut workers)
+	let order: Vec<u64> = []
+	for c in bins { order.push(c.bin) }
+	assert order == [0, 1, 3, 4]
+	assert workers[0].cuts.done.len() == 0 && workers[1].cuts.done.len() == 0
+	assert peak_cuts(workers, bins) == 5
+	assert take_bins(mut workers).len() == 0
+}
+
+test "the settings are a JSON object" {
+	let (o, s, lay) = (Options.new(), cells_settings(), cells_three_sequences())
+	assert shift_json(s) == "\"shift\": [4, -4]"
+	o.peaks = "x"
+	o.peak_p = 0.01
+	let shown = "\"peak_pvalue\": 0.01, \"peak_extend\": 150, \"genome_size\": 99"
+	assert settings_json(o, s, lay, 0, 99) == "{\"shift\": [4, -4], \"read_length\": null, \"mitochondrial_sequence\": null, $shown}"
+	s.mito = 1
+	o.group_peaks = "y"
+	let start = "{\"shift\": [4, -4], \"read_length\": 50, \"mitochondrial_sequence\": \"chrM\", "
+	assert settings_json(o, s, lay, 50, 99) == "$start$shown, \"peaks_per_group\": true}"
+	o.group_peaks = ""
+	o.replicated = true
+	assert settings_json(o, s, lay, 50, 99) == "$start$shown, \"replicated_peaks\": true}"
+	o.peaks = ""
+	o.given = "a\"b.bed"
+	assert settings_json(o, s, lay, 50, 99) == "$start\"peaks\": \"a\\\"b.bed\"}"
+}
+
+test "cells are looked for only where there are barcodes and outputs for them" {
+	let (o, s, lay) = (Options.new(), cells_style(), cells_three_sequences())
+	let workers = cells_workers(1)
+	let counts = cells_barcodes_with([(100, 5000)])
+	provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+		assert find_cells(o, s, mut workers, lay, [], counts)?.names.len() == 0
+		o.barcoded = true
+		assert find_cells(o, s, mut workers, lay, [], counts)?.names.len() == 100
+		o.cell_least = 5001
+		assert find_cells(o, s, mut workers, lay, [], counts)?.names.len() == 0
+		o.cell_least = 5000
+		o.cell_rise = 1.0
+		assert find_cells(o, s, mut workers, lay, [], counts)?.names.len() == 0
+		s.marks.cells = false
+		o.cell_rise = 0.0
+		assert find_cells(o, s, mut workers, lay, [], counts)?.names.len() == 0
+	}
+}
+
+test "a list of cells is not judged, but one of them has to be there" {
+	let (o, s, lay) = (Options.new(), cells_listed_style(), cells_three_sequences())
+	o.barcoded = true
+	o.cell_rise = 1000.0
+	o.cell_groups = "list.tsv"
+	let workers = cells_workers(1)
+	provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+		let cells = find_cells(o, s, mut workers, lay, [], cells_counts_of([(27, 1), (228, 3), (3, 9)]))?
+		assert cells.fragments == [1, 0, 0, 3]
+		assert std.sys.Stdio.Capture.stderr_text()? == "Found 2 of the 4 barcodes in list.tsv.\n"
+		let said = try { let _ = find_cells(o, s, mut workers, lay, [], cells_counts_of([(3, 9)]))?; "" }
+			catch { InputError { message } => message.clone() }
+		assert said == "none of the barcodes in list.tsv has a fragment"
+		s.marks.cell_list.names = ["ACGT"]
+		assert find_cells(o, s, mut workers, lay, [], cells_counts_of([(27, 1)]))?.fragments == [1]
+	}
+}
+
+test "the background of a peak at the start of a span reaches 5000 bases back" {
+	let (lay, s, o) = (cells_three_sequences(), cells_settings(), Options.new())
+	s.mito = 1
+	let border = lay.starts[0] + SPAN_BASES
+	let all: Vec<(u64, u64, u64)> = []
+	for i in 0..60u64 { all.push((border - (if i < 30 { 4870 } else { 4838 }) + i / 4, 400, 10)) }
+	for i in 0..60u64 { all.push((border + 100 + i, 120 - 2 * i, 10)) }
+	let bins = cells_bins_of(s, all)
+	let t = PeakTest.of(o, 240, lay)
+	let want = cells_whole_scan(t, s, lay, all).0
+	assert want[want.len() - 1].local > 120
+	let workers = cells_workers(2)
+	let outs = Outputs.new()
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let got = scan_genome(mut outs, o, true, s, t, mut workers, lay, bins)?
+		assert cells_same_peaks(got, want)
+		let last = [want[want.len() - 1].clone()]
+		let split = split_peaks(t, mut workers, lay, bins, last)
+		assert split.len() == 1 && split[0].depth == last[0].depth
+		let around: u64 = 0
+		for (at, _code) in cells_slow_cuts(s, all) { if at + 5000 > split[0].summit && at <= split[0].summit + 5000 { around += 1 } }
+		assert split[0].local == around
+		provide { std.sys.Stdio.Capture } {
+			assert finish_peaks(mut outs, o, t, mut workers, lay, bins, [last[0].clone()])?.len() == 1
+			assert std.sys.Stdio.Capture.stderr_text()? == ""
+			o.summits = true
+			assert finish_peaks(mut outs, o, t, mut workers, lay, bins, [last[0].clone()])?.len() == 1
+			assert std.sys.Stdio.Capture.stderr_text()? == "Wrote 1 summits.\n"
+		}
+	}
+}
+
+test "cuts are counted in a single given peak, by group or by sample" {
+	let lay = cells_layout(["chr1"], [100000])
+	let base = lay.starts[0]
+	let (seen, codes) = cells_seen_style(["\0\0AC", "\0\u{1}AC"])
+	seen.samples = ["x", "y"]
+	let listed = cells_listed_style()
+	let single = cells_listed_style()
+	single.marks.cell_list.groups = [0, 0, 0, 0]
+	single.marks.cell_list.group_names = ["all"]
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("cells")?
+		defer std.r#test.TempDir.close_quiet(move t)
+		for (k, what, names, want) in [
+			(0u64, "group", "g 1\th", "2\t3"), (1, "sample", "x\ty", "2\t3"), (2, "group", "all", "5"),
+		] {
+			let (by_list, groups): (bool, u64) = (k != 1, if k == 2 { 1 } else { 2 })
+			let s = if k == 0 { listed.clone() } else if k == 1 { seen.clone() } else { single.clone() }
+			s.marks.given_peaks = [Peak { start: base + ORIGIN + 100, end: base + ORIGIN + 200, summit: base + ORIGIN + 150 }]
+			let pair: [u64; 2] = if by_list { [27, 0] } else { [codes[0], codes[1]] }
+			let workers = cells_workers(2)
+			let fragments: Vec<(u64, u64, u64)> = [(base + 100, 50, pair[0]), (base + 120, 40, pair[1]), (base + 190, 60, pair[1])]
+			workers[1].cuts.done.push(cells_bin(s.marks, 0, fragments))
+			workers[1].cuts.fragments.add(pair[0], 1)
+			workers[1].cuts.fragments.add(pair[1], 2)
+			let o = Options.new()
+			o.given = "x.bed"
+			o.signal = t.join("$what.fw")?
+			o.group_counts = t.join("$what.tsv")?
+			let outs = Outputs.new()
+			provide { std.sys.Stdio.Capture } {
+				finish_cuts(mut outs, o, mut s, mut workers, lay, cells_summary())?
+				let log = std.sys.Stdio.Capture.stderr_text()?.lines()
+				assert log.len() == 3 && log[0] == "Kept 6 cuts."
+				assert log[1].starts_with("Wrote the signal in ") && log[2].starts_with("Counted 1 peaks in $groups ${what}s in ")
+			}
+			outs.publish()?
+			assert std.sys.Fs.read_text(t.join("$what.tsv")?)? == "peak\t$names\nchr1:100-200\t$want\n"
+		}
+	}
+}
+
+test "the signal of a span with a single cut is kept" {
+	let (lay, o, s) = (cells_layout(["chr1"], [100000]), Options.new(), cells_settings())
+	s.single = true
+	o.signal = "x.fw"
+	let from = lay.starts[0] + ORIGIN
+	let c = GenomeSpan { from, to: from + 100000, base: from, first_tile: 0 }
+	let (m, f) = (CutCollector.new(), SpanResult { span: 0 })
+	let stats = Vec.filled<TrackStats>(1, TrackStats {})
+	let t = PeakTest.of(o, 0, lay)
+	m.scan_span(o, false, t, [cells_bin(s, 0, [])], c, 10, s, lay, mut f, mut stats)
+	assert f.tiles.bytes.len() == 0
+	m.scan_span(o, false, t, [cells_bin(s, 0, [(lay.starts[0] + 50, 0, 1)])], c, 10, s, lay, mut f, mut stats)
+	assert f.tiles.bytes.len() > 0
+}

@@ -1,0 +1,73 @@
+/// Tests of the help text.
+namespace bloodmap
+
+/// The help on one option, broken into lines.
+fn cli_help(left: str, help: str) -> str {
+	let out = ""
+	put_help(mut out, left, help)
+	out
+}
+
+/// So many times a text.
+fn cli_times(x: str, n: u64) -> str {
+	let out = ""
+	for _i in 0..n { out.push(x) }
+	out
+}
+
+test "an option in the help with and without a letter and a value" {
+	assert left_side("index", "x", "FILE") == "  -x, --index FILE" && left_side("help", "h", "") == "  -h, --help"
+	assert left_side("qc", "", "FILE") == "      --qc FILE" && left_side("force", "", "") == "      --force"
+}
+
+test "help begins at column 35, on a line of its own if the option reaches so far" {
+	assert cli_help("  -a", "one\n\t\ttwo") == "  -a${cli_times(" ", 31)}one two\n"
+	let near = cli_times("a", 34)
+	assert cli_help(near, "one") == "$near one\n"
+	assert cli_help("${near}a", "one") == "${near}a\n${cli_times(" ", 35)}one\n"
+}
+
+test "lines of the help have at most 120 characters" {
+	let margin = cli_times(" ", 35)
+	let word = cli_times("w", 42)
+	assert cli_help("", "$word $word x") == "$margin$word $word\n${margin}x\n"
+	assert cli_help("", "$word ${word}w x") == "$margin$word\n$margin${word}w x\n"
+	let long = cli_times("w", 90)
+	assert cli_help("", "$long x") == "$margin$long\n${margin}x\n"
+	for command in [INDEX, MAP, PEAKS] {
+		for line in usage(command).split("\n") { assert line.len() <= 120 }
+	}
+}
+
+test "the help of a command has its options and no others" {
+	for command in [INDEX, MAP, PEAKS] {
+		let text = usage(command)
+		assert text.starts_with("${command_text(command)}: ")
+		for c in CHOICES { assert text.contains("\n${left_side(c.name, c.letter, c.value)}") == (c.on & command != 0) }
+	}
+}
+
+test "the sections of the help" {
+	for (command, titles) in [
+		(INDEX, "Input,Index,Mapping,Output"),
+		(MAP, "Input,Mapping,Output,Peaks and more,Advanced"),
+		(PEAKS, "Input,Fragments,Output,Peaks and more,Advanced"),
+	] {
+		let found: Vec<str> = []
+		let before = "x"
+		for line in usage(command).split("\n") {
+			let title = if line.starts_with("Peaks, signal") { "Peaks and more" } else { line.clone() }
+			if before == "" && line.len() > 0 { found.push(title) }
+			before = line.clone()
+		}
+		assert std.text.join(found, ",") == titles
+	}
+	assert usage(MAP).contains("(all optional;") && !usage(PEAKS).contains("(all optional;")
+	assert usage(INDEX).contains("bloodmap index: build the index") && usage(MAP).contains("bloodmap map: map reads")
+	assert usage(PEAKS).contains("bloodmap peaks: make all outputs but the fragments")
+}
+
+test "without a command the help is an overview" {
+	assert usage(0) == OVERVIEW
+	for command in [INDEX, MAP, PEAKS] { assert usage(0).contains(command_text(command)) }
+}

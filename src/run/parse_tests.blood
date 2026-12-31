@@ -1,0 +1,273 @@
+/// Tests of what is taken from the records before they are mapped.
+namespace bloodmap
+
+/// The code of a barcode of `full` bases.
+fn run_code(bases: str, full: u64) -> u64 {
+	let x: u64 = 0
+	for c in std.bytes.of_str(bases) { x = 4 * x + (if c == 'C' { 1 } else if c == 'G' { 2 } else if c == 'T' { 3 } else { 0 }) }
+	for _i in bases.len()..full { x = 4 * x }
+	x
+}
+
+/// A list of known barcodes.
+fn run_list(text: str) -> Whitelist needs { std.sys.Fs } fails { std.sys.IoError, InputError } {
+	std.sys.Fs.write("list", std.bytes.of_str(text))?
+	Whitelist.load("list")?
+}
+
+/// So many times a base.
+fn run_text(base: str, n: u64) -> str {
+	let out = ""
+	for _i in 0..n { out.push(base) }
+	out
+}
+
+/// The mark of the name at a cursor.
+fn Stream.run_name(s: Stream, c: Cursor) -> u64 {
+	if s.segs.len() + s.packed.len() == 0 { return 0 }
+	if s.packs { return s.packed[c.seg].mark(c.at) }
+	let at = c
+	mark_of_name(s.segs[c.seg].text, next_record(s.segs, mut at))
+}
+
+/// Reads the next barcode of a stream: its code and whether its reads are used.
+fn Worker.run_next(mut k: Worker, s: Stream, mut c: Cursor, g: Gate) -> (u64, bool) {
+	let (part, qual): (Vec<u8>, Vec<u8>) = ([], [])
+	let known = false
+	let name = s.run_name(c)
+	let code = k.next_code([s.clone()], mut c, g, 7, name, mut part, mut qual, mut known)
+	(code, known)
+}
+
+test "a mapped record counts for all its reads, and as unique with a quality above 0" {
+	let (k, lay, o) = (Worker.new(), run_layout(), cli_map())
+	k.take(lay, run_gate(o, 2, 16), PAD + 5, 100, 30, true, 77)
+	k.take(lay, run_gate(o, 2, 16), PAD + 6, 100, 0, true, 78)
+	o.single = true
+	k.take(lay, run_gate(o, NONE, 0), PAD + 7, 100, 1, false, 79)
+	assert k.stats.mapped == 5 && k.stats.unique == 3
+	assert k.out == [pack_record(PAD + 5, 100, 30, true), pack_record(PAD + 6, 100, 0, true), pack_record(PAD + 7, 100, 1, false)]
+	assert k.out_bc == [77, 78] && k.stats.moved_out == 0
+}
+
+test "a record is kept with its moved ends, or counted if nothing of it is left" {
+	let (k, lay, o) = (Worker.new(), run_layout(), cli_map())
+	o.shift = Shift { start: 4, end: NONE - 4 }
+	for len in [9u64, 10] { k.take(lay, run_gate(o, 2, 16), PAD + 5, len, 30, true, len) }
+	assert k.out == [pack_record(PAD + 9, 1, 30, true)] && k.out_bc == [10]
+	assert k.stats.mapped == 4 && k.stats.unique == 4 && k.stats.moved_out == 1
+}
+
+test "the part of a record stands in a buffer of its own with room behind it" {
+	let part: Vec<u8> = [9]
+	let x = Record { seq: 2, len: 6, good: true }
+	cut_record(Piece { from: [1], to: [3], minus: true }, b"@\nACGTAC\n", mut x, mut part)
+	assert x.seq == 0 && x.len == 3 && part.len() == 35 && text_of(part[0..3]) == "ACG" && part[3] == 0 && part[34] == 0
+}
+
+test "without a list barcodes are used but those with an N or of one base alone" {
+	let s = run_stream("b", [
+		"${run_record("1", "ACGTACGTAC")}${run_record("2", "ACGTNCGTAC")}${run_record("3", "GGGGGGGGGG")}${run_record("4", "GGGGGGGGGT")}",
+	])
+	let g = run_gate(cli_map(), 0, 10)
+	let k = Worker.new()
+	let c = s.find(0)
+	assert k.run_next(s, mut c, g) == (run_code("ACGTACGTAC", 10), true) && k.unlisted == 0
+	assert !k.run_next(s, mut c, g).1 && k.unlisted == 1
+	assert !k.run_next(s, mut c, g).1 && k.unlisted == 2
+	assert k.run_next(s, mut c, g) == (run_code("GGGGGGGGGT", 10), true)
+	assert k.unlisted == 2 && k.listed == 0 && k.corrected == 0 && k.problem == ""
+}
+
+test "bases behind the length of the barcodes do not matter" {
+	let s = run_stream("b", ["${run_record("1", "ACGTACGTNN")}${run_record("2", "ACGTACGNAA")}${run_record("3", "CCCCCCCCAA")}"])
+	let g = run_gate(cli_map(), 0, 8)
+	let k = Worker.new()
+	let c = s.find(0)
+	assert k.run_next(s, mut c, g) == (run_code("ACGTACGT", 8), true)
+	assert !k.run_next(s, mut c, g).1 && !k.run_next(s, mut c, g).1
+}
+
+test "barcodes of 32 bases" {
+	let bases = "ACGTACGTACGTACGTACGTACGTACGTACGC"
+	let s = run_stream("b", ["${run_record("1", bases)}${run_record("2", "${bases[0..31]}N")}"])
+	let g = run_gate(cli_map(), 0, 32)
+	let k = Worker.new()
+	let c = s.find(0)
+	assert k.run_next(s, mut c, g) == (run_code(bases, 32), true) && !k.run_next(s, mut c, g).1
+}
+
+test "with a list a barcode is listed, corrected at one base, or left out" {
+	provide { std.sys.MemFs } {
+		let s = run_stream("b", [
+			"${run_record("1", "ACGTACGT")}${run_record("2", "ACGTACCT")}${run_record("3", "ACGTAACC")}${run_record("4", "GGGGGGGG")}",
+		])
+		let g = run_gate(cli_map(), 0, 8)
+		g.listed = true
+		g.lists = [run_list("ACGTACGT\nGGGGGGGG\n")?]
+		let k = Worker.new()
+		let c = s.find(0)
+		assert k.run_next(s, mut c, g) == (run_code("ACGTACGT", 8), true) && k.listed == 1
+		assert k.run_next(s, mut c, g) == (run_code("ACGTACGT", 8), true) && k.corrected == 1
+		assert !k.run_next(s, mut c, g).1 && k.unlisted == 1
+		assert k.run_next(s, mut c, g) == (run_code("GGGGGGGG", 8), true) && k.listed == 2
+		g.errors = 0
+		c = s.find(1)
+		assert !k.run_next(s, mut c, g).1 && k.unlisted == 2 && k.corrected == 1
+	}
+}
+
+test "the part of a read that holds the barcode is cut out with its qualities, and turned round" {
+	provide { std.sys.MemFs } {
+		let s = run_stream("b", ["${run_record("1", "TTACGTACGTTT")}${run_record("2", "TTACGTACCtTT")}"])
+		let o = cli_map()
+		o.span_bc = Piece { from: [2], to: [9], minus: false }
+		let k = Worker.new()
+		let c = s.find(0)
+		assert k.run_next(s, mut c, run_gate(o, 0, 8)) == (run_code("ACGTACGT", 8), true)
+		o.span_bc.minus = true
+		c = s.find(0)
+		assert k.run_next(s, mut c, run_gate(o, 0, 8)) == (run_code("ACGTACGT", 8), true)
+		assert k.run_next(s, mut c, run_gate(o, 0, 8)) == (run_code("AGGTACGT", 8), true)
+		let g = run_gate(o, 0, 8)
+		g.listed = true
+		g.lists = [run_list("CGGTACGT\nAGCTACGT\n")?]
+		for (times, right) in [([1u64, 1], "CGGTACGT"), ([1, 400000], "AGCTACGT")] {
+			for (x, n) in [("CGGTACGT", times[0]), ("AGCTACGT", times[1])] { g.lists[0].counts[g.lists[0].find(run_code(x, 8))] = n }
+			c = s.find(1)
+			assert k.run_next(s, mut c, g) == (run_code(right, 8), true)
+		}
+	}
+}
+
+test "without barcodes the code is 0 and every read is used" {
+	let k = Worker.new()
+	let c = Cursor { seg: 0, at: 0 }
+	assert k.run_next(run_stream("b", [""]), mut c, run_gate(cli_map(), NONE, 0)) == (0, true) && k.unlisted == 0
+}
+
+test "a malformed barcode is a problem" {
+	let s = run_stream("b", ["@1\nACGTACGT\n-\nIIIIIIII\n"])
+	let k = Worker.new()
+	let c = s.find(0)
+	assert !k.run_next(s, mut c, run_gate(cli_map(), 0, 8)).1 && k.problem == "malformed record near number 7" && k.unlisted == 0
+}
+
+test "packed barcodes are read like others" {
+	let text = "${run_record("1", "ACGTACGTAC")}${run_record("2", "ACGTNCGTAC")}${run_record("3", "GGGGGGGGGG")}${run_record("4", "TTGCA")}"
+	let (s, p) = (run_stream("b", [text.clone()]), run_packed("b", text))
+	let g = run_gate(cli_map(), 0, 10)
+	let (k, q) = (Worker.new(), Worker.new())
+	let (c, d) = (s.cursor(0), p.cursor(0))
+	for used in [true, false, false, false] {
+		let (code, known) = k.run_next(s, mut c, g)
+		let (code2, known2) = q.run_next(p, mut d, g)
+		assert known == used && known2 == used && (!used || code == code2)
+	}
+	assert k.unlisted == 3 && q.unlisted == 3
+}
+
+/// Goes through all records of the streams with an index that nothing can be looked up in, and returns the worker.
+fn run_unmapped(streams: [Stream], least: u64, g: Gate) -> Worker {
+	let ix = Index {
+		seqs: 0, total: 0, bucket_count: 0, table: 0, names: 0, bases: 0, unknown: 0, coarse: 0, buckets: 0, occ_base: 0, occ: 0, sums: 0,
+		murky: [0; 64],
+	}
+	let r = Rules { errors: 8, max_insert: 2000, min_len: least }
+	let k = Worker.new()
+	let n = streams[0].records()
+	if streams[0].packs { k.map_packed([], ix, r, run_layout(), Logs.new(), streams, 0, n, g) }
+	else { k.map_text([], ix, r, run_layout(), Logs.new(), streams, 0, n, g) }
+	k
+}
+
+test "pairs with a mate that is too short are not looked up" {
+	let (long, short) = (run_text("A", 60), run_text("A", 29))
+	let one = "${run_record("1", short)}${run_record("2", long)}${run_record("3", short)}"
+	let two = "${run_record("1", long)}${run_record("2", short)}${run_record("3", short)}"
+	let g = run_gate(cli_map(), NONE, 0)
+	for streams in [[run_stream("1", [one.clone()]), run_stream("2", [two.clone()])], [run_packed("1", one), run_packed("2", two)]] {
+		let k = run_unmapped(streams, 30, g)
+		assert k.problem == "" && k.out.len() == 0 && k.stats.mapped == 0
+	}
+}
+
+test "reads shorter than a seed are left out whatever the options say, also after a part is cut out" {
+	let g = run_gate(cli_map(), NONE, 0)
+	g.paired = false
+	let text = run_record("1", run_text("A", 23))
+	assert run_unmapped([run_stream("1", [text.clone()])], 1, g).out.len() == 0
+	assert run_unmapped([run_packed("1", text)], 1, g).out.len() == 0
+	let o = cli_map()
+	o.span1 = Piece { from: [0], to: [22], minus: false }
+	let cut = run_gate(o, NONE, 0)
+	cut.paired = false
+	assert run_unmapped([run_stream("1", [run_record("1", run_text("A", 60))])], 1, cut).out.len() == 0
+	o.span1 = Piece.whole()
+	o.span2 = Piece { from: [0], to: [22], minus: false }
+	let long = run_record("1", run_text("A", 60))
+	assert run_unmapped([run_stream("1", [long.clone()]), run_stream("2", [long.clone()])], 1, run_gate(o, NONE, 0)).out.len() == 0
+}
+
+test "malformed records and reads of more than 65535 bases are a problem" {
+	let g = run_gate(cli_map(), NONE, 0)
+	let good = "${run_record("1", "ACGT")}${run_record("2", "ACGT")}${run_record("3", "ACGT")}"
+	let bad = "${run_record("1", "ACGT")}@2\nACGT\n-\nIIII\n@3\nACGT\n-\nIIII\n"
+	let long = "${run_record("1", "ACGT")}${run_record("2", run_text("A", 65536))}${run_record("3", "ACGT")}"
+	let texts = [good, bad, long]
+	for (i, j) in [(1u64, 0u64), (0, 1), (2, 0), (0, 2)] {
+		let k = run_unmapped([run_stream("1", [texts[i].clone()]), run_stream("2", [texts[j].clone()])], 30, g)
+		assert k.problem == "malformed record near number 2"
+	}
+	let longest = run_record("1", run_text("A", 65535))
+	let short = run_record("1", "ACGT")
+	assert run_unmapped([run_stream("1", [longest.clone()]), run_stream("2", [short.clone()])], 30, g).problem == ""
+	assert run_unmapped([run_stream("1", [short.clone()]), run_stream("2", [longest.clone()])], 30, g).problem == ""
+}
+
+test "reads with a malformed barcode are a problem, and names are compared if they are to agree" {
+	let g = run_gate(cli_map(), 1, 4)
+	g.paired = false
+	let reads = "${run_record("1", "ACGT")}${run_record("2", "ACGT")}${run_record("3", "ACGT")}"
+	let codes = run_stream("b", ["${run_record("1", "ACGT")}@2\nACGT\n-\nIIII\n@3\nACGT\n-\nIIII\n"])
+	assert run_unmapped([run_stream("1", [reads.clone()]), codes.clone()], 30, g).problem == "malformed record near number 2"
+	assert run_unmapped([run_packed("1", reads), codes.clone()], 30, g).problem == "malformed record near number 2"
+	let other = run_stream("b", [run_record("9", "ACGT")])
+	assert run_unmapped([run_stream("1", [run_record("1", "ACGT")]), other.clone()], 30, g).problem
+		== names_differ(1, "", "", "-1 and -b")
+	g.check_names = false
+	assert run_unmapped([run_stream("1", [run_record("1", "ACGT")]), other.clone()], 30, g).problem == ""
+}
+
+/// A stream of records of these names.
+fn run_open(id: str, names: [str], packed: bool) -> Stream {
+	if packed { run_packed(id, run_named(names)) } else { run_stream(id, [run_named(names)]) }
+}
+
+/// Records of these names.
+fn run_named(names: [str]) -> str {
+	let out = ""
+	for x in names { out.push(run_record(x, "ACGT")) }
+	out
+}
+
+test "the names of all reads, mates and barcodes must agree, also after the text is gone" {
+	let g = run_gate(cli_map(), 2, 4)
+	let (one, two, codes) = (["a/1 x", "b/1", "c/1", "d"], ["a/2 y", "b/2", "c/2\tz", "d"], ["a/3", "b/3", "c/3", "d 1"])
+	let (odd, late) = (["a/2", "b/2", "e/2", "d"], ["a/3", "b/3", "c/3", "dd"])
+	for (mates, cells, same, number, files, x, y) in [
+		(two.clone(), codes.clone(), true, 0u64, "", "", ""), (odd.clone(), codes.clone(), false, 3, "-1 and -2", "c/1", "e/2"),
+		(two.clone(), late.clone(), false, 4, "-1 and -b", "", ""), (odd.clone(), late.clone(), false, 3, "-1 and -2", "c/1", "e/2"),
+	] {
+		for form in 0..4u64 {
+			let packed = form < 2
+			let streams = [run_open("1", one, packed), run_open("2", mates, packed), run_open("3", cells, form % 2 == 0)]
+			let said = run_unmapped(streams, 30, g).problem
+			if same { assert said == "" }
+			else if packed { assert said == names_differ(number, "", "", files) } else { assert said == names_differ(number, x, y, files) }
+			let loose = run_gate(cli_map(), 2, 4)
+			loose.check_names = false
+			assert run_unmapped(streams, 30, loose).problem == ""
+		}
+	}
+}

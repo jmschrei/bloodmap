@@ -1,0 +1,295 @@
+/// The seeds of the mates: queued, looked up, and what they say of a mate's place.
+namespace bloodmap
+
+/// Seeds of a mate at most.
+const MOST_SEEDS: u64 = 9
+
+/// Most places of a seed beside which the other mate is searched for.
+const PARTNER_LIST: u64 = 16
+
+/// Seeds to look up: key, first base in the read << 1 | strand, and a number that says whose it is.
+struct SeedQueue { keys: Vec<u64> = [], ats: Vec<u32> = [], owners: Vec<u32> = [] }
+
+@inline
+fn SeedQueue.clear(mut q: SeedQueue) {
+	q.keys.clear()
+	q.ats.clear()
+	q.owners.clear()
+}
+
+/// Queues the seed of the bases of a read from `near` on, or near there if one is ambiguous.
+@inline
+@overflow(wrap)
+fn SeedQueue.push_near(mut q: SeedQueue, read: ReadPlanes, near: u64, owner: u64) {
+	let off = clear_span(read.n, read.len, near)
+	if off == NONE { return }
+	let at: u64 = 0
+	q.keys.push(pick_seed(bits_at(read.a, off), bits_at(read.b, off), mut at))
+	q.ats.push((at + 2 * off).to_u32())
+	q.owners.push(owner.to_u32())
+}
+
+/// Queues all k-mers of a read, of which the index holds some. This is for reads that are too short for a window, or have errors in
+/// all of their seeds.
+@overflow(wrap)
+fn SeedQueue.push_all(mut q: SeedQueue, read: ReadPlanes, owner: u64) {
+	let off: u64 = 0
+	while off + SEED_K <= read.len {
+		if (bits_at(read.n, off) & SEED_MASK.to_u64()) == 0 {
+			let at: u64 = 0
+			q.keys.push(seed_at(bits_at(read.a, off), bits_at(read.b, off), mut at))
+			q.ats.push((at + 2 * off).to_u32())
+			q.owners.push(owner.to_u32())
+		}
+		off += 1
+	}
+}
+
+/// What the seeds of one mate say.
+@derive(Copy)
+struct MateSeeds {
+	/// The place of the first seed that occurs once, how many such seeds give it, and the place of one that gives
+	/// another.
+	place: u64 = 0, votes: u64 = 0, other: u64 = 0,
+	/// The shortest list of a seed with several places, as `look_up_seed` returned it, its length, and how many seeds had one.
+	list: u64 = 0, list_len: u64 = NONE, lists: u64 = 0,
+	/// The first seeds whose places did not fit, if the pair has no place yet.
+	failed: u64 = 0,
+	/// The first `MOST_SEEDS` seeds: their number, what `look_up_seed` returned for them, and their first bases << 1 | strand.
+	looked: u64 = 0, found: [u64; 9] = [0; 9], ats: [u32; 9] = [0; 9],
+}
+
+/// Adds a seed: `found` is what `look_up_seed` returned for it, `at` its first base in the mate << 1 | strand.
+@inline
+@overflow(wrap)
+fn MateSeeds.add(mut s: MateSeeds, found: u64, at: u32) {
+	if s.looked < MOST_SEEDS {
+		s.found[s.looked] = found
+		s.ats[s.looked] = at
+		s.looked += 1
+	}
+	if found == 0 { return }
+	if (found & 3) == 1 {
+		let place = place_of_single(found, at)
+		if s.votes == 0 {
+			s.place = place
+			s.votes = 1
+		} else if same_locus(s.place, place) { s.votes += 1 } else { s.other = place }
+		return
+	}
+	s.lists += 1
+	let n = listed_places(found)
+	if n < s.list_len {
+		s.list_len = n
+		s.list = found
+	}
+}
+
+/// Whether the seed at `at` was added already.
+@inline
+fn MateSeeds.is_known(s: MateSeeds, at: u32) -> bool {
+	for j in 0..s.looked { if s.ats[j] == at { return true } }
+	false
+}
+
+/// Whether a seed that was not added yet gives places that no seed with few of them has.
+@inline
+fn MateSeeds.is_news(s: MateSeeds, d: [u8], found: u64, at: u32) -> bool {
+	if (found & 3) == 1 { !s.has(d, place_of_single(found, at), MOST_SEEDS) } else { found != 0 && listed_places(found) <= MOST_PLACES }
+}
+
+/// How many places the index holds for the seeds.
+@inline
+@overflow(wrap)
+fn MateSeeds.count_listed(s: MateSeeds) -> u64 {
+	let sum: u64 = 0
+	for j in 0..s.looked {
+		if (s.found[j] & 3) == 1 { sum += 1 } else if s.found[j] != 0 && listed_places(s.found[j]) <= MOST_PLACES {
+			sum += listed_places(s.found[j])
+		}
+	}
+	sum
+}
+
+/// Queues the addresses of the lists of places.
+@inline
+fn MateSeeds.queue_lists(s: MateSeeds, mut addresses: Vec<u64>) {
+	for j in 0..s.looked {
+		if (s.found[j] & 3) == 2 && listed_places(s.found[j]) <= MOST_PLACES { addresses.push(s.found[j] >> 13) }
+	}
+}
+
+/// Whether one of the first `among` seeds has `place` and at most `PARTNER_LIST` places.
+@inline
+@overflow(wrap)
+fn MateSeeds.has(s: MateSeeds, d: [u8], place: u64, among: u64) -> bool {
+	for j in 0..std.num.min(s.looked, among) {
+		let found = s.found[j]
+		if found == 0 { continue }
+		if (found & 3) == 1 {
+			if same_locus(place_of_single(found, s.ats[j]), place) { return true }
+			continue
+		}
+		let n = listed_places(found)
+		if n <= PARTNER_LIST && list_has(d, found >> 13, n, s.ats[j], place) { return true }
+	}
+	false
+}
+
+/// The places that a mate's seeds give, sorted and one per locus, without those of lists longer than
+/// `longest`.
+@overflow(wrap)
+fn seed_places(d: [u8], s: MateSeeds, longest: u64, mut to: Vec<u64>) {
+	to.clear()
+	for j in 0..s.looked {
+		let found = s.found[j]
+		if found == 0 { continue }
+		if (found & 3) == 1 {
+			to.push(place_of_single(found, s.ats[j]))
+			continue
+		}
+		let n = listed_places(found)
+		if n > longest { continue }
+		let p = (s.ats[j] >> 1).to_u64()
+		let strand = (s.ats[j] & 1).to_u64()
+		let list = found >> 13
+		let first = list_places(list, n)
+		for i in 0..n {
+			let pos = std.bytes.load_u32_le(d, first + 4 * i).to_u64()
+			to.push(place_of(pos, p, list_strand(d, list, i) == strand))
+		}
+	}
+	sort_small(mut to)
+	keep_one_per_locus(mut to)
+}
+
+/// The places that a mate's seeds give at most `reach` bases from one of the sorted `others`, sorted and one per locus. The
+/// lists are sorted by position, so that most of a long one is skipped.
+@overflow(wrap)
+fn places_near(d: [u8], s: MateSeeds, others: [u64], reach: u64, mut to: Vec<u64>) {
+	to.clear()
+	for j in 0..s.looked {
+		let found = s.found[j]
+		if found == 0 { continue }
+		if (found & 3) == 1 {
+			to.push(place_of_single(found, s.ats[j]))
+			continue
+		}
+		let n = listed_places(found)
+		if n > MOST_PLACES { continue }
+		let p = (s.ats[j] >> 1).to_u64()
+		let strand = (s.ats[j] & 1).to_u64()
+		let list = found >> 13
+		let first = list_places(list, n)
+		let i: u64 = 0
+		for other in others {
+			let own = other >> 1
+			let lo = if own > reach { own - reach } else { 0 }
+			let step: u64 = 1
+			while i + step < n && std.bytes.load_u32_le(d, first + 4 * (i + step)).to_u64() < lo {
+				i += step
+				step = 2 * step
+			}
+			while step > 0 {
+				if i + step < n && std.bytes.load_u32_le(d, first + 4 * (i + step)).to_u64() < lo { i += step }
+				step = step >> 1
+			}
+			while i < n {
+				let pos = std.bytes.load_u32_le(d, first + 4 * i).to_u64()
+				if pos > own + reach { break }
+				if pos >= lo { to.push(place_of(pos, p, list_strand(d, list, i) == strand)) }
+				i += 1
+			}
+			if i == n { break }
+		}
+	}
+	sort_small(mut to)
+	keep_one_per_locus(mut to)
+}
+
+/// Drops from sorted places those within `SAME_LOCUS` of a kept one on the same strand.
+@inline
+@overflow(wrap)
+fn keep_one_per_locus(mut places: Vec<u64>) {
+	let n: u64 = 0
+	for i in 0..places.len() {
+		let y = places[i]
+		let known = false
+		let j = n
+		while j > 0 && places[j - 1] + SAME_LOCUS >= y {
+			j -= 1
+			if ((places[j] ^ y) & 1) == 0 { known = true; break }
+		}
+		if !known { places[n] = y; n += 1 }
+	}
+	places.truncate(n)
+}
+
+/// Sorts a list that is usually short and often sorted already.
+@inline
+fn sort_small(mut v: Vec<u64>) {
+	let n = v.len()
+	let sorted = true
+	for i in 1..n { if v[i] < v[i - 1] { sorted = false; break } }
+	if sorted { return }
+	if n > 32 {
+		v.sort_u64()
+		return
+	}
+	for i in 1..n {
+		let x = v[i]
+		let j = i
+		while j > 0 && v[j - 1] > x {
+			v[j] = v[j - 1]
+			j -= 1
+		}
+		v[j] = x
+	}
+}
+
+/// What a mate's seeds say of a place: how many have it, have only others and have too many to list, and the fewest places of any.
+@derive(Copy)
+struct Votes { agree: u64 = 0, against: u64 = 0, unlisted: u64 = 0, fewest: u64 = 0 }
+
+/// Whether the `n` places of a seed, which are sorted, have one that puts the mate at `place`. `at` is the seed's first base in the
+/// mate << 1 | strand.
+@inline
+@overflow(wrap)
+fn list_has(d: [u8], list: u64, n: u64, at: u32, place: u64) -> bool {
+	let first = list_places(list, n)
+	let p = (at >> 1).to_u64()
+	let strand = (at & 1).to_u64()
+	let own = if (place & 1) == 0 { (place >> 1) + p } else { (place >> 1) - p - SEED_K + 1 }
+	let i: u64 = 0
+	let end = n
+	while i < end {
+		let mid = (i + end) >> 1
+		if std.bytes.load_u32_le(d, first + 4 * mid).to_u64() + SAME_LOCUS < own { i = mid + 1 } else { end = mid }
+	}
+	while i < n {
+		let pos = std.bytes.load_u32_le(d, first + 4 * i).to_u64()
+		if pos > own + SAME_LOCUS { break }
+		if same_locus(place_of(pos, p, list_strand(d, list, i) == strand), place) { return true }
+		i += 1
+	}
+	false
+}
+
+/// What the seeds of a mate say of `place`.
+@overflow(wrap)
+fn MateSeeds.votes_on(s: MateSeeds, d: [u8], place: u64) -> Votes {
+	let v = Votes {}
+	for j in 0..s.looked {
+		let found = s.found[j]
+		if found == 0 { continue }
+		let any = false
+		let n: u64 = 1
+		if (found & 3) == 1 { any = same_locus(place_of_single(found, s.ats[j]), place) } else {
+			n = listed_places(found)
+			if n <= MOST_PLACES { any = list_has(d, found >> 13, n, s.ats[j], place) }
+		}
+		if v.fewest == 0 || n < v.fewest { v.fewest = n }
+		if n > MOST_PLACES { v.unlisted += 1 } else if any { v.agree += 1 } else { v.against += 1 }
+	}
+	v
+}

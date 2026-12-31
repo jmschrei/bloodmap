@@ -1,0 +1,207 @@
+/// The input of a run on its way through the rounds.
+///
+/// A plain gzip file can only be decoded from its start on. The lanes of a library are therefore read side by side if they are such
+/// files: a lane is the part of the reads that one file of each mate, and of the barcodes, holds.
+namespace bloodmap
+
+/// Records per round, over all lanes.
+const ROUND: u64 = 786432
+
+/// Pieces a round is parsed in at most, each by one thread.
+const PARTS: u64 = 256
+
+/// Lanes that are read side by side at most. If there are more files, neighbours share a lane. It does not depend on the number
+/// of threads, as the output may not either.
+const MOST_LANES: u64 = 16
+
+/// Two rounds of a lane are in flight: its records `[from, to)` are mapped while the text of the next is decoded.
+@derive(Copy)
+struct Lane { from: u64 = 0, to: u64 = 0 }
+
+/// Records of a lane that one thread maps.
+@derive(Copy)
+struct Share { lane: u64, from: u64, to: u64 }
+
+/// The streams of all lanes, `per` for each: the first reads, the second reads and the barcodes. `read_len` is the length of the
+/// longest of the first reads. A round takes `quota` records of each lane.
+struct Rounds { streams: Vec<Stream>, per: u64, lanes: Vec<Lane>, quota: u64 = 0, read_len: u64 = 0 }
+
+/// Opens the files of reads and barcodes, and splits them into lanes where that helps.
+fn Rounds.open(o: Options) -> Rounds needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { InputError } {
+	let whole: Vec<Stream> = []
+	whole.push(Stream.open(0, o.reads1)?)
+	if !o.single { whole.push(Stream.open(1, o.reads2)?) }
+	if o.cells.len() > 0 { whole.push(Stream.open(whole.len(), o.cells)?) }
+	for i in 1..whole.len() {
+		try { whole[0].match_names(whole[i])? } catch {
+			InputError { message } => {
+				if !o.force { fail InputError { message } }
+				std.sys.Stdio.eprintln("Note: $message.")
+			}
+		}
+	}
+	let cut: Vec<str> = []
+	for s in whole { cut.append_cloned(s.cut) }
+	if cut.len() > 0 {
+		let more = if cut.len() > 1 { " and ${cut.len() - 1} more" } else { "" }
+		std.sys.Stdio.eprintln(one_line("Note: no end marker of BGZF in ${cut[0]}$more.
+			Many complete files lack it, such as those of ENCODE;
+			if in doubt, compare the number of reads or the checksum with the source."))
+	}
+	let per = whole.len()
+	let files = whole[0].names.len()
+	let lanes = if !o.force && lanes_match(whole) { std.num.min(files, MOST_LANES) } else { 1 }
+	note_slow_files(whole, lanes, o.threads)
+	let x = Rounds { streams: [], per, lanes: Vec.filled<Lane>(lanes, Lane {}) }
+	if lanes == 1 { x.streams = move whole } else {
+		for l in 0..lanes {
+			for i in 0..per {
+				let s = whole[i].part(x.streams.len(), l * files / lanes, (l + 1) * files / lanes)
+				x.streams.push(move s)
+			}
+		}
+		std.sys.Stdio.eprintln("Reading $lanes lanes side by side.")
+	}
+	x
+}
+
+/// Decides of which streams only the packed bases are kept: of reads if nothing is cut from them, neither by --read-format nor, with
+/// `tail`, as an adapter, and of their barcodes unless the qualities are needed to correct them.
+fn Rounds.choose_packing(mut x: Rounds, o: Options, tail: bool) {
+	if tail || !o.span1.plain() || !o.span2.plain() { return }
+	let mates: u64 = if o.single { 1 } else { 2 }
+	for l in 0..x.lanes.len() {
+		let a = l * x.per
+		if x.streams[a].serial || x.streams[a + mates - 1].serial { continue }
+		for i in a..a + mates { x.streams[i].packs = true }
+		let whole = o.cells.len() > 0 && o.whitelist.len() == 0 && o.span_bc.plain()
+		if whole && !x.streams[a + mates].serial { x.streams[a + mates].packs = true }
+	}
+}
+
+/// Whether to read the files of the streams side by side: some have to be decoded in order, and file by file they hold the same
+/// reads, as far as the names of the first ones say, which were compared before.
+fn lanes_match(whole: [Stream]) -> bool {
+	let files = whole[0].names.len()
+	let slow = false
+	for s in whole {
+		if s.names.len() != files || s.pipe { return false }
+		if s.serial { slow = true }
+		for x in s.heads { if x.len() == 0 { return false } }
+	}
+	slow && files > 1
+}
+
+/// Threads for each file in decoding, beyond which more hardly make a run faster.
+const THREADS_PER_FILE: u64 = 4
+
+/// Says that plain gzip files are what a run waits for, if there are more threads than they can keep busy.
+fn note_slow_files(whole: [Stream], lanes: u64, threads: u64) needs { std.sys.Stdio } {
+	if whole[0].pipe || !whole[0].serial || threads <= 2 * THREADS_PER_FILE * lanes { return }
+	std.sys.Stdio.eprintln(one_line("Note: ${whole[0].names[0]} is a plain gzip file, which only one thread can decode; more than about
+		${2 * THREADS_PER_FILE * lanes} threads hardly help. Files compressed with bgzip are read by all threads."))
+}
+
+/// The streams of a lane.
+fn Rounds.of(x: Rounds, lane: u64) -> [Stream] { x.streams.view_of()[lane * x.per..(lane + 1) * x.per] }
+
+/// Whether all records of a lane are mapped.
+fn Rounds.lane_ended(x: Rounds, lane: u64) -> bool {
+	if x.lanes[lane].from != x.lanes[lane].to { return false }
+	for i in lane * x.per..(lane + 1) * x.per { if !x.streams[i].ended { return false } }
+	true
+}
+
+/// The number of lanes that have records left.
+fn Rounds.open_lanes(x: Rounds) -> u64 {
+	let n: u64 = 0
+	for l in 0..x.lanes.len() { if !x.lane_ended(l) { n += 1 } }
+	n
+}
+
+/// The records read so far, which all have been mapped at the end.
+fn Rounds.records(x: Rounds) -> u64 {
+	let n: u64 = 0
+	for y in x.lanes { n += y.to }
+	n
+}
+
+/// The ranges to decode for the next round. Bytes per record come from what has been seen. `wants` gets the bytes of each
+/// stream, for those that have to be decoded in order.
+@overflow(wrap)
+fn Rounds.plan(mut x: Rounds, mut wants: Vec<u64>) -> Vec<Job> {
+	let jobs: Vec<Job> = []
+	x.quota = ROUND / x.open_lanes()
+	for i in 0..x.streams.len() {
+		let have = x.streams[i].records()
+		let ahead = have - x.lanes[i / x.per].to
+		let need = if ahead >= x.quota { 0 } else { x.quota - ahead }
+		let seen = if x.streams[i].serial { x.streams[i].text_bytes } else { x.streams[i].bytes }
+		let bytes = if have == 0 { 4 * JOB_BYTES } else { need * (seen / have + 1) }
+		x.streams[i].plan(bytes, mut jobs)
+		wants.push(bytes)
+	}
+	jobs
+}
+
+/// The records to map in this round, in parts.
+fn Rounds.parts(x: Rounds) -> Vec<Share> {
+	let out: Vec<Share> = []
+	let n = PARTS / x.open_lanes()
+	for l in 0..x.lanes.len() {
+		let (from, size) = (x.lanes[l].from, x.lanes[l].to - x.lanes[l].from)
+		if size == 0 { continue }
+		for j in 0..n { out.push(Share { lane: l, from: from + j * size / n, to: from + (j + 1) * size / n }) }
+	}
+	out
+}
+
+/// Decodes the next piece of a stream that is decoded in order. Returns its size, at least 1.
+fn Worker.decode_next(mut k: Worker, mut s: InOrderDecoder, move text: Vec<u8>) -> u64 needs { std.os.Libc } {
+	let g = DecodedPiece.new(move text, s.stream, 0)
+	let bad = s.fill(4 * JOB_BYTES, mut g)
+	if bad.len() > 0 { k.problem = bad }
+	let n = std.num.max(g.own, 1)
+	k.made.push(move g)
+	n
+}
+
+/// Decodes about `want` bytes of a stream that is decoded in order.
+fn Worker.decode_in_order(mut k: Worker, mut s: InOrderDecoder, want: u64, pool: std.sync.Mutex<Pool>) needs { std.os.Libc } {
+	let left = want
+	while left > 0 && !s.done && k.problem.len() == 0 {
+		left -= std.num.min(left, k.decode_next(mut s, pool.with({ mut p => p.take() })))
+	}
+}
+
+/// Hands the pieces that the workers decoded to their streams, in order, and sets the next round. Returns what is wrong with
+/// the input, or an empty string.
+fn Rounds.advance(mut x: Rounds, mut workers: Vec<Worker>, mut pool: std.sync.Mutex<Pool>) -> str {
+	let made: Vec<Vec<DecodedPiece>> = []
+	for _i in 0..x.streams.len() { made.push([]) }
+	for i in 0..workers.len() { for g in move std.mem.take(mut workers[i].made) { made[g.stream].push(move g) } }
+	let free: Vec<Vec<u8>> = []
+	let pads: Vec<PackedReads> = []
+	for l in 0..x.lanes.len() {
+		let ready = NONE
+		let to = x.lanes[l].to
+		for i in l * x.per..(l + 1) * x.per {
+			let bad = x.streams[i].receive(std.mem.take(mut made[i]))
+			if bad.len() > 0 { return "${x.streams[i].label()}: $bad" }
+			if x.streams[i].packs { x.streams[i].release_packed(to, mut pads) } else { x.streams[i].release(to, mut free) }
+			ready = std.num.min(ready, x.streams[i].records())
+		}
+		x.lanes[l] = Lane { from: to, to: std.num.min(ready, to + x.quota) }
+	}
+	pool.with({ mut p => p.give(std.mem.take(mut free), std.mem.take(mut pads)) })
+	""
+}
+
+/// Checks that the streams of each lane had as many records, and closes them.
+fn Rounds.close(mut x: Rounds) needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	for i in 0..x.streams.len() {
+		if x.streams[i].records() == x.lanes[i / x.per].to { continue }
+		fail wrong("the input files hold different numbers of records")
+	}
+	for i in 0..x.streams.len() { x.streams[i].close() }
+}

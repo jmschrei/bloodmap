@@ -1,0 +1,288 @@
+/// Fragments as text, one genome bin at a time.
+namespace bloodmap
+
+/// Formatted lines of one bin, `len` bytes of `text`, and where in the file they go.
+struct Page { bin: u64, text: Vec<u8> = [], len: u64 = 0, kept: u64 = 0, at: u64 = 0, tabix: TabixPart = TabixPart {} }
+
+/// How fragments are written.
+struct Style {
+	/// The lowest quality to write.
+	quality: u64,
+	/// Whether duplicates are dropped, and whether fragments have barcodes; duplicates are then those within a cell.
+	dedup: bool, cells: bool,
+	/// Whether fragments are held in one word each, see `pack_cell`.
+	packed: bool,
+	/// Whether the bins are even stretches of the genome where fragments are not packed. Whether the records have a number of copies
+	/// in place of quality and strand, as those from a file do, and whether the copies of a fragment are known at all.
+	even: bool, counted: bool, copies_known: bool,
+	/// The barcodes that were read from a file, whose codes are numbers; empty if codes are their bases.
+	seen: Vec<SeenBarcodes> = [],
+	/// The names of the samples, whose numbers are then the first two letters of a barcode in `seen`; empty if there are none.
+	samples: Vec<str> = [],
+	/// The barcodes that numbers stand for if they are long; empty else.
+	long_codes: Vec<u64> = [],
+	/// The length of barcodes, and what to write in their place.
+	bc_len: u64, names: Translation,
+	/// Whether to write BGZF, and the path of its index; empty for none.
+	gz: bool, tabix: str,
+	/// Which cuts to keep for peaks and signal.
+	marks: CutSettings,
+}
+
+/// The largest number of copies that is written, as in chromap.
+const MOST_COPIES: u64 = 255
+
+/// Words per fragment, and in the store.
+@inline(always)
+fn Style.words(s: Style) -> u64 { if s.cells { 2 } else { 1 } }
+
+@inline(always)
+fn Style.width(s: Style) -> u64 { if s.packed { 1 } else { s.words() } }
+
+/// Bins of the store.
+fn Style.bins(s: Style) -> u64 { if s.packed || s.even { EVEN } else { BINS } }
+
+/// The start and the end of the fragment at hand, on its sequence.
+@inline(always)
+@overflow(wrap)
+fn Sorted.ends(b: Sorted, lay: Layout) -> (u64, u64) {
+	let from = start_in(b.x) - lay.starts[b.seq]
+	(from, from + length_of(b.x))
+}
+
+/// An empty page, on a used buffer if there is one.
+fn Worker.new_page(mut k: Worker, bin: u64) -> Page {
+	let p = k.blank.pop() ?? Page { bin }
+	p.bin = bin
+	p.len = 0
+	p.kept = 0
+	p.tabix = TabixPart {}
+	p
+}
+
+/// The longest line of a bin: name, two positions, barcode or quality and strand, count, and what separates them.
+fn Style.line(s: Style, b: Sorted, lay: Layout) -> u64 {
+	let first = lay.page[start_in(b.recs[0]) / PAD].to_u64()
+	let last = lay.page[start_in(b.recs[s.words() * (b.n - 1)]) / PAD].to_u64()
+	let widest: u64 = 0
+	for x in first..last + 1 { widest = std.num.max(widest, lay.names[x].len()) }
+	let label = if !s.cells { 6 } else if s.names.len > 0 { s.names.width(s.bc_len) } else { s.bc_len }
+	widest + 20 + label + 12
+}
+
+/// Where the fields of a line end that a compressed line is put together from: its start position, its end position, what stands
+/// before the copies, and the line.
+@derive(Copy)
+struct Fields { mid: u64, end: u64, tail: u64, next: u64 }
+
+/// Writes the line of the fragment at hand. `label` is what to write for its barcode if there is a translation.
+@inline(always)
+@overflow(wrap)
+fn Style.put_line(s: Style, t: Digits, mut out: [u8], from: u64, b: Sorted, lay: Layout, label: str) -> Fields {
+	let (start, stop) = b.ends(lay)
+	let at = put_text(mut out, from, lay.names[b.seq])
+	out[at] = TAB
+	let mid = put_number(t, mut out, at + 1, start)
+	out[mid] = TAB
+	let end = put_number(t, mut out, mid + 1, stop)
+	out[end] = TAB
+	if !s.cells {
+		out[end + 1] = 'N'
+		out[end + 2] = TAB
+		at = put_number(t, mut out, end + 3, b.q)
+		out[at] = TAB
+		out[at + 1] = if is_forward(b.x) { '+' } else { '-' }
+		at += 2
+	} else if s.names.len > 0 { at = put_text(mut out, end + 1, std.bytes.of_str(label)) }
+	else { at = put_barcode(t, mut out, end + 1, b.code, s.bc_len) }
+	out[at] = TAB
+	let next = put_number(t, mut out, at + 1, std.num.min(b.copies, MOST_COPIES))
+	out[next] = NEWLINE
+	Fields { mid, end, tail: at, next: next + 1 }
+}
+
+/// Moves on to the next fragment to write, and to the name of its barcode if there is a translation; false at the end of the bin or if
+/// it has none.
+@inline(always)
+fn Worker.next_line(mut k: Worker, mut b: Sorted, s: Style, lay: Layout) -> bool {
+	if !k.next_kept(mut b, s, lay) { return false }
+	if s.names.len > 0 && b.code != k.label_code {
+		match s.names.text(b.code, s.bc_len) {
+			.Some(y) => { k.label = y }
+			.None => {
+				k.problem = NO_TRANSLATION.clone()
+				return false
+			}
+		}
+		k.label_code = b.code
+	}
+	true
+}
+
+/// Formats one bin or a part of one, as text or as BGZF. It is number `turn` of those to write.
+fn Worker.format_bin(mut k: Worker, s: Style, turn: u64, part: BinPart, all: [Store], lay: Layout, t: Digits, p: Press) {
+	let page = k.new_page(turn)
+	let b = k.open_bin(s, part, all)
+	if b.n > 0 { if s.gz { k.press_lines(s, mut b, mut page, lay, t, p) } else { k.write_lines(s, mut b, mut page, lay, t) } }
+	k.close_bin(s, part, move b)
+	k.pages.push(move page)
+}
+
+/// Fills a page with the lines of a bin.
+@overflow(wrap)
+fn Worker.write_lines(mut k: Worker, s: Style, mut b: Sorted, mut page: Page, lay: Layout, t: Digits) {
+	let room = b.n * s.line(b, lay) + 64
+	if page.text.len() < room { page.text = Vec.filled<u8>(std.num.max(room, LARGE / 2), 0) }
+	while k.next_line(mut b, s, lay) {
+		page.len = s.put_line(t, mut page.text.view_of_mut(), page.len, b, lay, k.label).next
+		page.kept += 1
+	}
+}
+
+/// Finished pages on their way to the file. A page's place is known once all bins before it are done.
+struct Outbox {
+	/// Pages whose place is not known yet, and pages to write.
+	early: Vec<Page> = [], ready: Vec<Page> = [],
+	/// The first bin that is not placed, where it goes, the fragments so far, and their index.
+	bin: u64 = 0, end: u64, kept: u64 = 0, tabix: TabixPart = TabixPart {},
+	/// Threads that are writing, and pages to use again.
+	writers: u64 = 0, blank: Vec<Page> = [],
+}
+
+/// Takes a page, and places all whose turn has come.
+fn Outbox.add(mut o: Outbox, move p: Page) {
+	o.kept += p.kept
+	o.early.push(move p)
+	loop {
+		let i: u64 = 0
+		while i < o.early.len() && o.early[i].bin != o.bin { i += 1 }
+		if i == o.early.len() { return }
+		let q = try { o.early.swap_remove(i)? } catch { _ => return }
+		q.at = o.end
+		o.end += q.len
+		o.tabix.join(q.tabix, q.at)
+		o.bin += 1
+		o.ready.push(move q)
+	}
+}
+
+/// Whether the caller is to write a page: there is one that no other thread will write, and fewer than `most` threads write.
+fn Outbox.claim(mut o: Outbox, most: u64) -> bool {
+	if o.writers >= std.num.min(most, o.ready.len()) { return false }
+	o.writers += 1
+	true
+}
+
+/// The first page to write.
+fn Outbox.take(mut o: Outbox) -> Page { try { o.ready.remove(0)? } catch { _ => Page { bin: 0 } } }
+
+/// Bytes of a page above which it is not used again. Only a few crowded bins need so many, and every page would grow to that.
+const LARGE: u64 = 6291456
+
+/// Threads that write at once. The kernel lets writes to one file go one after another, and threads that wait there spin.
+const WRITERS: u64 = 1
+
+/// Formats bins and writes finished pages in order until none is left. More threads than `WRITERS` write when over `crowd` pages wait
+/// and at the end; they sleep until `pen` is free.
+fn Worker.empty(
+	mut k: Worker, s: Style, all: [Store], parts: [BinPart], next: std.sync.Atomic<u64>, box: std.sync.Mutex<Outbox>,
+	pen: std.sync.Mutex<u64>, crowd: u64, lay: Layout, t: Digits, p: Press, sink: Sink
+) needs { std.os.Libc } {
+	loop {
+		let b: u64 = parts.len()
+		let writes = box.with({ mut o => o.claim(if o.ready.len() > crowd { NONE } else { WRITERS }) })
+		if !writes {
+			b = if k.problem.len() > 0 { parts.len() } else { next.fetch_add(1, std.sync.Ordering.Relaxed) }
+			if b >= parts.len() {
+				writes = box.with({ mut o => o.claim(NONE) })
+				if !writes { return }
+			}
+		}
+		if writes {
+			let (page, good) = pen.with({ mut _n =>
+				let x = box.with({ mut o => o.take() })
+				let done = write_range(sink.raw, x.at, x.text.view_of()[0..x.len], sink.seekable)
+				(move x, done)
+			})
+			if !good { k.problem = CANNOT_WRITE.clone() }
+			let large = page.text.len() > LARGE
+			box.with({ mut o => o.writers -= 1; if !large { o.blank.push(move page) } })
+			continue
+		}
+		if k.blank.len() == 0 {
+			box.with({ mut o => if o.blank.len() > 0 { k.blank.push(try { o.blank.pop()? } catch { _ => return }) } })
+		}
+		k.format_bin(s, b, parts[b], all, lay, t, p)
+		for g in move std.mem.take(mut k.pages) { box.with({ mut o => o.add(move g) }) }
+	}
+}
+
+const CANNOT_WRITE: str = "cannot write the output"
+
+const NO_TRANSLATION: str = "a barcode in the output is missing from the translation table"
+
+/// Formats the bins in parallel and writes them in order. Returns the number of fragments. Without a path they are only counted,
+/// and their cuts noted.
+@overflow(wrap)
+fn write_fragments(
+	mut outs: Outputs, path: str, s: Style, mut workers: Vec<Worker>, move seen: Borders, lay: Layout
+) -> u64 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let borders = if seen.spans.len() > 0 { move seen } else { Borders.new(choose_bounds(workers), lay.page.len()) }
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws => ws[0].bin(borders, s) })
+	let all: Vec<Store> = []
+	for i in 0..workers.len() { all.push(std.mem.replace(mut workers[i].store, Store.new())) }
+	let parts = divide_bins(mut all, s, CROWDED)
+	if path.len() == 0 {
+		let next = std.sync.Atomic.new<u64>(0)
+		let sum = std.sync.Atomic.new<u64>(0)
+		std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+			let b: u64 = 0
+			let own: u64 = 0
+			while ws[0].claim(next, parts.len(), mut b) { own += ws[0].cut_bin(s, parts[b], all, lay) }
+			let _old = sum.fetch_add(own, std.sync.Ordering.Relaxed)
+		})
+		return sum.load(std.sync.Ordering.Relaxed)
+	}
+	let sink = outs.open(path)?
+	let (kept, tabix) = write_bins(sink, s, mut workers, all, parts, lay)
+	let whole = sink.close()
+	check_workers(workers)?
+	if !whole { fail wrong("cannot write $path") }
+	if s.tabix.len() > 0 { outs.save_bytes(s.tabix, bgzf_on(tabix.bytes(lay), workers.len()))? }
+	kept
+}
+
+/// Writes the bins: any thread formats any bin, and pages are written as soon as those before them are. Returns the number of
+/// fragments and their index.
+fn write_bins(sink: Sink, s: Style, mut workers: Vec<Worker>, all: [Store], parts: [BinPart], lay: Layout) -> (u64, TabixPart)
+	needs { std.os.Libc, std.tasks.Tasks }
+{
+	let t = Digits.new()
+	let p = Press.new(s.cells)
+	let next = std.sync.Atomic.new<u64>(0)
+	let box = std.sync.Mutex.new(Outbox { end: 0 })
+	let pen = std.sync.Mutex.new<u64>(0)
+	let crowd = workers.len() / 2
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		ws[0].empty(s, all, parts, next, box, pen, crowd, lay, t, p, sink)
+	})
+	let _n = std.sync.Mutex.into_inner(move pen)
+	let o = std.sync.Mutex.into_inner(move box)
+	if s.gz && !write_range(sink.raw, o.end, press_end(), sink.seekable) { workers[0].problem = CANNOT_WRITE.clone() }
+	(o.kept, move o.tabix)
+}
+
+/// Writes all of `d`, at a place of the file or, if it is not `seekable`, behind what was written before. False if that fails.
+fn write_range(raw: i32, at: u64, d: [u8], seekable: bool) -> bool needs { std.os.Libc } {
+	let fd = std.os.from_raw(raw)
+	let done: u64 = 0
+	while done < d.len() {
+		let n = try {
+			if seekable { fd.pwrite(d[done..d.len()], at + done)? } else { std.os.write_all(fd, d)?; d.len() }
+		} catch { std.os.Errno { .. } => 0 }
+		if n == 0 { break }
+		done += n
+	}
+	std.os.into_raw(move fd)
+	done == d.len()
+}

@@ -1,0 +1,351 @@
+/// Maps pairs: two seeds per mate, looked up in rounds, up to seven more where
+/// those leave doubt, and a direct comparison with the reference wherever they place the pair.
+namespace bloodmap
+
+/// With more anchors than this beside which a mate is searched for, only those are used where the other mate has at most `ANCHOR_SLACK`
+/// errors more than at its best.
+const FEW_ANCHORS: u64 = 4
+const ANCHOR_SLACK: u64 = 2
+
+/// Most errors in the first bases of a mate, as many as the shortest fragment has, for a search beside it if it has too many
+/// over its whole length.
+const ANCHOR_ERRORS: u64 = 2
+
+/// Bases that a third seed must have beyond the first two.
+const THIRD_SEED_BASES: u64 = 8
+
+/// Fewest bases between a seed across the border of two others and the first of those.
+const FEWEST_SHIFTED: u64 = 4
+
+/// Most bases from a mate's place in which its partner is searched for, if fragments may be so long.
+const PARTNER_REACH: u64 = 2000
+
+/// Pairs waiting to be mapped, a barcode for each, and the buffers that mapping them needs.
+struct PairMapper {
+	pairs: Vec<ReadPair> = [], codes: Vec<u64> = [],
+	/// The pairs that are not placed yet, though some may be placed by the step that goes through them, and those that more seeds
+	/// cannot help.
+	unplaced: Vec<u32> = [], settled: Vec<u32> = [],
+	/// Places of their mates that were compared, for each pair in one piece.
+	compared: Vec<Compared> = [],
+	/// Seeds to look up; their owners are pair << 1 | mate.
+	seeds: SeedQueue = SeedQueue {},
+	/// Addresses to load ahead of their use.
+	addresses: Vec<u64> = [],
+	/// The pairs of a step, a place of each mate for every combination to compare, and where those of each pair begin.
+	batch: Vec<u32> = [], places1: Vec<u64> = [], places2: Vec<u64> = [], begins: Vec<u64> = [],
+	/// Places of the mates of one pair, and errors of one there.
+	own1: Vec<u64> = [], own2: Vec<u64> = [], errors: Vec<u64> = [],
+	window: SearchWindow,
+}
+
+fn PairMapper.new() -> PairMapper { PairMapper { window: SearchWindow.new() } }
+
+@inline
+fn PairMapper.push(mut z: PairMapper, read1: ReadPlanes, read2: ReadPlanes, code: u64) {
+	z.codes.push(code)
+	z.pairs.push(ReadPair { reads: [read1, read2] })
+}
+
+/// Finds the places of the waiting pairs; `now.by` stays `Nothing` for those without one.
+@overflow(wrap)
+fn PairMapper.map(mut z: PairMapper, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs) {
+	z.unplaced.clear()
+	for i in 0..z.pairs.len() {
+		z.pairs[i].reads[0].cut_g_tail()
+		z.pairs[i].reads[1].cut_g_tail()
+	}
+	z.place_by_first_seeds(d, ix, r, lay)
+	z.compared.clear()
+	z.place_by_second_seeds(d, ix, r, lay)
+	z.place_by_lists(d, ix, r, lay, logs)
+	z.place_beside_partners(d, ix, r, lay, logs)
+	z.settled.clear()
+	for round in 1..3u64 {
+		if !z.add_seeds(d, ix, round) { break }
+		z.place_by_lists(d, ix, r, lay, logs)
+		z.place_beside_partners(d, ix, r, lay, logs)
+		for i in z.unplaced { z.pairs[i.to_u64()].restore() }
+	}
+	for i in z.settled { z.unplaced.push(i) }
+	for i in z.unplaced {
+		z.pairs[i.to_u64()].rate(d)
+		z.pairs[i.to_u64()].settle_ends(d, ix, lay)
+	}
+}
+
+/// Queues the seed of a read's first bases without an ambiguous one; its key is 0 if they are too few, and else odd.
+@inline(always)
+@overflow(wrap)
+fn SeedQueue.push_first(mut q: SeedQueue, read: ReadPlanes) {
+	let at: u64 = 0
+	let key: u64 = 0
+	if read.len >= SEED_SPAN {
+		let off = clear_span(read.n, read.len, 0)
+		if off != NONE {
+			key = pick_seed(bits_at(read.a, off), bits_at(read.b, off), mut at) | 1
+			at += 2 * off
+		}
+	}
+	q.keys.push(key)
+	q.ats.push(at.to_u32())
+}
+
+/// Looks up the first seed of each mate. Pairs with one place for each are compared there, and placed if they fit. The
+/// others are left in `unplaced`.
+@overflow(wrap)
+fn PairMapper.place_by_first_seeds(mut z: PairMapper, d: [u8], ix: Index, r: Rules, lay: Layout) {
+	z.seeds.clear()
+	z.batch.clear()
+	z.places1.clear()
+	z.places2.clear()
+	z.addresses.clear()
+	let n = z.pairs.len()
+	for i in 0..n {
+		z.seeds.push_first(z.pairs[i].reads[0])
+		z.seeds.push_first(z.pairs[i].reads[1])
+	}
+	prefetch_buckets(d, ix, z.seeds.keys)
+	for i in 0..n {
+		let found1 = if z.seeds.keys[2 * i] != 0 { look_up_seed(d, ix, z.seeds.keys[2 * i]) } else { NONE }
+		let found2 = if z.seeds.keys[2 * i + 1] != 0 { look_up_seed(d, ix, z.seeds.keys[2 * i + 1]) } else { NONE }
+		let at1 = z.seeds.ats[2 * i]
+		let at2 = z.seeds.ats[2 * i + 1]
+		if (found1 & found2 & 3) == 1 && found1 != NONE && found2 != NONE {
+			let place1 = place_of_single(found1, at1)
+			let place2 = place_of_single(found2, at2)
+			z.addresses.push(reference_word(ix, place1 >> 1))
+			z.addresses.push(reference_word(ix, place2 >> 1))
+			z.places1.push(place1)
+			z.places2.push(place2)
+			z.batch.push(i.to_u32())
+		} else { z.unplaced.push(i.to_u32()) }
+		if found1 != NONE { z.pairs[i].seeds[0].add(found1, at1) }
+		if found2 != NONE { z.pairs[i].seeds[1].add(found2, at2) }
+	}
+	prefetch(d, z.addresses)
+	for j in 0..z.batch.len() {
+		let i = z.batch[j].to_u64()
+		if z.pairs[i].fits(d, ix, r, lay, z.places1[j], z.places2[j]) && z.pairs[i].is_clean() {
+			z.pairs[i].now.by = PlacedBy.Seeds
+		} else { z.unplaced.push(i.to_u32()) }
+	}
+}
+
+/// Looks up a second seed of each mate, further into the read, and places the pairs whose seeds with one place fit.
+@overflow(wrap)
+fn PairMapper.place_by_second_seeds(mut z: PairMapper, d: [u8], ix: Index, r: Rules, lay: Layout) {
+	z.seeds.clear()
+	for i0 in z.unplaced {
+		let i = i0.to_u64()
+		for m in 0..2u64 {
+			let read = z.pairs[i].reads[m]
+			if read.len < SEED_SPAN { z.seeds.push_all(read, 2 * i + m) } else {
+				z.seeds.push_near(read, std.num.min(read.len - SEED_SPAN, SEED_SPAN), 2 * i + m)
+			}
+		}
+	}
+	prefetch_buckets(d, ix, z.seeds.keys)
+	for j in 0..z.seeds.keys.len() {
+		let found = look_up_seed(d, ix, z.seeds.keys[j])
+		let (i, m) = ((z.seeds.owners[j] >> 1).to_u64(), (z.seeds.owners[j] & 1).to_u64())
+		if found == 0 && z.pairs[i].reads[m].len < SEED_SPAN { continue }
+		z.pairs[i].seeds[m].add(found, z.seeds.ats[j])
+	}
+	z.addresses.clear()
+	for i in z.unplaced { for m in 0..2u64 { z.queue_seed_address(ix, z.pairs[i.to_u64()].seeds[m]) } }
+	prefetch(d, z.addresses)
+	for i0 in z.unplaced {
+		let i = i0.to_u64()
+		if z.pairs[i].seeds[0].votes == 0 || z.pairs[i].seeds[1].votes == 0 { continue }
+		let (place1, other1) = (z.pairs[i].seeds[0].place, z.pairs[i].seeds[0].other)
+		let (place2, other2) = (z.pairs[i].seeds[1].place, z.pairs[i].seeds[1].other)
+		if z.pairs[i].fits(d, ix, r, lay, place1, place2) ||
+			(other1 != 0 && z.pairs[i].fits(d, ix, r, lay, other1, place2)) ||
+			(other2 != 0 && z.pairs[i].fits(d, ix, r, lay, place1, other2)) {
+			if z.pairs[i].is_clean() { z.pairs[i].now.by = PlacedBy.Seeds }
+		}
+	}
+}
+
+/// Looks up more seeds of the mates of pairs that are not placed or ambiguous: in round 1 a third one behind the first two, if
+/// they are long enough, and some that lie across the borders of those, and in round 2, for pairs with a place that few points speak
+/// against, some between all of them. A pair that did not fit where a seed with one place puts it has too many errors or is no
+/// fragment, and gets none. Leaves the pairs with new places in `unplaced`, to be placed again, and
+/// moves the others to `settled`. Returns false if there are none.
+@overflow(wrap)
+fn PairMapper.add_seeds(mut z: PairMapper, d: [u8], ix: Index, round: u64) -> bool {
+	z.seeds.clear()
+	z.batch.clear()
+	for i0 in z.unplaced {
+		let i = i0.to_u64()
+		let before = z.seeds.keys.len()
+		let is_placed = z.pairs[i].now.by != PlacedBy.Nothing
+		for m in 0..2u64 { z.pairs[i].seeds[m].failed = if is_placed { 0 } else { z.pairs[i].seeds[m].looked } }
+		let wants = z.pairs[i].wants_seeds(d, round)
+		z.pairs[i].has_news = false
+		for m in 0..2u64 {
+			if !wants || z.pairs[i].reads[m].len < SEED_SPAN { continue }
+			let read = z.pairs[i].reads[m]
+			let last = read.len - SEED_SPAN
+			if round == 1 && last >= SEED_SPAN + THIRD_SEED_BASES {
+				z.seeds.push_near(read, std.num.min(last, 2 * SEED_SPAN), 2 * i + m)
+			}
+			let span = std.num.min(last, SEED_SPAN)
+			let off = if round == 1 { span / 2 } else { span / 4 }
+			let step = if round == 1 { SEED_SPAN } else { span / 2 }
+			for _j in 0..(2 * round) {
+				if off < FEWEST_SHIFTED || off >= last { break }
+				z.seeds.push_near(read, off, 2 * i + m)
+				off += step
+			}
+		}
+		if z.seeds.keys.len() > before || (wants && round == 1) { z.batch.push(i0) } else { z.settled.push(i0) }
+	}
+	z.unplaced.clear()
+	if z.batch.len() == 0 { return false }
+	prefetch_buckets(d, ix, z.seeds.keys)
+	for j in 0..z.seeds.keys.len() {
+		let found = look_up_seed(d, ix, z.seeds.keys[j])
+		let (i, m, at) = ((z.seeds.owners[j] >> 1).to_u64(), (z.seeds.owners[j] & 1).to_u64(), z.seeds.ats[j])
+		if z.pairs[i].seeds[m].is_known(at) { continue }
+		if z.pairs[i].seeds[m].is_news(d, found, at) { z.pairs[i].has_news = true }
+		z.pairs[i].seeds[m].add(found, at)
+	}
+	for i in z.batch {
+		z.unplaced.push(i)
+		z.pairs[i.to_u64()].reopen()
+	}
+	true
+}
+
+/// Queues what is read next for a mate: the reference at its place, or else its shortest list.
+@inline(always)
+fn PairMapper.queue_seed_address(mut z: PairMapper, ix: Index, s: MateSeeds) {
+	if s.votes > 0 { z.addresses.push(reference_word(ix, s.place >> 1)) } else if s.list != 0 {
+		z.addresses.push(s.list >> 13)
+	}
+}
+
+/// Places pairs at the best combination of the places that their lists give. The lists of all pairs are loaded first,
+/// and then the reference at all of the places.
+@overflow(wrap)
+fn PairMapper.place_by_lists(mut z: PairMapper, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs) {
+	z.addresses.clear()
+	z.places1.clear()
+	z.places2.clear()
+	z.begins.clear()
+	z.batch.clear()
+	for i0 in z.unplaced {
+		let i = i0.to_u64()
+		if !z.pairs[i].is_open() { continue }
+		z.batch.push(i0)
+		for m in 0..2u64 { z.pairs[i].seeds[m].queue_lists(mut z.addresses) }
+	}
+	prefetch(d, z.addresses)
+	for i in z.batch {
+		z.begins.push(z.places1.len())
+		z.pairs[i.to_u64()].combinations(d, r.max_insert, mut z.own1, mut z.own2, mut z.places1, mut z.places2)
+	}
+	z.begins.push(z.places1.len())
+	z.addresses.clear()
+	for place in z.places1 { z.addresses.push(reference_word(ix, place >> 1)) }
+	for place in z.places2 { z.addresses.push(reference_word(ix, place >> 1)) }
+	prefetch(d, z.addresses)
+	for j in 0..z.batch.len() {
+		let (from, to) = (z.begins[j], z.begins[j + 1])
+		if from == to { continue }
+		let (places1, places2) = (z.places1.view_of()[from..to], z.places2.view_of()[from..to])
+		z.pairs[z.batch[j].to_u64()].place_at_best(d, ix, r, lay, logs, places1, places2, mut z.compared)
+	}
+}
+
+/// The errors of a mate at `place`, over its whole length or, if they are too many, in the bases that every fragment has, as the others
+/// can be adapter or lie behind a gap. `NONE` if there are too many for a search beside it. `read` is on the strand of the place.
+@inline
+@overflow(wrap)
+fn anchor_errors(d: [u8], ix: Index, r: Rules, read: ReadPlanes, place: u64) -> u64 {
+	let start = start_of(place, read.len)
+	let whole = count_bits(differing(d, ix, read, 0, start, read.len))
+	if whole <= r.errors { return whole }
+	let sure = std.num.min(r.min_len, read.len)
+	let skip = if (place & 1) == 0 { 0 } else { read.len - sure }
+	let errors = count_bits(differing(d, ix, read, skip, start + skip, sure))
+	if errors <= ANCHOR_ERRORS { errors } else { NONE }
+}
+
+/// Places pairs of which a mate has a few places and the other has none that goes with them, by searching for the other one beside
+/// those, first of the mate with fewer: a seed with an error can have a place far from the mate's own. The
+/// windows of all pairs are loaded first.
+@overflow(wrap)
+fn PairMapper.place_beside_partners(mut z: PairMapper, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs) {
+	let reach = std.num.min(r.max_insert, PARTNER_REACH)
+	z.gather_anchors(d, ix)
+	z.choose_anchors(d, ix, r, reach)
+	for j in 0..z.batch.len() {
+		let (i, mate) = ((z.batch[j] >> 1).to_u64(), (z.batch[j] & 1).to_u64())
+		if !z.pairs[i].is_open() { continue }
+		let places = z.places1.view_of()[z.begins[j]..z.begins[j + 1]]
+		z.pairs[i].place_beside(d, ix, r, lay, logs, mate, places, reach, mut z.window)
+	}
+}
+
+/// Puts the places of each mate of the open pairs that has few into `places2`, and pair << 1 | mate into `batch`, and loads the
+/// reference there. Places that did not fit before are left out.
+@overflow(wrap)
+fn PairMapper.gather_anchors(mut z: PairMapper, d: [u8], ix: Index) {
+	z.places2.clear()
+	z.begins.clear()
+	z.batch.clear()
+	z.addresses.clear()
+	for i0 in z.unplaced {
+		let i = i0.to_u64()
+		if !z.pairs[i].is_open() { continue }
+		seed_places(d, z.pairs[i].seeds[0], PARTNER_LIST, mut z.own1)
+		seed_places(d, z.pairs[i].seeds[1], PARTNER_LIST, mut z.own2)
+		let fewer: u64 = if z.own2.len() == 0 || (z.own1.len() > 0 && z.own1.len() <= z.own2.len()) { 0 } else { 1 }
+		for mate in [fewer, 1 - fewer] {
+			let count = if mate == 0 { z.own1.len() } else { z.own2.len() }
+			if count == 0 || z.pairs[i].reads[1 - mate].len < SEED_K { continue }
+			z.begins.push(z.places2.len())
+			z.batch.push((i0 << 1) | mate.to_u32())
+			for t in 0..count {
+				let place = if mate == 0 { z.own1[t] } else { z.own2[t] }
+				if z.pairs[i].seeds[mate].has(d, place, z.pairs[i].seeds[mate].failed) { continue }
+				z.places2.push(place)
+				z.addresses.push(reference_word(ix, place >> 1))
+			}
+		}
+	}
+	z.begins.push(z.places2.len())
+	prefetch(d, z.addresses)
+}
+
+/// Keeps in `places1` those of the places in `places2` where the mate fits well enough, and loads the windows beside them.
+@overflow(wrap)
+fn PairMapper.choose_anchors(mut z: PairMapper, d: [u8], ix: Index, r: Rules, reach: u64) {
+	z.places1.clear()
+	z.addresses.clear()
+	for j in 0..z.batch.len() {
+		let anchor = z.pairs[(z.batch[j] >> 1).to_u64()].reads[(z.batch[j] & 1).to_u64()]
+		let (from, to) = (z.begins[j], z.begins[j + 1])
+		z.begins[j] = z.places1.len()
+		let turned = anchor.flip()
+		let most = NONE
+		z.errors.clear()
+		for t in from..to {
+			let errors = anchor_errors(d, ix, r, if (z.places2[t] & 1) == 0 { anchor } else { turned }, z.places2[t])
+			z.errors.push(errors)
+			most = std.num.min(most, errors)
+		}
+		if most == NONE { continue }
+		most = if to - from > FEW_ANCHORS { most + ANCHOR_SLACK } else { NONE - 1 }
+		for t in from..to {
+			if z.errors[t - from] > most { continue }
+			z.places1.push(z.places2[t])
+			queue_window(ix, z.places2[t], reach, mut z.addresses)
+		}
+	}
+	z.begins[z.batch.len()] = z.places1.len()
+	prefetch(d, z.addresses)
+}

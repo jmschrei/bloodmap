@@ -1,0 +1,304 @@
+/// Comparison of reads held as bit planes with the reference, directly and with one gap.
+namespace bloodmap
+
+/// Fewest bases that mates must share for their overlap to count.
+const MIN_OVERLAP: u64 = 20
+
+/// Mismatches, from the end that stays in place, that a gap is tried in front of; the arrays that hold them are this
+/// long.
+const GAP_PLACES: u64 = 6
+
+/// Bases at the end that moves which are compared first. If they have too many mismatches, no gap of that length helps.
+const FAR_BASES: u64 = 32
+
+/// Errors of a mate up to which no gap is looked for, and the longest gap.
+const ERRORS_WITHOUT_GAP: u64 = 3
+const LONGEST_GAP: u64 = 8
+
+/// More errors than two places can differ by.
+const NO_RIVAL: u64 = 99
+
+/// Fewest and second-fewest errors over the places of one read or pair, and how many places have them.
+@derive(Copy)
+struct Tally { best: u64, best_count: u64, second: u64, second_count: u64 }
+
+/// A tally without places; `worst` is more errors than any can have.
+fn Tally.start(worst: u64) -> Tally { Tally { best: worst, best_count: 0, second: worst, second_count: 0 } }
+
+/// Counts a place with `x` errors.
+@inline
+fn Tally.add(mut t: Tally, x: u64) {
+	if x < t.best {
+		t.second = t.best
+		t.second_count = t.best_count
+		t.best = x
+		t.best_count = 1
+	} else if x == t.best { t.best_count += 1 } else if x == t.second { t.second_count += 1 } else if x < t.second {
+		t.second = x
+		t.second_count = 1
+	}
+}
+
+/// By how many errors the second-best place is worse, `NO_RIVAL` if there is none.
+@inline
+fn Tally.margin(t: Tally) -> u64 { if t.second_count == 0 { NO_RIVAL } else { t.second - t.best } }
+
+/// Whether `len` bases from `start` on lie inside one sequence.
+@inline
+@overflow(wrap)
+fn inside(lay: Layout, start: u64, len: u64) -> bool {
+	let page = start / PAD
+	if page >= lay.page.len() { return false }
+	let s = lay.page[page]
+	if s == NO_SEQ { return false }
+	let from = lay.starts[s.to_u64()]
+	start >= from && start - from + len <= lay.lens[s.to_u64()]
+}
+
+/// Where the index keeps the word of the reference that holds base `at`.
+@inline(always)
+@overflow(wrap)
+fn reference_word(ix: Index, at: u64) -> u64 { ix.bases + ((at >> 6) << 4) }
+
+/// Loads all of the addresses, so that the cache misses overlap and later reads of them are quick.
+@inline
+@overflow(wrap)
+fn prefetch(d: [u8], addresses: [u64]) {
+	let sum: u64 = 0
+	for at in addresses { sum = sum ^ std.bytes.load_u64_le(d, at) }
+	let _loaded = std.u64.black_box(sum)
+}
+
+/// Whether the reference may have an ambiguous base from `start` to `last`, by a table with a bit per 2^20 bases.
+@inline(always)
+@overflow(wrap)
+fn maybe_ambiguous(ix: Index, start: u64, last: u64) -> bool {
+	let first_bit = ix.murky[(start >> 26) & 63] >> ((start >> 20) & 63).to_u32()
+	let last_bit = ix.murky[(last >> 26) & 63] >> ((last >> 20) & 63).to_u32()
+	((first_bit | last_bit) & 1) != 0
+}
+
+/// Whether any of the stretches of 256 bases from `start` to `last` has an ambiguous one.
+fn has_ambiguous(d: [u8], ix: Index, start: u64, last: u64) -> bool {
+	let any = false
+	for q in (start >> 8)..(last >> 8) + 1 { any = any || ((d[ix.coarse + (q >> 3)] >> (q & 7).to_u8()) & 1) == 1 }
+	any
+}
+
+/// Which of the `len` <= 256 bases of `read` from `skip` on differ from the reference at `start`, a bit for each.
+/// Ambiguous bases of the read differ from nothing.
+@inline
+@overflow(wrap)
+fn differing(d: [u8], ix: Index, read: ReadPlanes, skip: u64, start: u64, len: u64) -> [u64; 4] {
+	let last = start + len - 1
+	if maybe_ambiguous(ix, start, last) && has_ambiguous(d, ix, start, last) {
+		return differing_ambiguous(d, ix, read, skip, start, len)
+	}
+	let m: [u64; 4] = [0; 4]
+	let up = start & 63
+	let down = 63 - up
+	let base = reference_word(ix, start)
+	let a0 = std.bytes.load_u64_le(d, base)
+	let b0 = std.bytes.load_u64_le(d, base + 8)
+	let words = (len + 63) >> 6
+	for i in 0..words {
+		if i >= 4 { break }
+		let a1 = std.bytes.load_u64_le(d, base + 16 * i + 16)
+		let b1 = std.bytes.load_u64_le(d, base + 16 * i + 24)
+		let a = (a0 >> up) | ((a1 << 1) << down)
+		let b = (b0 >> up) | ((b1 << 1) << down)
+		if skip == 0 { m[i] = ((read.a[i] ^ a) | (read.b[i] ^ b)) & ~read.n[i] } else {
+			let q = skip + 64 * i
+			m[i] = ((bits_at(read.a, q) ^ a) | (bits_at(read.b, q) ^ b)) & ~bits_at(read.n, q)
+		}
+		a0 = a1
+		b0 = b1
+	}
+	let rest = len & 63
+	if rest != 0 { m[(words - 1) & 3] = m[(words - 1) & 3] & ((1u64 << rest.to_u32()) - 1) }
+	m
+}
+
+/// Like `differing`, where the reference has ambiguous bases nearby. Those differ from every known base of the read.
+@overflow(wrap)
+fn differing_ambiguous(d: [u8], ix: Index, read: ReadPlanes, skip: u64, start: u64, len: u64) -> [u64; 4] {
+	let m: [u64; 4] = [0; 4]
+	let up = start & 63
+	let at: u64 = 0
+	while at < len {
+		let (a, b) = reference_bits(d, ix, start + at)
+		let unknown = ix.unknown + (((start + at) >> 6) << 3)
+		let n = (std.bytes.load_u64_le(d, unknown) >> up) | ((std.bytes.load_u64_le(d, unknown + 8) << 1) << (63 - up))
+		let x = ((bits_at(read.a, skip + at) ^ a) | (bits_at(read.b, skip + at) ^ b) | n) & ~bits_at(read.n, skip + at)
+		m[(at >> 6) & 3] = if len - at < 64 { x & ((1u64 << (len - at)) - 1) } else { x }
+		at += 64
+	}
+	m
+}
+
+@inline(always)
+fn count_bits(m: [u64; 4]) -> u64 { m[0].popcount() + m[1].popcount() + m[2].popcount() + m[3].popcount() }
+
+/// Set bits of `m` from bit `from` on.
+@inline
+@overflow(wrap)
+fn count_bits_from(m: [u64; 4], from: u64) -> u64 {
+	let w = from >> 6
+	let n: u64 = 0
+	for i in 0..4u64 {
+		if i > w { n += m[i].popcount() } else if i == w { n += (m[i] >> (from & 63)).popcount() }
+	}
+	n
+}
+
+/// Ambiguous bases of a read that count as an error.
+const UNKNOWN_PER_ERROR: u64 = 4
+
+/// Errors that leaving out the 3' end of a mate counts as, the bases left out that count as one more, and the fewest bases to stay.
+const CLIP_ERRORS: u64 = 2
+const CLIPPED_PER_ERROR: u64 = 16
+const SHORTEST_KEPT: u64 = 40
+
+/// Errors of a mate of `len` bases with the mismatches `m` if its 3' end may be left out, which does not change its fragment. The
+/// 5' end is the last of the bits if `reverse`. At least half of the mate stays.
+@inline
+@overflow(wrap)
+fn errors_with_clip(m: [u64; 4], len: u64, reverse: bool) -> u64 {
+	let best = count_bits(m)
+	let n: u64 = 0
+	let found = outer_bits(m, reverse, mut n)
+	for i in 0..n {
+		let kept = if reverse { len - 1 - found[i] } else { found[i] }
+		if kept < SHORTEST_KEPT || 2 * kept < len { continue }
+		best = std.num.min(best, i + CLIP_ERRORS + (len - kept) / CLIPPED_PER_ERROR)
+	}
+	best
+}
+
+/// The first `GAP_PLACES` set bits of `m`, or with `from_end` the last ones, and their number in `n`.
+@inline
+@overflow(wrap)
+fn outer_bits(m: [u64; 4], from_end: bool, mut n: u64) -> [u64; 6] {
+	let found: [u64; 6] = [0; 6]
+	n = 0
+	for q in 0..4u64 {
+		let i = if from_end { 3 - q } else { q }
+		let b = m[i]
+		while b != 0 && n < GAP_PLACES {
+			let z = if from_end { 63 - b.leading_zeros() } else { b.trailing_zeros() }
+			found[n] = 64 * i + z
+			n += 1
+			b = b & ~(1u64 << z)
+		}
+	}
+	found
+}
+
+/// The planes of 64 bases of the reference from `at` on.
+@inline(always)
+@overflow(wrap)
+fn reference_bits(d: [u8], ix: Index, at: u64) -> (u64, u64) {
+	let base = reference_word(ix, at)
+	let up = at & 63
+	let a = (std.bytes.load_u64_le(d, base) >> up) | ((std.bytes.load_u64_le(d, base + 16) << 1) << (63 - up))
+	let b = (std.bytes.load_u64_le(d, base + 8) >> up) | ((std.bytes.load_u64_le(d, base + 24) << 1) << (63 - up))
+	(a, b)
+}
+
+/// Fewest errors of a read's `len` bases from `skip` on at `start` of the reference with at most one gap, of up to
+/// `LONGEST_GAP` bases; `m` holds the mismatches without a gap. With `keep_first` the first base stays in place, else the
+/// last one, and the bases beyond the gap move: `to` is where the read would begin if it all moved with them, or
+/// `start` if no gap helps.
+///
+/// Only gaps right before a mismatch, seen from the end that stays, are tried. The errors are then the mismatches
+/// before the gap, its length, and the mismatches of the part that moves, without the bases that an insertion adds. More errors
+/// than `most` count as one more.
+@overflow(wrap)
+fn errors_with_gap(
+	d: [u8], ix: Index, read: ReadPlanes, skip: u64, start: u64, len: u64, keep_first: bool, m: [u64; 4], most: u64,
+	mut to: u64,
+) -> u64 {
+	let best = std.num.min(count_bits(m), most + 1)
+	to = start
+	let n: u64 = 0
+	let cuts = outer_bits(m, !keep_first, mut n)
+	if n == 0 { return best }
+	let far = if keep_first { len - std.num.min(len, FAR_BASES) } else { 0 }
+	let sure = if keep_first { cuts[n - 1] + LONGEST_GAP <= far } else { cuts[n - 1] + 1 >= FAR_BASES + LONGEST_GAP }
+	let (a, b, known) = (bits_at(read.a, skip + far), bits_at(read.b, skip + far), ~bits_at(read.n, skip + far))
+	let (near_a, near_b) = reference_bits(d, ix, start + far - LONGEST_GAP)
+	for gap in 1..LONGEST_GAP + 1 {
+		if gap >= best { break }
+		for side in 0..2u64 {
+			let moved = if side == 0 { start + gap } else { start - gap }
+			if sure {
+				let up = if side == 0 { LONGEST_GAP + gap } else { LONGEST_GAP - gap }
+				let bits = (((near_a >> up) ^ a) | ((near_b >> up) ^ b)) & known & ((1u64 << FAR_BASES.to_u32()) - 1)
+				if gap + bits.popcount() >= best { continue }
+			}
+			let y = differing(d, ix, read, skip, moved, len)
+			let all = count_bits(y)
+			let inserted = if (side == 1) == keep_first { gap } else { 0 }
+			for before in 0..n {
+				let cut = cuts[before]
+				let beyond = if keep_first { count_bits_from(y, cut + inserted) } else {
+					if cut + 1 > inserted { all - count_bits_from(y, cut + 1 - inserted) } else { 0 }
+				}
+				let errors = before + gap + beyond
+				if errors < best { best = errors; to = moved }
+			}
+		}
+	}
+	best
+}
+
+/// Fewest errors with one gap of a mate whose outer end, the first base if `left` and else the last, is at a fragment's
+/// end. That end stays in place, unless `len` is the whole mate and it is better to move it, as when the mate's place
+/// comes from a seed beyond the gap: `to` is then where the mate begins with that end, and else `start`. `gap` is its length.
+/// More errors than `most` count as one more.
+@inline
+@overflow(wrap)
+fn errors_with_outer_gap(
+	d: [u8], ix: Index, read: ReadPlanes, skip: u64, start: u64, len: u64, left: bool, bits: [u64; 4], most: u64,
+	mut to: u64, mut gap: u64,
+) -> u64 {
+	let errors = errors_with_gap(d, ix, read, skip, start, len, left, bits, most, mut to)
+	gap = std.num.max(to, start) - std.num.min(to, start)
+	to = start
+	if errors <= ERRORS_WITHOUT_GAP { return errors }
+	let moved: u64 = 0
+	let other = errors_with_gap(d, ix, read, skip, start, len, !left, bits, most, mut moved)
+	if other >= errors { return errors }
+	to = moved
+	gap = std.num.max(to, start) - std.num.min(to, start)
+	other
+}
+
+/// Bases at the outer end of a mate where two mismatches can mean a gap, and those that are compared again for it.
+const END_BASES: u64 = 12
+const END_WINDOW: u64 = 32
+
+/// Where a mate that lies at `start` without a gap begins if a gap near its outer end, the first base if `left` and else the last,
+/// explains the mismatches there with fewer errors: the bases beyond the gap move, and the cut with them. Else `start`.
+@overflow(wrap)
+fn moved_by_end_gap(d: [u8], ix: Index, read: ReadPlanes, start: u64, left: bool) -> u64 {
+	if read.len < END_WINDOW { return start }
+	let skip = if left { 0 } else { read.len - END_WINDOW }
+	let bits = differing(d, ix, read, skip, start + skip, END_WINDOW)
+	let outer = if left { bits[0] << (64 - END_BASES).to_u32() } else { bits[0] >> (END_WINDOW - END_BASES).to_u32() }
+	if outer.popcount() < 2 { return start }
+	let to: u64 = 0
+	let _errors = errors_with_gap(d, ix, read, skip, start + skip, END_WINDOW, !left, bits, END_WINDOW, mut to)
+	to - skip
+}
+
+/// The errors of a mate with the mismatches `m`, whose 3' end may be left out if they are many.
+@inline
+fn direct_errors(m: [u64; 4], len: u64, reverse: bool) -> u64 {
+	let errors = count_bits(m)
+	if errors > ERRORS_WITHOUT_GAP { errors_with_clip(m, len, reverse) } else { errors }
+}
+
+/// The errors that the ambiguous bases of a read count as.
+@inline
+fn ReadPlanes.unknown_errors(x: ReadPlanes) -> u64 { count_bits(x.n) / UNKNOWN_PER_ERROR }

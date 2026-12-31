@@ -1,0 +1,155 @@
+/// Tests of the planes of reads.
+namespace bloodmap
+
+/// `len` letters drawn from `letters`.
+fn reads_letters(mut r: std.rand.Rng, len: u64, letters: str) -> Vec<u8> {
+	let from = std.bytes.of_str(letters)
+	let out: Vec<u8> = []
+	for _i in 0..len { out.push(from[r.below(from.len())]) }
+	out
+}
+
+/// The planes of a text, which is given room for vectors first.
+fn reads_planes(text: [u8]) -> ReadPlanes {
+	let d = text.to_vec()
+	for i in 0..32u64 { d.push(if i % 2 == 0 { 'N' } else { 'T' }) }
+	text_planes(d, 0, text.len())
+}
+
+/// The planes as letters again, up to the last bit that they have room for.
+fn reads_spell(x: ReadPlanes) -> str {
+	let out: Vec<u8> = []
+	for i in 0..256u64 {
+		let (w, s) = (i / 64, i % 64)
+		let k = ((x.a[w] >> s) & 1) + 2 * ((x.b[w] >> s) & 1) + 4 * ((x.n[w] >> s) & 1)
+		if i < x.len { out.push(std.bytes.of_str("ACGTN???")[k]) } else if k != 0 { out.push('!') }
+	}
+	text_of(out)
+}
+
+test "letters of either case have the codes of their bases, and all else is ambiguous" {
+	for c in 0..256u64 {
+		let d = Vec.filled<u8>(40, 'A')
+		for at in [3u64, 34] { d[at] = c.to_u8() }
+		let (low, high, ok) = letter_bits(d, 3)
+		let code = match c.to_u8() { 'A' | 'a' => 0u64, 'C' | 'c' => 1u64, 'G' | 'g' => 2u64, 'T' | 't' => 3u64, _ => 4u64 }
+		for bit in [0u64, 31] {
+			assert (ok >> bit) & 1 == (if code < 4 { 1 } else { 0 })
+			if code < 4 { assert ((low >> bit) & 1) + 2 * ((high >> bit) & 1) == code }
+		}
+		assert (ok >> 1) & 0x3FFFFFFF == 0x3FFFFFFF
+		assert (low >> 1) & 0x3FFFFFFF == 0 && (high >> 1) & 0x3FFFFFFF == 0
+		assert low >> 32 == 0 && high >> 32 == 0 && ok >> 32 == 0
+	}
+}
+
+test "planes hold the letters of a text and nothing behind them" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for len in [0u64, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 192, 193, 255, 256] {
+		let text = reads_letters(mut r, len, "ACGTN")
+		let x = reads_planes(text)
+		assert x.len == len
+		assert reads_spell(x) == text_of(text)
+	}
+}
+
+test "planes can begin anywhere in a text" {
+	let d = std.bytes.of_str("NNNGATTACA")
+	d.resize_u8(60, 'C')
+	assert reads_spell(text_planes(d, 3, 7)) == "GATTACA"
+}
+
+test "64 bits of a plane from any bit on, with zeros behind the plane" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	let p: [u64; 4] = [r.next(), r.next(), r.next(), r.next()]
+	for at in 0..320u64 {
+		let want: u64 = 0
+		for i in 0..64u64 { if at + i < 256 { want = want | (((p[(at + i) / 64] >> ((at + i) % 64)) & 1) << i) } }
+		assert bits_at(p, at) == want
+	}
+}
+
+test "widening puts a zero above each of the low 32 bits" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	let v = r.next()
+	let want: u64 = 0
+	for i in 0..32u64 { want = want | (((v >> i) & 1) << (2 * i)) }
+	assert widen(v) == want
+	assert widen(NONE) == ONES
+}
+
+test "a reverse complement keeps ambiguous bases" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for len in [0u64, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256] {
+		let text = reads_letters(mut r, len, "ACGTN")
+		let want: Vec<u8> = []
+		for i in 0..len {
+			want.push(match text[len - 1 - i] { 'A' => 'T', 'C' => 'G', 'G' => 'C', 'T' => 'A', _ => 'N' })
+		}
+		let x = reads_planes(text).flip()
+		assert x.len == len
+		assert reads_spell(x) == text_of(want)
+	}
+}
+
+/// What is left of a read of `before` bases that are not G and then `tail`, of which only the length can change.
+fn reads_cut(before: u64, tail: str) -> u64 {
+	let r = std.rand.seeded(before)
+	let text = reads_letters(mut r, before, "ACT")
+	text.push_bytes(std.bytes.of_str(tail))
+	let x = reads_planes(text)
+	x.cut_g_tail()
+	assert reads_spell(x) == text_of(text.view_of()[0..x.len])
+	x.len
+}
+
+test "eight G at the end of a read are cut, seven are not" {
+	for before in [0u64, 1, 23, 24, 55, 56, 57, 63, 64, 65, 120, 128, 184, 192, 247] {
+		assert reads_cut(before, "GGGGGGGG") == before
+		assert reads_cut(before, "GGGGGGG") == before + 7
+	}
+}
+
+test "a long tail of G is cut whole" {
+	for before in [0u64, 1, 40, 64, 100] {
+		for n in [9u64, 63, 64, 65, 71, 72, 127, 128, 129, 135, 150] {
+			assert reads_cut(before, text_of(Vec.filled<u8>(n, 'G'))) == before
+		}
+	}
+	assert reads_cut(0, text_of(Vec.filled<u8>(256, 'G'))) == 0
+}
+
+test "a tail of G may have single other bases between its runs, and one behind the last with or without a G" {
+	assert reads_cut(30, "GGGGGGGGTGGGGGGGGG") == 30
+	assert reads_cut(30, "GGGGGGGGA") == 30
+	assert reads_cut(30, "GGGGGGGGAG") == 30
+	assert reads_cut(30, "GGGGGGGGAGG") == 41
+	assert reads_cut(30, "GGGGGGGGAA") == 40
+	assert reads_cut(30, "GGGGGGGGAAGGGGGGGG") == 40
+	assert reads_cut(30, "GGGGGGGTGGGGGGGG") == 38
+	assert reads_cut(30, "GGGGGGGGN") == 30
+}
+
+test "a read without a tail of G stays as it is" {
+	assert reads_cut(0, "") == 0
+	assert reads_cut(0, "GGGGGGG") == 7
+	assert reads_cut(100, "") == 100
+	assert reads_cut(0, "GGGGGGGGGGGGCCCC") == 16
+}
+
+test "the span without an ambiguous base is the next one, or else the nearest before" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for _i in 0..400u64 {
+		let len = 32 + r.below(225)
+		let n: [u64; 4] = [0; 4]
+		for _k in 0..r.below(2 + len / 24) { let at = r.below(len); n[at / 64] = n[at / 64] | (1u64 << (at % 64)) }
+		let off = r.below(len - 31)
+		let want = NONE
+		for at in 0..len - 31 {
+			let clear = true
+			for i in at..at + 32 { if (n[i / 64] >> (i % 64)) & 1 == 1 { clear = false } }
+			if clear && (at <= off || want == NONE || want < off) { want = at }
+		}
+		assert clear_span(n, len, off) == want
+	}
+}

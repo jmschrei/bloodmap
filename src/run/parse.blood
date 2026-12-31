@@ -1,0 +1,229 @@
+/// From records to mappers: which parts of the reads to use, their barcodes, and the pairs that wait to be mapped.
+namespace bloodmap
+
+/// Pairs or reads mapped together, so that the memory they need is fetched together.
+const PAIRS_PER_BATCH: u64 = 256
+
+/// Which parts of the records to use and which records to skip.
+struct Gate {
+	/// The parts of the reads and barcodes to use, and whether those are whole lines.
+	span1: Piece, span2: Piece, span_bc: Piece, plain1: bool, plain2: bool, plain_bc: bool,
+	/// Whether there are second reads, which stream holds the barcodes, NONE when there are none, and their length.
+	paired: bool, cells: u64, bc_len: u64,
+	/// The known barcodes, if there is a list, in pieces, and how many errors to correct in each.
+	listed: bool, lists: Vec<Whitelist>, errors: u64,
+	/// How the ends of fragments are moved. All that follows uses the moved ends.
+	shift: Shift,
+	/// Whether the names of the reads of a pair have to agree.
+	check_names: bool,
+	/// The adapter to cut from single reads.
+	tail: AdapterPattern,
+}
+
+/// Hands over a read or pair that was mapped to `len` bases from `start` on.
+@inline(always)
+@overflow(wrap)
+fn Worker.take(mut k: Worker, lay: Layout, g: Gate, start: u64, len: u64, quality: u64, forward: bool, code: u64) {
+	k.stats.mapped += g.mates()
+	if quality > 0 { k.stats.unique += g.mates() }
+	let (from, left) = g.shift.move_ends(lay, lay.page[start / PAD].to_u64(), start, len, !g.paired, forward)
+	if left == 0 { k.stats.moved_out += 1; return }
+	k.out.push(pack_record(from, left, quality, forward))
+	if g.cells != NONE { k.out_bc.push(code) }
+}
+
+/// Maps the reads and pairs that wait.
+@overflow(wrap)
+fn Worker.settle(mut k: Worker, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, g: Gate) {
+	if g.paired {
+		k.paired.map(d, ix, r, lay, logs)
+		for i in 0..k.paired.pairs.len() {
+			let p = k.paired.pairs[i].now
+			if p.by == PlacedBy.Nothing { continue }
+			k.take(lay, g, p.at.start, p.at.len, p.quality, p.at.forward, k.paired.codes[i])
+		}
+		k.paired.pairs.clear()
+		k.paired.codes.clear()
+	} else {
+		k.single.map(d, ix, r, lay, logs)
+		for i in 0..k.single.reads.len() {
+			if !k.single.reads[i].is_placed { continue }
+			let (forward, len, q) = (k.single.reads[i].forward, k.single.reads[i].whole, k.single.reads[i].quality)
+			let start = k.single.reads[i].start - (if forward { 0 } else { len - k.single.reads[i].read.len })
+			if !inside(lay, start, len) { continue }
+			k.take(lay, g, start, len, q, forward, k.single.reads[i].code)
+		}
+		k.single.reads.clear()
+	}
+}
+
+/// Puts the part of a record to use in place of the whole: its bases in `part`, with room for a vector behind them.
+fn cut_record(span: Piece, t: [u8], mut x: Record, mut part: Vec<u8>) {
+	span.cut(t, x.seq, x.len, true, mut part)
+	x.seq = 0
+	x.len = part.len()
+	part.resize_u8(x.len + 32, 0)
+}
+
+/// A record's barcode; false when it is to be skipped, as one that is not known or, without a list, one that is short, has an N or is
+/// of one base alone.
+@overflow(wrap)
+fn Worker.barcode(mut k: Worker, t: [u8], z0: Record, g: Gate, mut part: Vec<u8>, mut qual: Vec<u8>, mut code: u64) -> bool {
+	let z = z0
+	if !g.plain_bc {
+		g.span_bc.cut(t, z.qual, z.len, false, mut qual)
+		cut_record(g.span_bc, t, mut z, mut part)
+		z.qual = part.len()
+		part.push_bytes(qual)
+	}
+	let d = if g.plain_bc { t } else { part.view_of() }
+	code = barcode_code(d, z.seq, z.len, g.bc_len)
+	if g.listed {
+		match correct_pieces(g.lists, mut code, d, z.seq, std.num.min(z.len, g.bc_len), g.bc_len, z.qual, g.errors) {
+			.Listed => { k.listed += 1 }
+			.Corrected => { k.corrected += 1 }
+			.Unknown => {
+				k.unlisted += 1
+				return false
+			}
+		}
+		return true
+	}
+	let used = (1u64 << g.bc_len) - 1
+	if z.len < g.bc_len || (letter_bits(d, z.seq).2 & used) != used || one_base(code, g.bc_len) {
+		k.unlisted += 1
+		return false
+	}
+	true
+}
+
+/// The code of the next barcode, and in `known` whether its reads are to be used. Without barcodes the code
+/// is 0. `name` is the mark of the read's name, which has to be that of the barcode too. `number` is that of the record, for a
+/// message; `part` and `qual` are buffers.
+@inline(always)
+@overflow(wrap)
+fn Worker.next_code(
+	mut k: Worker, streams: [Stream], mut c: Cursor, g: Gate, number: u64, name: u64, mut part: Vec<u8>, mut qual: Vec<u8>,
+	mut known: bool,
+) -> u64 {
+	let code: u64 = 0
+	known = true
+	if g.cells != NONE {
+		let mark = name
+		if streams[g.cells].packs {
+			mark = streams[g.cells].packed[c.seg].mark(c.at)
+			code = streams[g.cells].packed[c.seg].code(c.at, g.bc_len)
+			known = streams[g.cells].packed[c.seg].known_code(c.at, g.bc_len) && !one_base(code, g.bc_len)
+			if !known { k.unlisted += 1 }
+			step_packed(streams[g.cells].packed, mut c)
+		} else {
+			let seg = c.seg
+			let z = next_record(streams[g.cells].segs, mut c)
+			if !z.good { k.problem = malformed(number) }
+			if z.good && g.check_names { mark = mark_of_name(streams[g.cells].segs[seg].text, z) }
+			known = z.good && k.barcode(streams[g.cells].segs[seg].text, z, g, mut part, mut qual, mut code)
+		}
+		if g.check_names && mark != name && k.problem.len() == 0 { k.problem = names_differ(number, "", "", "-1 and -b") }
+	}
+	code
+}
+
+/// The mark of a record's name.
+@inline(always)
+fn mark_of_name(t: [u8], x: Record) -> u64 { name_mark(t, x.name, x.name + name_length(t, x.name, x.name_end)) }
+
+fn malformed(number: u64) -> str { "malformed record near number $number" }
+
+/// Where record `number` of a stream is.
+fn Stream.cursor(s: Stream, number: u64) -> Cursor { if s.packs { s.find_packed(number) } else { s.find(number) } }
+
+/// Parses the records `[from, to)` and maps them. Reads that are too short are left out.
+@overflow(wrap)
+fn Worker.map_text(
+	mut k: Worker, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, streams: [Stream], from: u64, to: u64, g: Gate
+) {
+	if from >= to { return }
+	let least = std.num.max(r.min_len, SEED_K)
+	let none = Cursor { seg: 0, at: 0 }
+	let c1 = streams[0].find(from)
+	let c2 = if g.paired { streams[1].find(from) } else { none }
+	let c3 = if g.cells != NONE { streams[g.cells].cursor(from) } else { none }
+	let part1: Vec<u8> = []
+	let part2: Vec<u8> = []
+	let part3: Vec<u8> = []
+	let qual3: Vec<u8> = []
+	let waiting: u64 = 0
+	for i in from..to {
+		let s1 = c1.seg
+		let x = next_record(streams[0].segs, mut c1)
+		let s2 = c2.seg
+		let y = if g.paired { next_record(streams[1].segs, mut c2) } else { Record.none(true) }
+		if !x.good || !y.good || x.len > LONGEST_READ || y.len > LONGEST_READ {
+			k.problem = malformed(i + 1)
+			return
+		}
+		let known = true
+		let mark: u64 = 0
+		if g.check_names {
+			mark = mark_of_name(streams[0].segs[s1].text, x)
+			if g.paired && mark != mark_of_name(streams[1].segs[s2].text, y) {
+				let (a, b) = (name_of(streams[0].segs[s1].text, x), name_of(streams[1].segs[s2].text, y))
+				k.problem = names_differ(i + 1, text_of(a), text_of(b), "-1 and -2")
+				return
+			}
+		}
+		let code = k.next_code(streams, mut c3, g, i + 1, mark, mut part3, mut qual3, mut known)
+		if k.problem.len() > 0 { return }
+		if !known { continue }
+		if !g.plain1 { cut_record(g.span1, streams[0].segs[s1].text, mut x, mut part1) }
+		if g.paired && !g.plain2 { cut_record(g.span2, streams[1].segs[s2].text, mut y, mut part2) }
+		let v1 = if g.plain1 { streams[0].segs[s1].text.view_of() } else { part1.view_of() }
+		if g.tail.on { x.len = g.tail.cut(v1, x.seq, x.len) }
+		if x.len < least || (g.paired && y.len < least) { continue }
+		let v2 = if g.plain2 { streams[if g.paired { 1 } else { 0 }].segs[s2].text.view_of() } else { part2.view_of() }
+		let whole1 = text_planes(v1, x.seq, std.num.min(x.len, KEPT_BASES))
+		if g.paired { k.paired.push(whole1, text_planes(v2, y.seq, std.num.min(y.len, KEPT_BASES)), code) }
+		else { k.single.push(whole1, x.len, code) }
+		waiting += 1
+		if waiting == PAIRS_PER_BATCH { k.settle(d, ix, r, lay, logs, g); waiting = 0 }
+	}
+	k.settle(d, ix, r, lay, logs, g)
+}
+
+/// Maps the records `[from, to)` of packed reads. Those that are too short are left out, as in `map_text`.
+@overflow(wrap)
+fn Worker.map_packed(
+	mut k: Worker, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, streams: [Stream], from: u64, to: u64, g: Gate
+) {
+	if from >= to { return }
+	let least = std.num.max(r.min_len, SEED_K)
+	let mate: u64 = if g.paired { 1 } else { 0 }
+	let c1 = streams[0].find_packed(from)
+	let c2 = streams[mate].find_packed(from)
+	let c3 = if g.cells != NONE { streams[g.cells].cursor(from) } else { Cursor { seg: 0, at: 0 } }
+	let part: Vec<u8> = []
+	let qual: Vec<u8> = []
+	let waiting: u64 = 0
+	for i in from..to {
+		let known = true
+		let mark = streams[0].packed[c1.seg].mark(c1.at)
+		if g.check_names && mark != streams[mate].packed[c2.seg].mark(c2.at) {
+			k.problem = names_differ(i + 1, "", "", "-1 and -2")
+			return
+		}
+		let code = k.next_code(streams, mut c3, g, i + 1, mark, mut part, mut qual, mut known)
+		if k.problem.len() > 0 { return }
+		let len1 = streams[0].packed[c1.seg].length(c1.at)
+		let len2 = streams[mate].packed[c2.seg].length(c2.at)
+		if known && len1 >= least && len2 >= least {
+			if g.paired {
+				k.paired.push(streams[0].packed[c1.seg].read(c1.at), streams[1].packed[c2.seg].read(c2.at), code)
+			} else { k.single.push(streams[0].packed[c1.seg].read(c1.at), len1, code) }
+			waiting += 1
+			if waiting == PAIRS_PER_BATCH { k.settle(d, ix, r, lay, logs, g); waiting = 0 }
+		}
+		step_packed(streams[0].packed, mut c1)
+		step_packed(streams[mate].packed, mut c2)
+	}
+	k.settle(d, ix, r, lay, logs, g)
+}

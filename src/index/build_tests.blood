@@ -1,0 +1,370 @@
+/// Tests of building an index.
+namespace bloodmap
+
+/// Random codes, a few of them ambiguous.
+fn files_bases(mut r: std.Tape, n: u64) -> Vec<u8> {
+	let out: Vec<u8> = []
+	for _i in 0..n { out.push(if r.pick(300) == 0 { 4 } else { r.pick(4).to_u8() }) }
+	out
+}
+
+/// Entries with the given keys, in this order, on places that count up.
+fn files_keys(keys: [u64]) -> Vec<Entry> {
+	let out: Vec<Entry> = []
+	for i in 0..keys.len() { out.push(Entry { key: keys[i], hit: i }) }
+	out
+}
+
+test "entries are in the order of their keys, then of their places" {
+	let (a, b, c) = (Entry { key: 1, hit: 9 }, Entry { key: 2, hit: 3 }, Entry { key: 2, hit: 4 })
+	assert a < b && b < c && a < c && !(c < b) && !(b < b)
+	assert b.cmp(b) == Ordering.Equal
+}
+
+test "each pass takes its share of the parts and counts all entries" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let (one, two): (Vec<Entry>, Vec<Entry>) = ([], [])
+	for i in 0..500u64 {
+		let x = Entry { key: (r.pick(1024) << 54) | r.pick(3), hit: r.pick(1000) }
+		if i % 3 == 0 { one.push(x) } else { two.push(x) }
+	}
+	let seen: u64 = 0
+	for pass in 0..PASSES {
+		let all: Vec<Scatter> = [Scatter.of(one, pass), Scatter.of([], pass), Scatter.of(two, pass)]
+		assert all[0].all == one.len() && all[1].all == 0 && all[2].all == two.len()
+		for part in 0..1024u64 {
+			let want: Vec<Entry> = []
+			for x in one { if x.key >> 54 == part && part / 256 == pass { want.push(x) } }
+			for x in two { if x.key >> 54 == part && part / 256 == pass { want.push(x) } }
+			want.sort_unstable()
+			assert entries_of(all, part) == want
+			seen += want.len()
+		}
+	}
+	assert seen == 500
+}
+
+test "the end of a run of equal keys" {
+	let es = files_keys([5, 5, 5, 7, 8, 8])
+	assert run_end(es, 0) == 3 && run_end(es, 1) == 3 && run_end(es, 3) == 4 && run_end(es, 4) == 6 && run_end(es, 5) == 6
+}
+
+test "one place is the value itself, several are a list, and too many only a number" {
+	let es: Vec<Entry> = []
+	for i in 0..300u64 { es.push(Entry { key: 1, hit: (i + 50) << 1 | (if i % 3 == 0 { 1 } else { 0 }) }) }
+	let occ: Vec<u32> = [9]
+	assert seed_value(mut occ, es, 3, 4) == (53, 1)
+	assert seed_value(mut occ, es, 4, 5) == (54, 0)
+	assert occ == [9]
+	assert seed_value(mut occ, es, 3, 6) == (1 | (3 << 22), 2)
+	assert occ == [9, 3, 1, 53, 54, 55]
+	assert seed_value(mut occ, es, 0, 33) == (6 | (33 << 22), 2)
+	assert occ.len() == 6 + 1 + 2 + 33
+	assert occ[6] == 33 && occ[7] == 0x49249249 && occ[8] == 0 && occ[9] == 50 && occ[41] == 82
+	let had = occ.len()
+	assert seed_value(mut occ, es, 0, 257) == (1023 << 22, 2)
+	assert occ.len() == had
+	assert seed_value(mut occ, es, 0, 256) == (had.to_u32() | (256 << 22), 2)
+	assert occ.len() == had + 1 + 8 + 256
+}
+
+test "bit planes of the bases and of the ambiguous ones" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let n = [64u64, 63, 1, 65, 128, 127, 200, 0][seed]
+	let codes = files_bases(mut r, 64)
+	codes.append_copy(files_bases(mut r, n))
+	if n > 0 { codes[64] = 4 }
+	let to = 64 + (n + 63) / 64 * 64
+	let planes = base_planes(codes, 64, to)
+	let unknown = unknown_bits(codes, 64, to)
+	assert planes.len() == (to - 64) / 4 && unknown.len() == (to - 64) / 8
+	for i in 0..to - 64 {
+		let c: u8 = if 64 + i < codes.len() { codes[64 + i] } else { 4 }
+		let at = i / 64 * 16 + i % 64 / 8
+		let bit = (i % 8).to_u8()
+		let code = ((planes[at] >> bit) & 1) | (((planes[at + 8] >> bit) & 1) << 1)
+		assert code == if c < 4 { c } else { 0 }
+		assert (unknown[i / 8] >> bit) & 1 == if c > 3 { 1 } else { 0 }
+	}
+}
+
+test "a coarse bit covers 256 bases, and each piece begins with a byte of its own" {
+	let one: Vec<u8> = Vec.filled<u8>(32 * 9, 0)
+	for at in [0u64, 32 * 3 + 31, 32 * 7 + 8, 32 * 8 + 16] { one[at] = 1 }
+	let two: Vec<u8> = Vec.filled<u8>(32, 0)
+	let three: Vec<u8> = Vec.filled<u8>(32 * 8, 0)
+	three[33] = 128
+	assert coarse_bits([one, two, three]) == [0b1000_1001, 1, 0, 2]
+	assert coarse_bits([]).len() == 0
+}
+
+test "numbers are stored with their lowest byte first" {
+	assert words([1, 258 << 48]) == [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1]
+	assert half_words([1, 258 << 16]) == [1, 0, 0, 0, 0, 0, 2, 1]
+}
+
+test "a genome is cut into chunks within its sequences" {
+	let g = Genome.new(0)
+	g.seqs = [
+		Seq { name: ['a'], start: 10, len: 2 * CHUNK }, Seq { name: ['b'], start: 3 * CHUNK, len: 1 },
+		Seq { name: ['c'], start: 5 * CHUNK, len: CHUNK + 1 },
+	]
+	let got = spans_of(g)
+	let want: Vec<(u64, u64, u64, u64)> = [
+		(10, 10 + 2 * CHUNK, 10, 10 + CHUNK), (10, 10 + 2 * CHUNK, 10 + CHUNK, 10 + 2 * CHUNK),
+		(3 * CHUNK, 3 * CHUNK + 1, 3 * CHUNK, 3 * CHUNK + 1),
+		(5 * CHUNK, 6 * CHUNK + 1, 5 * CHUNK, 6 * CHUNK), (5 * CHUNK, 6 * CHUNK + 1, 6 * CHUNK, 6 * CHUNK + 1),
+	]
+	assert got.len() == want.len()
+	for i in 0..got.len() { assert (got[i].from, got[i].to, got[i].lo, got[i].hi) == want[i] }
+}
+
+test "the table has a slot for each key of the first parts, and as many for the others" {
+	provide { std.tasks.PoolTasks } {
+		let part = 1u64 << 54
+		let one = Scatter.of(files_keys([5, 5, 6, 31 * part, 32 * part]), 0)
+		let two = Scatter.of(files_keys([5, 7, 31 * part + 1]), 0)
+		assert slots_needed([one, two], 2) == 5 * 32
+	}
+}
+
+test "the number of buckets is a multiple of 16 for each of 1024 parts, with room for 7.9 keys in each" {
+	assert buckets_needed(0) == 16384
+	assert buckets_needed(129433) == 16384
+	assert buckets_needed(129434) == 32768
+	assert buckets_needed(300000000) == 37978112
+}
+
+test "memory to build an index of hg38" {
+	assert memory_to_build(3100000000) / 100000000 == 49
+}
+
+/// Writes a genome as an index and gives its bytes and what was said.
+fn files_built(fasta: [u8], threads: u64) -> (Vec<u8>, str)
+	needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Env } fails { InputError, std.sys.IoError, std.os.Errno, std.Malformed }
+{
+	let t = std.r#test.TempDir.with_prefix("build")?
+	defer t.close_quiet()
+	let o = Options.new()
+	o.reference = t.join("ref.fa")?
+	o.output = t.join("ref.bloodmap")?
+	o.index = o.output.clone()
+	o.threads = threads
+	std.sys.Fs.write(o.reference, fasta.to_vec())?
+	provide { std.sys.Stdio.Capture } {
+		build_index(o)?
+		let d = std.sys.Fs.read(o.output)?
+		let said = std.sys.Stdio.Capture.stderr_text()?
+		std.sys.Stdio.Capture.clear_stderr()
+		check_index(o)?
+		assert std.sys.Stdio.Capture.stderr_text()? == "${o.index} is whole: an index with 2 sequences.\n"
+		(d, said)
+	}
+}
+
+test "an index holds the genome and finds all of its seeds" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let r = std.tape.fresh(3)
+		let codes: Vec<u8> = Vec.filled<u8>(PAD, 4)
+		let fasta: Vec<u8> = []
+		for name in ["one", "2"] {
+			fasta.push_bytes(">$name\n")
+			let s = files_bases(mut r, 24576)
+			for i in 0..3000u64 { s[10000 + i] = s[i] }
+			for c in s { fasta.push("ACGTN".byte(c.to_u64())) }
+			fasta.push('\n')
+			codes.append_copy(s)
+			codes.append_copy(Vec.filled<u8>(PAD, 4))
+		}
+		let (d, said) = files_built(fasta, 3)?
+		assert files_built(fasta, 1)?.0 == d
+		assert said.starts_with("Read 2 sequences with 49152 bases.\n") && said.contains("Built a table of ")
+		assert !said.contains("found no room") && said.contains("ref.bloodmap, an index of ${d.len() / 1000000} MB, in ")
+		assert d.len() % PAGE == 0
+		let ix = Index.read(d, "x")?
+		let total = (codes.len() + 255) / 256 * 256
+		assert ix.seqs == 2 && ix.total == total
+		let lay = Layout.read(d, ix)
+		assert lay.names == [std.bytes.of_str("one"), ['2']] && lay.starts == [65536, 155648] && lay.lens == [24576, 24576]
+		assert d[ix.bases..ix.bases + total / 4] == base_planes(codes, 0, total).view_of()
+		let unknown = unknown_bits(codes, 0, total)
+		assert d[ix.unknown..ix.unknown + total / 8] == unknown.view_of()
+		for at in ix.unknown + total / 8..ix.coarse { assert d[at] == if at < ix.unknown + total / 8 + READ_PAST { 255 } else { 0 } }
+		assert ix.unknown >= ix.bases + total / 4 + READ_PAST
+		assert d[ix.coarse..ix.coarse + (total + 2047) / 2048] == coarse_bits([unknown]).view_of()
+		let want: Vec<Entry> = []
+		for i in 0..2u64 { want.append_copy(files_seeds(codes, lay.starts[i], lay.starts[i] + lay.lens[i])) }
+		want.sort_unstable()
+		let (i, keys) = (0u64, 0u64)
+		while i < want.len() {
+			let j = run_end(want, i)
+			files_check_places(d, ix, want, i, j)
+			keys += 1
+			i = j
+		}
+		assert said.contains("Built a table of $keys seeds in ") && keys < want.len()
+	}
+}
+
+test "a reference without a seed" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let said = try { let _ = files_built(std.bytes.of_str(">a\nACGTACGTACGTACGTACGTACGTACGTACG\n"), 1)?; "" } catch {
+			InputError { message } => message
+			_ => ?
+		}
+		assert said == "the reference has no stretch of known bases that is long enough for a seed"
+	}
+}
+
+test "an index is written in whole pieces and its sections begin at pages" {
+	provide { std.sys.Host } {
+		let t = std.r#test.TempDir.with_prefix("writer")?
+		defer t.close_quiet()
+		let path = t.join("x")?
+		let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+		defer std.sys.Fs.close_quiet(move fd)
+		let s = IndexWriter {}
+		assert s.section(fd, HEADER, 1)? == 4096
+		s.put(fd, [7, 8])?
+		assert std.sys.Fs.read(path)?.len() == 0
+		assert s.section(fd, 0, 2)? == 8192
+		assert s.section(fd, 0, 3)? == 8192
+		let odd = IndexWriter { at: 8193 }
+		assert odd.section(fd, 0, 3)? == 12288
+		assert s.section(fd, s.at + READ_PAST, 4)? == 8256
+		assert s.section(fd, 0, 5)? == 12288
+		let big: Vec<u8> = []
+		for i in 0..2 * PIECE + 9 { big.push((i % 251).to_u8()) }
+		s.put(fd, big)?
+		assert std.sys.Fs.read(path)?.len() == 4194304
+		assert s.at == 12288 + big.len() && s.held.len() == 12297
+		s.put(fd, Vec.filled<u8>(PIECE - 12297, 6))?
+		assert s.held.len() == 0
+		s.put(fd, [9])?
+		s.flush(fd)?
+		assert s.held.len() == 0 && s.sections == [4096, 8192, 8192, 8256, 12288]
+		let want = Vec.filled<u8>(4096, 1)
+		want.push_bytes([7, 8])
+		want.push_bytes(Vec.filled<u8>(4094, 2))
+		want.push_bytes(Vec.filled<u8>(64, 4))
+		want.push_bytes(Vec.filled<u8>(12288 - 8256, 5))
+		want.push_bytes(big)
+		want.push_bytes(Vec.filled<u8>(3 * PIECE - want.len(), 6))
+		want.push(9)
+		assert std.sys.Fs.read(path)? == want
+	}
+}
+
+test "bases of more than one chunk are written as they would be at once" {
+	provide { std.sys.Host, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("bases")?
+		defer t.close_quiet()
+		let path = t.join("x")?
+		let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+		defer std.sys.Fs.close_quiet(move fd)
+		let total = 2 * CHUNK + 512
+		let codes: Vec<u8> = []
+		for i in 0..total - 100 { codes.push((i * i % 7 % 4).to_u8()) }
+		for at in [0u64, 300, CHUNK - 1, CHUNK, 2 * CHUNK - 1, 2 * CHUNK + 256] { codes[at] = 4 }
+		let s = IndexWriter {}
+		s.put_bases(fd, codes, total, 2)?
+		s.flush(fd)?
+		let d = std.sys.Fs.read(path)?
+		let (planes, unknown) = (s.sections[0], s.sections[1])
+		let mask = unknown_bits(codes, 0, total)
+		assert d.view_of()[planes..planes + total / 4] == base_planes(codes, 0, total).view_of()
+		assert d.view_of()[unknown..unknown + total / 8] == mask.view_of()
+		assert d.view_of()[s.sections[2]..d.len()] == coarse_bits([mask]).view_of()
+	}
+}
+
+test "keys without room are counted over all parts" {
+	provide { std.sys.Host, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("lost")?
+		defer t.close_quiet()
+		let fd = std.sys.Fs.open(t.join("x")?, std.sys.OpenHow.Truncate)?
+		defer std.sys.Fs.close_quiet(move fd)
+		let keys: Vec<u64> = []
+		for part in [3u64, 9] { for i in 0..163u64 { keys.push((part << 54) | (i << 8)) } }
+		let s = IndexWriter {}
+		let x = s.put_buckets(fd, [], [], [Scatter.of(files_keys(keys), 0)], GROUP << PART_BITS, 2)?
+		assert x.keys == 326 && x.lost == 6 && x.occ_len == 0 && x.occ.len() == 1024 && x.occ_base.len() == 1024
+		assert s.at == READ_PAST + (GROUP << PART_BITS) * BUCKET
+	}
+}
+
+test "each piece behind the header has a checksum" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("sums")?
+		defer t.close_quiet()
+		let path = t.join("x")?
+		let d: Vec<u8> = []
+		for i in 0..HEADER + 2 * PIECE + 100 { d.push((i * i % 253).to_u8()) }
+		std.sys.Fs.write(path, d.clone())?
+		let (one, two) = (HEADER + PIECE, HEADER + 2 * PIECE)
+		let a = std.hash.crc32(d.view_of()[HEADER..one])
+		let b = std.hash.crc32(d.view_of()[one..two])
+		assert sum_pieces(path, two, 2)? == [a, b]
+		assert sum_pieces(path, two + 50, 2)? == [a, b, std.hash.crc32(d.view_of()[two..two + 50])]
+		assert sum_pieces(path, two + 1, 2)?.len() == 3
+		assert sum_pieces(path, HEADER, 2)?.len() == 0
+		let said = try { let _ = sum_pieces(path, two + 101, 2)?; "" } catch { InputError { message } => message, _ => ? }
+		assert said == "cannot read $path"
+	}
+}
+
+test "damage behind the head is found, with its place" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("check")?
+		defer t.close_quiet()
+		let d = files_index(Vec.filled<u8>(PIECE, 0))
+		let ix = Index.read(d, "x")?
+		d.truncate(ix.sums)
+		let (one, two) = (std.hash.crc32(d.view_of()[HEADER..HEADER + PIECE]), std.hash.crc32(d.view_of()[HEADER + PIECE..ix.sums]))
+		d.push_bytes(half_words([one, two]))
+		d.put_u64_le(8 * 14, d.len())
+		files_seal(mut d)
+		let o = Options.new()
+		o.threads = 2
+		o.index = t.join("x")?
+		std.sys.Fs.write(o.index, d.clone())?
+		provide { std.sys.Stdio.Capture } {
+			check_index(o)?
+			assert std.sys.Stdio.Capture.stderr_text()? == "${o.index} is whole: an index with 3 sequences.\n"
+		}
+		for (at, from, to) in [(ix.bases, HEADER, HEADER + PIECE), (ix.buckets, HEADER + PIECE, ix.sums)] {
+			let hurt = d.clone()
+			hurt[at] = hurt[at] ^ 1
+			std.sys.Fs.write(o.index, hurt)?
+			let said = try { check_index(o)?; "" } catch { InputError { message } => message, _ => ? }
+			assert said == "${o.index} is damaged between bytes $from and $to; build it again or get another copy"
+		}
+	}
+}
+
+/// A genome of `names`, all with the bases of the first, but for `len` of each.
+fn files_named(names: [str], codes: [u8]) -> Genome {
+	let g = Genome.new(0)
+	for name in names {
+		g.seqs.push(Seq { name: std.bytes.of_str(name), start: g.codes.len(), len: codes.len() })
+		g.codes.push_bytes(codes)
+		g.codes.resize_u8(g.codes.len() + PAD, 4)
+	}
+	g
+}
+
+test "a chrX and a chrY that share a region are noticed" {
+	let state: u64 = 7
+	let codes: Vec<u8> = Vec.with_capacity<u8>(1001000)
+	for i in 0..1001000u64 { state = mix(state + i); codes.push((state & 3).to_u8()) }
+	assert has_both_pars(files_named(["chr1", "chrX", "chrY"], codes))
+	assert has_both_pars(files_named(["Y", "X"], codes))
+	assert !has_both_pars(files_named(["chr1", "chrX"], codes))
+	assert !has_both_pars(files_named(["chrX", "chrY"], codes[0..PAR_AT + PAR_PIECE - 1]))
+	let g = files_named(["chrX", "chrY"], codes)
+	g.codes[g.seqs[1].start + PAR_AT + 7] = 4
+	assert !has_both_pars(g)
+	let h = files_named(["chrX", "chrY"], codes)
+	h.codes[h.seqs[0].start + PAR_AT + 7] = h.codes[h.seqs[0].start + PAR_AT + 7] ^ 1
+	assert !has_both_pars(h)
+}

@@ -1,0 +1,342 @@
+/// The command line.
+namespace bloodmap
+
+/// Everything the command line can say.
+struct Options {
+	/// The command, one of `INDEX`, `MAP` and `PEAKS`; 0 if only help or the version is asked for.
+	command: u64 = 0,
+	check: bool = false, help: bool = false, version: bool = false,
+	/// The reference and the index.
+	reference: str = "", index: str = "",
+	/// Fragment files to use instead of reads, the name given to each, the names of all samples, and which of these each file belongs to.
+	/// Without samples the last two are empty.
+	fragments: Vec<str> = [], file_names: Vec<str> = [], samples: Vec<str> = [], sources: Vec<u64> = [],
+	/// The reads and barcodes, which parts of them to use, and files about barcodes.
+	reads1: Vec<str> = [], reads2: Vec<str> = [], cells: Vec<str> = [], single: bool = false,
+	/// Whether the fragments have barcodes.
+	barcoded: bool = false,
+	span1: Piece, span2: Piece, span_bc: Piece,
+	/// The kit that says where the barcodes are and how long they have to be; 0 bases without one.
+	kit: str = "", kit_len: u64 = 0,
+	whitelist: Vec<str> = [], translate: str = "", bc_errors: u64 = 1,
+	/// Whether to go on where a check fails.
+	force: bool = false,
+	/// How to map; no threads stand for the usual number.
+	threads: u64 = 0, errors: u64 = 8,
+	max_insert: u64 = 2000, quality: u64 = 30, min_len: u64 = 30,
+	shift: Shift = Shift {}, dedup: bool = true,
+	/// Adapter to cut from single reads: `auto`, its bases, or empty for none.
+	adapter: str = "auto",
+	/// The fragments, and a file with the order of the sequences; empty for none, as for the files below.
+	output: str = "", order: str = "",
+	/// A folder for all usual files; empty for none.
+	folder: str = "",
+	/// Files made from the cuts.
+	peaks: str = "", signal: str = "", bigwig: str = "", matrix: str = "", matrix_folder: str = "", gene_matrix: str = "",
+	tile_matrix: str = "", cell_signal: str = "", group_signal: str = "", group_peaks: str = "", group_counts: str = "",
+	qc: str = "", cell_qc: str = "", report: str = "",
+	/// Files that say where and in which cells to count.
+	given: str = "", exclude: str = "", tss: str = "", cell_groups: str = "",
+	/// The contents of `cell_groups`.
+	cell_list: CellList,
+	/// Names and BED files of kinds of regions, as name=file.
+	regions: Vec<(str, str)> = [],
+	/// Name of the mitochondrial sequence, `none`, or empty to look for its usual names.
+	mito: str = "",
+	/// Whether peaks have a line per summit and only those that replicates agree on are kept, and how many to write at most; 0 for all.
+	summits: bool = false, replicated: bool = false, peak_most: u64 = 0,
+	/// How peaks are called; a genome size of 0 stands for a share of the reference.
+	peak_p: f64 = 0.00001, peak_extend: u64 = 150, peak_gap: u64 = 100, genome_size: u64 = 0,
+	/// Bases of a stretch of --tile-matrix.
+	tile_size: u64 = 500,
+	stranded: bool = false, cell_least: u64 = 0, cell_rise: f64 = 0.0,
+	/// Names of the options that were given, in order, and what to tell the user about them.
+	asked: Vec<str> = [], notes: Vec<str> = [],
+}
+
+/// Whether peaks are called: for their own file, or because another output counts in them and none were given.
+fn Options.calling(o: Options) -> bool {
+	o.peaks.len() + o.group_peaks.len() > 0 || (o.given.len() == 0 && (o.counting() || o.scoring() || o.group_counts.len() > 0))
+}
+
+/// Whether the cuts per cell and peak are written.
+fn Options.counting(o: Options) -> bool { o.matrix.len() + o.matrix_folder.len() > 0 }
+
+/// Whether figures of quality are written.
+fn Options.scoring(o: Options) -> bool { o.qc.len() + o.cell_qc.len() + o.report.len() > 0 }
+
+/// Whether the signal of all cells together is written.
+fn Options.drawing(o: Options) -> bool { o.signal.len() + o.bigwig.len() > 0 }
+
+/// Whether anything is made from the cuts.
+fn Options.marking(o: Options) -> bool { o.peaks.len() > 0 || o.drawing() || o.scoring() || o.with_cells() }
+
+/// Whether there is an output per cell.
+fn Options.per_cell(o: Options) -> bool {
+	o.counting() || o.cell_signal.len() + o.cell_qc.len() + o.gene_matrix.len() + o.tile_matrix.len() > 0
+}
+
+/// Whether there is an output per group of cells or per sample.
+fn Options.per_group(o: Options) -> bool { o.group_signal.len() + o.group_peaks.len() + o.group_counts.len() > 0 }
+
+/// Whether there is an output of either kind, or a report on cells.
+fn Options.with_cells(o: Options) -> bool { o.per_cell() || o.per_group() || (o.report.len() > 0 && o.barcoded) }
+
+fn Options.new() -> Options { Options { span1: Piece.whole(), span2: Piece.whole(), span_bc: Piece.whole(), cell_list: CellList.none() } }
+
+/// Takes one option with its value.
+fn Options.set(mut o: Options, n: str, v: str) needs { std.sys.Env, std.os.Libc, std.sys.Fs } fails { InputError } {
+	match n {
+		"help" => { o.help = true }
+		"version" => { o.version = true }
+
+		"check-index" => { o.check = true }
+		"ref" => { o.reference = v.clone() }
+		"index" => { o.index = v.clone() }
+
+		"fragments" => { o.name_fragments(v)? }
+		"read1" => { expand_files(v, mut o.reads1)? }
+		"read2" => { expand_files(v, mut o.reads2)? }
+		"barcode" => { expand_files(v, mut o.cells)? }
+		"chemistry" => { o.kit = v.clone() }
+		"read-format" => { o.read_format(v)? }
+		"barcode-whitelist" => { expand_files(v, mut o.whitelist)? }
+		"force" => { o.force = true }
+		"bc-error-threshold" => { o.bc_errors = number(n, v, 0, 1)? }
+
+		"num-threads" => { o.threads = number(n, v, 1, 256)? }
+		"error-threshold" => { o.errors = number(n, v, 0, 15)? }
+		"max-insert-size" => { o.max_insert = number(n, v, 1, 60000)? }
+		"MAPQ-threshold" => { o.quality = number(n, v, 0, 60)? }
+		"min-read-length" => { o.min_len = number(n, v, 1, 65535)? }
+		"adapter" => { o.adapter = if v == "none" { "" } else if v == "auto" { v.clone() } else { adapter_bases(v)? } }
+		"keep-duplicates" => { o.dedup = false }
+		"shift" => { o.shift = shift_of(v)? }
+
+		"outdir" => { o.folder = folder_name(v) }
+		"output" => { o.output = v.clone() }
+		"chr-order" => { o.order = v.clone() }
+		"barcode-translate" => { o.translate = v.clone() }
+
+		"call-peaks" => { o.peaks = v.clone() }
+		"signal" => { o.name_signals(v)? }
+		"signal-stranded" => { o.stranded = true }
+		"replicated-peaks" => { o.replicated = true }
+		"tile-matrix" => { o.tile_matrix = folder_name(v) }
+		"tile-size" => { o.tile_size = number(n, v, 50, 1000000)? }
+		"group-counts" => { o.group_counts = v.clone() }
+		"report" => { o.report = v.clone() }
+		"peak-matrix" => { o.name_matrices(v)? }
+		"gene-matrix" => { o.gene_matrix = folder_name(v) }
+		"cell-signal" => { o.cell_signal = v.clone() }
+		"group-signal" => { o.group_signal = v.clone() }
+		"group-peaks" => { o.group_peaks = folder_name(v) }
+		"cell-groups" => { o.cell_groups = v.clone() }
+		"min-cell-fragments" => { o.cell_least = number(n, v, 1, 4000000000)? }
+		"min-cell-tss" => { o.cell_rise = fraction(n, v, "0", "1000")? }
+		"qc" => { o.qc = v.clone() }
+		"cell-qc" => { o.cell_qc = v.clone() }
+		"tss" => { o.tss = v.clone() }
+		"regions" => { o.name_regions(v)? }
+		"mito" => { o.mito = v.clone() }
+		"use-peaks" => { o.given = v.clone() }
+		"exclude" => { o.exclude = v.clone() }
+		"genome-size" => { o.genome_size = genome_bases(v)? }
+		"call-summits" => { o.summits = true }
+		"max-peaks" => { o.peak_most = number(n, v, 1, 1000000000)? }
+		"peak-pvalue" => { o.peak_p = fraction(n, v, "1e-300", "0.1")? }
+		"peak-extend" => { o.peak_extend = number(n, v, 1, 5000)? }
+		"peak-merge-max-length" => { o.peak_gap = number(n, v, 0, 50000)? }
+
+		_ => fail wrong("unknown option --$n; see --help"),
+	}
+}
+
+/// What a command is called, as it is typed.
+fn command_text(command: u64) -> str {
+	if command == INDEX { "bloodmap index" } else if command == MAP { "bloodmap map" } else { "bloodmap peaks" }
+}
+
+/// The command that a word names.
+fn command_named(x: str) -> u64 fails { InputError } {
+	match x {
+		"index" => INDEX,
+		"map" => MAP,
+		"peaks" => PEAKS,
+		_ => {
+			let what = if x.starts_with("-") { "no command given" } else { "unknown command '$x'" }
+			fail wrong("$what; there are index, map, peaks and skill, see --help")
+		}
+	}
+}
+
+/// Stops at an option of another command.
+fn Options.check_command(o: Options, n: str) fails { InputError } {
+	let c = CHOICES[choice_named(n)]
+	if c.on & o.command != 0 { return }
+	let homes = ""
+	for x in [INDEX, MAP, PEAKS] { if c.on & x != 0 { homes.push("${if homes.len() > 0 { " and " } else { "" }}${command_text(x)}") } }
+	fail wrong("--$n is an option of $homes, not of ${command_text(o.command)}")
+}
+
+/// Reads all options.
+fn Options.parse(a: [str]) -> Options needs { std.sys.Env, std.os.Libc, std.sys.Fs } fails { InputError } {
+	let o = Options.new()
+	o.help = a[0] == "--help" || a[0] == "-h"
+	o.version = a[0] == "--version" || a[0] == "-v"
+	if o.help || o.version { return o }
+	o.command = command_named(a[0])?
+	for (n, v) in split_arguments(a[1..a.len()])? {
+		o.check_command(n)?
+		if !is_one_of(n, o.asked) { o.asked.push(n.clone()) }
+		o.set(n, if v == "-" && is_one_of(n, WRITES) { "/dev/stdout" } else { v.clone() })?
+	}
+	if o.help || o.version { return o }
+	if o.threads == 0 {
+		o.threads = std.num.min(own_cpus(), USUAL_THREADS)
+		o.notes.push("using ${o.threads} threads; -t sets another number")
+	}
+	if o.check {
+		if o.index.len() == 0 { fail wrong("--check-index needs an index (-x)") }
+		return o
+	}
+	if o.command == INDEX {
+		if o.reference.len() == 0 { fail wrong("building an index needs a reference (-r)") }
+		if o.output.len() == 0 { fail wrong("no output file given (-o)") }
+		return o
+	}
+	if o.command == PEAKS {
+		if o.fragments.len() == 0 { fail wrong("no fragment files given (--fragments)") }
+		o.name_samples()?
+		o.barcoded = look_at_fragments(o.fragments)?.cells
+	} else {
+		o.single = o.reads2.len() == 0
+		o.barcoded = o.cells.len() > 0
+		if o.kit.len() > 0 { o.find_barcodes()? }
+	}
+	if o.cell_groups.len() > 0 { o.cell_list = CellList.load(o.cell_groups)? }
+	if o.folder.len() > 0 { o.name_outputs() }
+	o.check_inputs()?
+	o.check_cuts()?
+	o.note_the_idle()
+	o
+}
+
+/// Threads to use at most if no number is given.
+const USUAL_THREADS: u64 = 8
+
+/// Takes files of fragments, with a name if they are a sample, as in `a=1.bed.gz,b=2.bed.gz`.
+fn Options.name_fragments(mut o: Options, v: str) needs { std.sys.Env, std.os.Libc, std.sys.Fs } fails { InputError } {
+	let items: Vec<str> = if std.sys.Fs.exists(v) ?? false { [v.clone()] } else { v.split(",") }
+	for x in items {
+		if x.len() == 0 { continue }
+		let cut = std.text.find(x, "=") ?? 0
+		let named = cut > 0 && !x[0..cut].contains("/") && !(std.sys.Fs.exists(x) ?? false)
+		let name = if named { x[0..cut].clone() } else { "" }
+		for c in std.bytes.of_str(name) {
+			if c <= 32 || c == 34 || c == 92 { fail wrong("--fragments: the name '$name' must not hold spaces, quotes or backslashes") }
+		}
+		let files: Vec<str> = []
+		expand_files(if named { x[cut + 1..x.len()].clone() } else { x.clone() }, mut files)?
+		if files.len() == 0 { fail wrong("--fragments: no file after $name=") }
+		for f in move files { o.fragments.push(move f); o.file_names.push(name.clone()) }
+	}
+}
+
+/// Finds the samples. If replicates are to agree, each file without a name is one.
+fn Options.name_samples(mut o: Options) fails { InputError } {
+	let n = o.file_names.len()
+	let bare: u64 = 0
+	for x in o.file_names { if x.len() == 0 { bare += 1 } }
+	if bare > 0 && bare < n { fail wrong("--fragments: give all files a name or none") }
+	if bare > 0 && !o.replicated { return }
+	for i in 0..n {
+		let name = if bare > 0 { o.fragments[i].clone() } else { o.file_names[i].clone() }
+		let k: u64 = 0
+		while k < o.samples.len() && o.samples[k] != name { k += 1 }
+		if k == o.samples.len() { o.samples.push(name) }
+		o.sources.push(k)
+	}
+	if o.samples.len() > MOST_SAMPLES { fail wrong("--fragments: at most $MOST_SAMPLES samples are possible") }
+}
+
+/// A folder's name without a slash at the end.
+fn folder_name(v: str) -> str { if v.len() > 1 && v.ends_with("/") { v[0..v.len() - 1].clone() } else { v.clone() } }
+
+fn set_if_empty(mut x: str, to: str) { if x.len() == 0 { x = to.clone() } }
+
+/// Names the usual files in the folder of --outdir. Those with an option of their own keep the name it gives.
+fn Options.name_outputs(mut o: Options) {
+	let at = o.folder.clone()
+	let cells = o.barcoded
+	let own = if cells { "fragments.tsv.gz" } else if o.single { "reads.bed.gz" } else { "fragments.bed.gz" }
+	if o.command == MAP { set_if_empty(mut o.output, "$at/$own") }
+	set_if_empty(mut o.peaks, "$at/peaks.narrowPeak")
+	if !o.drawing() { o.signal = "$at/signal.fw" }
+	set_if_empty(mut o.qc, "$at/qc.json")
+	set_if_empty(mut o.report, "$at/report.html")
+	let what = if o.cell_list.group_names.len() > 0 { "group" } else { "sample" }
+	if o.cell_list.group_names.len() > 0 || o.samples.len() > 1 {
+		set_if_empty(mut o.group_signal, "$at/${what}_signal.fw")
+		if o.given.len() == 0 && !o.replicated { set_if_empty(mut o.group_peaks, "$at/${what}_peaks") }
+		set_if_empty(mut o.group_counts, "$at/${what}_counts.tsv")
+	}
+	if !cells { return }
+	set_if_empty(mut o.cell_qc, "$at/cells.tsv")
+	if !o.counting() { o.matrix_folder = "$at/peak_matrix" }
+	if names_genes(o.tss) { set_if_empty(mut o.gene_matrix, "$at/gene_matrix") }
+}
+
+/// Parses the files of --signal: the kind of each goes by its name.
+fn Options.name_signals(mut o: Options, v: str) fails { InputError } {
+	o.signal = ""
+	o.bigwig = ""
+	for x in v.split(",") {
+		let big = x.ends_with(".bw") || x.ends_with(".bigwig") || x.ends_with(".bigWig")
+		if x.len() == 0 || (big && o.bigwig.len() > 0) || (!big && o.signal.len() > 0) { fail wrong(TWO_KINDS_OF_SIGNAL) }
+		if big { o.bigwig = x.clone() } else { o.signal = x.clone() }
+	}
+}
+
+/// Parses the files of --peak-matrix: a figwig file ends in .fw, and any other name is a folder.
+fn Options.name_matrices(mut o: Options, v: str) fails { InputError } {
+	o.matrix = ""
+	o.matrix_folder = ""
+	for x in v.split(",") {
+		let file = x.ends_with(".fw") || is_open_file(x) || x == "/dev/null"
+		if x.len() == 0 || (file && o.matrix.len() > 0) || (!file && o.matrix_folder.len() > 0) { fail wrong(TWO_KINDS_OF_MATRIX) }
+		if file { o.matrix = x.clone() } else { o.matrix_folder = folder_name(x) }
+	}
+}
+
+const TWO_KINDS_OF_SIGNAL: str = "--signal takes a figwig file (.fw), a bigWig file (.bw), or one of each, cut by a comma"
+
+const TWO_KINDS_OF_MATRIX: str = "--peak-matrix takes a folder, a figwig file (.fw), or one of each, cut by a comma"
+
+/// Parses `promoter=FILE,enhancer=FILE`.
+fn Options.name_regions(mut o: Options, v: str) fails { InputError } {
+	for x in v.split(",") {
+		let eq = std.text.find(x, "=") ?? 0
+		if eq == 0 || eq + 1 == x.len() { fail wrong("--regions needs names and files, such as promoter=p.bed,enhancer=e.bed") }
+		let name = x[0..eq].clone()
+		for c in std.bytes.of_str(name) {
+			if c < 32 || c == 34 || c == 92 { fail wrong("--regions: a name must not hold quotes or backslashes") }
+		}
+		for (y, _f) in o.regions { if y == name { fail wrong("--regions: $name is there twice") } }
+		o.regions.push((name, x[eq + 1..x.len()].clone()))
+	}
+}
+
+/// Parses `4,-5`: bases added to the start and to the end of a fragment.
+@overflow(wrap)
+fn shift_of(v: str) -> Shift fails { InputError } {
+	let p = v.split(",")
+	if p.len() != 2 { fail wrong("--shift needs two numbers, such as 4,-5") }
+	let two: [u64; 2] = [0, 0]
+	for i in 0..2u64 {
+		let minus = p[i].starts_with("-")
+		let x = number("shift", if minus || p[i].starts_with("+") { p[i][1..p[i].len()].clone() } else { p[i].clone() }, 0, 1000)?
+		two[i] = if minus { 0 - x } else { x }
+	}
+	Shift { start: two[0], end: two[1] }
+}

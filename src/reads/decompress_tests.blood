@@ -1,0 +1,447 @@
+/// Tests of decompression, of the pieces that files are cut into, and of rewriting records.
+namespace bloodmap
+
+/// A text as BGZF whose blocks hold `size` bytes each.
+fn reads_small_blocks(text: [u8], size: u64) -> Vec<u8> {
+	let out: Vec<u8> = []
+	let at: u64 = 0
+	while at < text.len() {
+		out.push_bytes(bgzf_blocks(text[at..std.num.min(at + size, text.len())]))
+		at += size
+	}
+	out.push_bytes(press_end())
+	out
+}
+
+/// The text of the block at `at` and where the next one begins, or what is wrong with it.
+fn reads_block(d: [u8], at: u64) -> (str, u64) {
+	let scratch = std.compress.deflate.InflateScratch.new()
+	let text = b"so far ".to_vec()
+	let to = at
+	let bad = next_block(d, mut to, mut scratch, mut text)
+	(if bad.len() > 0 { bad } else { text_of(text) }, to)
+}
+
+test "a gzip file begins with 31 and 139" {
+	assert is_gzip([31, 139]) && is_gzip([31, 139, 8, 0])
+	assert !is_gzip([31]) && !is_gzip([]) && !is_gzip([31, 138]) && !is_gzip([30, 139])
+}
+
+test "a BGZF header has all of its fixed bytes" {
+	let d = b"xx".to_vec()
+	d.push_bytes(press_end())
+	assert bgzf_at(d, 2) && !bgzf_at(d, 1)
+	assert bgzf_at(d.view_of()[0..20], 2) && !bgzf_at(d.view_of()[0..19], 2)
+	assert !bgzf_at(d, 30) && !bgzf_at(d, 100)
+	for i in [0u64, 1, 2, 3, 10, 11, 12, 13, 14, 15] {
+		let x = d.clone()
+		x[2 + i] += 1
+		assert !bgzf_at(x, 2)
+	}
+	for i in [4u64, 5, 6, 7, 8, 9, 16, 17] {
+		let x = d.clone()
+		x[2 + i] = 77
+		assert bgzf_at(x, 2)
+	}
+}
+
+test "a BGZF block says its size less one" {
+	let d = press_end()
+	assert bgzf_size(d, 0) == 28
+	d[16] = 255
+	d[17] = 255
+	assert bgzf_size(d, 0) == 65536
+	d[16] = 1
+	d[17] = 2
+	assert bgzf_size(d, 0) == 514
+}
+
+test "blocks are inflated one after the other" {
+	let d = reads_small_blocks(b"first second", 6)
+	let (one, at) = reads_block(d, 0)
+	let (two, next) = reads_block(d, at)
+	let (end, last) = reads_block(d, next)
+	assert one == "so far first " && two == "so far second" && end == "so far " && last == d.len() && next == d.len() - 28
+}
+
+test "a block can hold 65536 bytes" {
+	let r = std.rand.seeded(1)
+	for (size, good) in [(65536u64, true), (65537, false)] {
+		let text = reads_letters(mut r, size, "ACGT")
+		let body = std.compress.deflate.deflate_level(text, 6)
+		let d = press_end().view_of()[0..16].to_vec()
+		d.push_u16_le((body.len() + 25).to_u16())
+		d.push_bytes(body)
+		d.push_u32_le(std.hash.crc32(text))
+		d.push_u32_le(size.to_u32())
+		let (said, at) = reads_block(d, 0)
+		assert if good { said.len() == size + 7 && at == d.len() } else { said == "damaged BGZF block" && at == 0 }
+	}
+}
+
+test "what is wrong with a block" {
+	let whole = reads_small_blocks(b"ACGTACGTTTAGACCA", 100)
+	let size = whole.len() - 28
+	assert reads_block(whole, 0).0 == "so far ACGTACGTTTAGACCA"
+	assert reads_block(whole.view_of()[0..size - 1], 0).0 == "truncated BGZF block"
+	assert reads_block(whole.view_of()[0..size], 0).1 == size
+	let d = whole.clone()
+	d[16] = 26
+	assert reads_block(d, 0).0 == "truncated BGZF block"
+	d[16] = whole[16]
+	d[size - 4] += 1
+	assert reads_block(d, 0).0 == "damaged BGZF block"
+	d[size - 4] -= 1
+	d[size - 8] = d[size - 8] ^ 1
+	assert reads_block(d, 0).0 == "BGZF checksum mismatch"
+	d[size - 8] = d[size - 8] ^ 1
+	d[18] = 7
+	assert reads_block(d, 0).0 == "damaged BGZF block"
+	assert reads_block(b"@a\nACGT\n", 0).0 == "damaged BGZF block"
+	assert reads_block([31, 139, 9], 0).0 == "damaged BGZF block"
+	assert reads_block([31, 139, 8], 0).0.starts_with("BGZF blocks are followed by plain gzip")
+	assert reads_block([31, 139], 0).0 == "damaged BGZF block"
+	for at in [0u64, size] {
+		let mixed = whole.view_of()[0..at].to_vec()
+		mixed.push_bytes(std.compress.gzip.compress(b"ACGT"))
+		assert reads_block(mixed, at).0.starts_with("BGZF blocks are followed by plain gzip")
+	}
+}
+
+test "the first block at or after a place" {
+	let d = reads_small_blocks(b"ACGTACGTTTAGACCA", 8)
+	let second = reads_block(d, 0).1
+	assert first_block(d, d.len()) == 0
+	assert first_block(d.view_of()[1..d.len()], d.len() - 1) == second - 1
+	assert first_block(d.view_of()[1..d.len()], second - 1) == second - 1
+	assert first_block(d.view_of()[1..d.len()], 10) == 10
+	assert first_block(d, 0) == 0
+}
+
+test "every 256th line of a piece is marked" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for rare in [1u64, 2, 9, 40] {
+		for size in [0u64, 1, 31, 32, 33, 255, 256, 257, 511, 512, 513, 5000] {
+			let g = DecodedPiece.new([], 0, 0)
+			g.marks.push(9)
+			for _i in 0..size { g.text.push(if r.below(rare) == 0 { '\n' } else { 'x' }) }
+			g.text.push_bytes(b"\n\n\n")
+			g.own = size
+			let (lines, marks) = (0u64, Vec.new<u32>())
+			for i in 0..size { if g.text[i] == '\n' { lines += 1; if lines % 256 == 0 { marks.push((i + 1).to_u32()) } } }
+			g.count_lines()
+			assert g.lines == lines && g.marks == marks
+		}
+	}
+}
+
+test "a range of a file" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		std.sys.Fs.write(dir.join("x")?, b"0123456789".to_vec())?
+		let fd = std.sys.Fs.open(dir.join("x")?, std.sys.OpenHow.Read)?
+		let raw = std.os.into_raw(move fd)
+		let buf = b"abcdefg".to_vec()
+		assert read_range(raw, 3, 7, mut buf) && text_of(buf) == "3456efg"
+		assert read_range(raw, 1, 10, mut buf) && text_of(buf) == "123456789"
+		assert read_range(raw, 10, 10, mut buf) && !read_range(raw, 9, 11, mut buf)
+		let job = Job { stream: 0, file: 0, order: 0, fd: raw, from: 2, to: 5, size: 10, bgzf: false }
+		assert job.read(mut buf) == 3 && text_of(buf).starts_with("234")
+		job.bgzf = true
+		assert job.read(mut buf) == 8 && text_of(buf).starts_with("23456789")
+		job.size = 11
+		assert job.read(mut buf) == NONE
+		std.sys.Fs.close_quiet(std.os.from_raw(raw))
+		assert !read_range(raw, 0, 1, mut buf)
+	}
+}
+
+test "a job reads the block that begins in its range to its end" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		std.sys.Fs.write(dir.join("x")?, Vec.filled<u8>(200000, 'x'))?
+		let raw = std.os.into_raw(std.sys.Fs.open(dir.join("x")?, std.sys.OpenHow.Read)?)
+		let job = Job { stream: 0, file: 0, order: 0, fd: raw, from: 100, to: 1000, size: 200000, bgzf: true }
+		let buf: Vec<u8> = []
+		assert job.read(mut buf) >= 900 + 65535
+		std.sys.Fs.close_quiet(std.os.from_raw(raw))
+	}
+}
+
+/// Decodes a file in ranges that end at `cuts`, a few in each round, and hands them to a stream of its own.
+fn reads_ranges(path: str, cuts: [u64], packed: bool) -> Stream
+	needs { std.sys.Fs, std.os.Libc, std.test.Asserts } fails { InputError }
+{
+	let s = Stream.open(0, [path.clone()])?
+	s.packs = packed
+	let scratch = std.compress.deflate.InflateScratch.new()
+	let (raw, roll) = (b"left over".to_vec(), b"left over".to_vec())
+	let made: Vec<DecodedPiece> = []
+	let from: u64 = 0
+	for i in 0..cuts.len() {
+		let g = DecodedPiece.new(b"left over".to_vec(), 0, i)
+		let j = Job { stream: 0, file: 0, order: i, fd: s.fds[0], from, to: cuts[i], size: s.sizes[0], bgzf: s.bgzf[0] }
+		assert decode_range(j, packed, mut raw, mut scratch, mut roll, mut g) == ""
+		assert g.end_of_file == (i + 1 == cuts.len())
+		if !s.bgzf[0] { assert g.from == from && g.to == cuts[i] } else { assert g.from >= from && g.to >= cuts[i] }
+		made.push(move g)
+		from = cuts[i]
+		if i % 3 == 2 || i + 1 == cuts.len() { assert s.receive(std.mem.take(mut made)) == "" }
+	}
+	s.close()
+	s
+}
+
+test "ranges of a file give its records, wherever they are cut" (seed: u64) {
+	provide { std.sys.Host, std.os.Libc } {
+		let r = std.rand.seeded(seed)
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let path = dir.join("x")?
+		for count in [1u64, 64, 150] {
+			let bases = reads_bases(mut r, count)
+			let text = reads_fastq(bases, "\n")
+			for form in 0..3u64 {
+				let file = if form == 0 { text.clone() } else { reads_small_blocks(text, if form == 1 { 97 } else { 3000 }) }
+				std.sys.Fs.write(path, file)?
+				for most in [1u64, 4, 40] {
+					let cuts = reads_cuts(mut r, file.len(), most)
+					let s = reads_ranges(path, cuts, true)?
+					assert s.records() == count && s.text_bytes == text.len()
+					for i in 0..count {
+						let c = s.find_packed(i)
+						assert reads_spell(s.packed[c.seg].read(c.at)) == reads_kept(bases[i])
+					}
+					let t = reads_ranges(path, cuts, false)?
+					assert t.records() == count && t.text_bytes == text.len()
+					let all: Vec<u8> = []
+					for g in t.segs { all.push_bytes(g.text.view_of()[0..g.own]) }
+					assert all == text
+				}
+			}
+		}
+	}
+}
+
+test "large plain files are packed in parts" {
+	provide { std.sys.Host, std.os.Libc } {
+		let r = std.rand.seeded(4)
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let bases = reads_bases(mut r, 1500)
+		let text = reads_fastq(bases, "\n")
+		std.sys.Fs.write(dir.join("x")?, text)?
+		assert text.len() > 2 * BGZF_BLOCK
+		let s = reads_ranges(dir.join("x")?, [text.len() - 100, text.len()], true)?
+		assert s.records() == 1500 && reads_spell(s.packed[0].read(1400)) == reads_kept(bases[1400])
+	}
+}
+
+test "a range that cannot be decoded" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let d = reads_small_blocks(b"@a\nACGT\n+\nIIII\n", 5)
+		let second = reads_block(d, 0).1
+		d[second + 18] = 7
+		std.sys.Fs.write(dir.join("x")?, d)?
+		let raw = std.os.into_raw(std.sys.Fs.open(dir.join("x")?, std.sys.OpenHow.Read)?)
+		let scratch = std.compress.deflate.InflateScratch.new()
+		let (buf, roll) = (Vec.new<u8>(), Vec.new<u8>())
+		for packed in [false, true] {
+			for bgzf in [false, true] {
+				let g = DecodedPiece.new([], 0, 0)
+				let j = Job { stream: 0, file: 0, order: 0, fd: raw, from: 0, to: d.len(), size: d.len(), bgzf }
+				let bad = decode_range(j, packed, mut buf, mut scratch, mut roll, mut g)
+				assert bad == (if bgzf { "damaged BGZF block" } else { "" })
+				j.size += 1
+				j.to += 1
+				assert decode_range(j, packed, mut buf, mut scratch, mut roll, mut g) == "cannot read input"
+			}
+		}
+		std.sys.Fs.close_quiet(std.os.from_raw(raw))
+	}
+}
+
+/// All text of these files as the decoder in order gives it, `want` bytes at a time, or what is wrong.
+fn reads_in_order(dir: str, files: [Vec<u8>], want: u64) -> str
+	needs { std.sys.Fs, std.os.Libc, std.test.Asserts } fails { std.sys.IoError }
+{
+	let (names, fds) = (Vec.new<str>(), Vec.new<i32>())
+	for i in 0..files.len() {
+		std.sys.Fs.write("$dir/$i", files[i])?
+		names.push("file$i")
+		fds.push(std.os.into_raw(std.sys.Fs.open("$dir/$i", std.sys.OpenHow.Read)?))
+	}
+	let s = InOrderDecoder.new(3, move names, fds.clone())
+	let out: Vec<u8> = []
+	let bad = ""
+	let (order, ends) = (0u64, 0u64)
+	while !s.done && bad.len() == 0 {
+		let g = DecodedPiece.new(b"left over".to_vec(), 3, 9)
+		g.end_of_file = true
+		bad = s.fill(want, mut g)
+		if bad.len() > 0 { break }
+		let lines: u64 = 0
+		for c in g.text { if c == '\n' { lines += 1 } }
+		assert g.own == g.text.len() && g.order == order && g.lines == lines
+		assert g.end_of_file || g.own >= want
+		if g.end_of_file { ends += 1 }
+		order += 1
+		out.push_bytes(g.text)
+	}
+	for raw in fds { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+	if bad.len() == 0 { assert ends == files.len() }
+	if bad.len() > 0 { bad } else { text_of(out) }
+}
+
+test "files are decoded in order, whatever their form" {
+	provide { std.sys.Host, std.os.Libc } {
+		let r = std.rand.seeded(8)
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let small = reads_fastq(reads_bases(mut r, 3), "\n")
+		let large = reads_fastq(reads_bases(mut r, 9000), "\n")
+		assert large.len() > JOB_BYTES
+		let two = std.compress.gzip.compress(large.view_of()[0..70000])
+		two.push_bytes(std.compress.gzip.compress(large.view_of()[70000..large.len()]))
+		let files: Vec<Vec<u8>> = [small.clone(), std.compress.gzip.compress(large), [], large.clone(), move two, bgzf(small)]
+		let all: Vec<u8> = []
+		for i in 0..5u64 { all.push_bytes(if i % 4 == 0 { small } else { large }) }
+		for want in [1u64, 100000, 10000000] { assert reads_in_order(dir.path(), files, want)? == text_of(all) }
+	}
+}
+
+/// A text as a gzip file with a name in its header that makes it one byte longer than what is given to the decoder at a time.
+fn reads_long_gzip(text: [u8]) -> Vec<u8> {
+	let gz = std.compress.gzip.compress(text)
+	let out = gz.view_of()[0..10].to_vec()
+	out[3] = 8
+	while out.len() + gz.len() - 10 < GZIP_STEP { out.push('n') }
+	out.push(0)
+	out.push_bytes(gz.view_of()[10..gz.len()])
+	out
+}
+
+test "a file whose last byte is read alone is decoded whole" {
+	provide { std.sys.Host, std.os.Libc } {
+		let r = std.rand.seeded(8)
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let record = b"@a\nACGT\n+\nIIII\n"
+		let plain: Vec<u8> = []
+		while plain.len() + 100 < JOB_BYTES { plain.push_bytes(record) }
+		plain.push('@')
+		while plain.len() < JOB_BYTES + 1 - 13 { plain.push('n') }
+		plain.push_bytes(record[2..15])
+		assert plain.len() == JOB_BYTES + 1
+		assert reads_in_order(dir.path(), [plain.clone()], 1000)? == text_of(plain)
+		let text = reads_fastq(reads_bases(mut r, 100), "\n")
+		let named = reads_long_gzip(text)
+		assert named.len() == GZIP_STEP + 1
+		assert reads_in_order(dir.path(), [move named], 1000)? == text_of(text)
+	}
+}
+
+test "FASTA and wrapped FASTQ are rewritten as they are decoded in order" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let wrapped = b"@b x\nAC\nG\n+\nI\nII\n".to_vec()
+		let want = "@a\nACGT\n+\n    \n@b x\nACG\n+\nIII\n@c\nA\n+\n \n@d\nA\n+\nI\n"
+		let files: Vec<Vec<u8>> = [
+			b">a\nAC\nGT".to_vec(), std.compress.gzip.compress(wrapped), b"\xEF\xBB\xBF>c\nA\n".to_vec(), b"@d\nA\n+\nI\n".to_vec(),
+		]
+		assert reads_in_order(dir.path(), files, 1)? == want
+		assert reads_in_order(dir.path(), files, 1000)? == want
+	}
+}
+
+test "a large file is rewritten in parts" {
+	provide { std.sys.Host, std.os.Libc } {
+		let r = std.rand.seeded(3)
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let (text, want) = (Vec.new<u8>(), "")
+		for i in 0..8000u64 {
+			let bases = text_of(reads_letters(mut r, 60, "ACGT"))
+			text.push_bytes(std.bytes.of_str(">$i\n${bases[0..30]}\n${bases[30..60]}\n"))
+			want.push("@$i\n$bases\n+\n${text_of(Vec.filled<u8>(60, ' '))}\n")
+		}
+		let gz = std.compress.gzip.compress(text)
+		assert gz.len() > 2 * GZIP_STEP
+		assert reads_in_order(dir.path(), [move gz], 1000)? == want
+	}
+}
+
+test "a file that cannot be read is not taken for an empty one" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let raw = std.os.into_raw(std.os.open(dir.path(), 0, 0)?)
+		let s = InOrderDecoder.new(0, ["x"], [raw])
+		let g = DecodedPiece.new([], 0, 0)
+		assert s.fill(1, mut g) == "x: cannot read input"
+		std.sys.Fs.close_quiet(std.os.from_raw(raw))
+	}
+}
+
+test "what is wrong with a file that is decoded in order, with its name" {
+	provide { std.sys.Host, std.os.Libc } {
+		let r = std.rand.seeded(8)
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let good = b"@a\nA\n+\nI\n".to_vec()
+		let gz = std.compress.gzip.compress(reads_fastq(reads_bases(mut r, 5000), "\n"))
+		let cut = gz.view_of()[0..gz.len() / 2].to_vec()
+		let short = gz.view_of()[0..gz.len() - 3].to_vec()
+		gz[gz.len() / 2] = gz[gz.len() / 2] ^ 255
+		assert reads_in_order(dir.path(), [good.clone(), move cut], 1)? == "file1: damaged or truncated gzip input"
+		assert reads_in_order(dir.path(), [move short], 1000)? == "file0: damaged or truncated gzip input"
+		assert reads_in_order(dir.path(), [move gz], 1000)?.starts_with("file0: damaged")
+		assert reads_in_order(dir.path(), [good.clone(), good.clone(), b"chr1\t5\n".to_vec()], 1)? == "file2: neither FASTQ nor FASTA"
+		let uneven = b"@a\nAC\nG\n+\nIIII\n".to_vec()
+		assert reads_in_order(dir.path(), [move uneven], 1)? == "file0: a record's sequence and quality differ in length"
+	}
+}
+
+/// Rewrites a text that comes in parts of `size` bytes, and says if a record was bad.
+fn reads_rewrite(text: str, size: u64) -> (str, bool) {
+	let t = RecordRewriter {}
+	let d = std.bytes.of_str(text)
+	let out: Vec<u8> = []
+	let at: u64 = 0
+	while at < d.len() {
+		let to = std.num.min(at + size, d.len())
+		t.feed(d.view_of()[at..to], mut out)
+		at = to
+	}
+	t.flush(mut out)
+	(text_of(out), t.bad)
+}
+
+test "records are rewritten with a line for each part" {
+	for (text, want) in [
+		("", ""),
+		(">a b\nAC\nGT\n>c\nT", "@a b\nACGT\n+\n    \n@c\nT\n+\n \n"),
+		("@a\nAC\nGT\n+a\n@I\n+I\n@b\nA\n+\n>\n", "@a\nACGT\n+\n@I+I\n@b\nA\n+\n>\n"),
+		("@a\r\nAC\r\nG\r\n+\r\nII\r\nI\r\n", "@a\nACG\n+\nIII\n"),
+		(">a\n\nA C\tG\x7F!\n\n>b\n>c\nT\n", "@a\nACG!\n+\n    \n@b\n\n+\n\n@c\nT\n+\n \n"),
+		("@a\n\n+\n\n@b\nA\n+\nI\n", "@a\n\n+\n\n@b\nA\n+\nI\n"),
+		("@a\r\nA\r\n+\r\n\r\nI\r\n", "@a\nA\n+\nI\n"),
+		("junk\n\n>a\nA\n", "@a\nA\n+\n \n"),
+		("\u{FEFF}>a\nA\n", "@a\nA\n+\n \n"),
+		("@a\nAC\n+\nI\n\nI", "@a\nAC\n+\nII\n"),
+		(">a\nA\n@b\nC\n+\nI\n>c\nG\n", "@a\nA\n+\n \n@b\nC\n+\nI\n@c\nG\n+\n \n"),
+	] {
+		for size in [1u64, 2, 3, 7, 1000] { assert reads_rewrite(text, size) == (want.clone(), false) }
+	}
+}
+
+test "qualities of another length than the sequence are noticed" {
+	for text in ["@a\nAC\n+\nIII\n", "@a\nAC\nG\n+\nII\nII\n@b\nA\n+\nI\n", "@a\nAC\n+\nI\n", "@a\nAC\n+\n"] {
+		for size in [1u64, 1000] { assert reads_rewrite(text, size).1 }
+	}
+}

@@ -1,0 +1,461 @@
+/// Writing figwig files: chunks of tiles, encoded by many threads and written in order, then the tables.
+///
+/// A tile holds the values of all tracks over a fixed number of bases. Only tiles with a value other than 0 get a chunk.
+namespace bloodmap
+
+/// Bases of a tile, at most; a power of two.
+const TILE_BASES: u64 = 16384
+
+/// Bases a thread takes at a time; whole tiles.
+const SPAN_BASES: u64 = 4194304
+
+/// Peaks a thread takes at a time.
+const SPAN_PEAKS: u64 = 250
+
+/// Bytes of the header, after which the chunks begin, and where the header holds its own checksum.
+const FIGWIG_HEADER: u64 = 128
+const FIGWIG_HEADER_CRC: u64 = 104
+
+/// How a chunk holds its values: every base; points or runs, with their offsets as differences and a byte count per
+/// track; or points with whole offsets and a list of the tracks present.
+const LAYOUT_DENSE: u64 = 1
+const LAYOUT_POINTS: u64 = 2
+const LAYOUT_LISTED_POINTS: u64 = 3
+const LAYOUT_RUNS: u64 = 4
+
+/// The type of points that all have the value 1, which is not stored. Other types are those of `value_type`.
+const ALL_ONES: u64 = 7
+
+/// Set in the kind of a chunk that is not compressed.
+const UNCOMPRESSED: u64 = 128
+
+/// The kind of a chunk.
+fn chunk_kind(layout: u64, value_type: u64) -> u64 { layout | (value_type << 3) }
+
+/// Encoded tiles of a figwig file, in order; `sums` has a number per tile and track.
+struct EncodedTiles { bytes: Vec<u8> = [], chunks: Vec<ChunkEntry> = [], sums: Vec<f64> = [] }
+
+/// What the index of a file says of a chunk; `size` is its length in the file, `raw` that before compression.
+@derive(Copy)
+struct ChunkEntry { tile: u32, kind: u8, size: u32, raw: u32, crc: u32 }
+
+/// Sum, nonzero bases, least and largest nonzero value of a track.
+@derive(Copy)
+struct TrackStats { sum: f64 = 0.0, bases: u64 = 0, low: u64 = NONE, high: u64 = 0 }
+
+/// Adds `n` bases of value `v`.
+@inline
+fn TrackStats.add(mut s: TrackStats, v: u64, n: u64) {
+	s.sum = s.sum + (v * n).to_f64()
+	s.bases += n
+	s.low = std.num.min(s.low, v)
+	s.high = std.num.max(s.high, v)
+}
+
+fn TrackStats.join(mut s: TrackStats, x: TrackStats) {
+	s.sum = s.sum + x.sum
+	s.bases += x.bases
+	s.low = std.num.min(s.low, x.low)
+	s.high = std.num.max(s.high, x.high)
+}
+
+/// The narrowest type that holds every value of a track, as `figwig bam2fw` chooses it.
+fn TrackStats.dtype(s: TrackStats) -> str {
+	let names: [str; 3] = ["uint8", "uint16", "uint32"]
+	names[value_type(s.high)].clone()
+}
+
+/// The number of the narrowest type for whole numbers up to `high`: 0, 1 and 2 for one, two and four bytes.
+@inline
+fn value_type(high: u64) -> u64 { if high < 256 { 0 } else if high < 65536 { 1 } else { 2 } }
+
+/// Appends a value of one of these types.
+@inline
+fn put_value(mut out: Vec<u8>, value_type: u64, v: u32) {
+	if value_type == 0 {
+		out.push((v & 255).to_u8())
+	} else if value_type == 1 {
+		out.push_u16_le((v & 65535).to_u16())
+	} else if value_type == 2 { out.push_u32_le(v) }
+}
+
+/// Appends a number with seven bits to a byte, the lowest first; the top bit says that another byte follows.
+@inline
+fn put_varint(mut out: Vec<u8>, x: u64) {
+	let d = x
+	while d > 127 {
+		out.push(((d & 127) | 128).to_u8())
+		d = d >> 7
+	}
+	out.push(d.to_u8())
+}
+
+/// Compresses `chunk` into `packed`.
+fn CutCollector.compress_chunk(mut m: CutCollector) {
+	m.packed.clear()
+	let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(m.chunk, 1, mut m.deflate, mut m.packed)
+}
+
+/// Appends `chunk` to the tiles, compressed where that makes it shorter.
+fn CutCollector.put_chunk(mut m: CutCollector, tile: u64, kind: u64, mut out: EncodedTiles) {
+	while (m.chunk.len() & 7) != 0 { m.chunk.push(0) }
+	m.compress_chunk()
+	let raw = m.chunk.len().to_u32()
+	if m.packed.len() >= m.chunk.len() {
+		out.bytes.push_bytes(m.chunk)
+		let crc = std.hash.crc32(m.chunk)
+		out.chunks.push(ChunkEntry { tile: tile.to_u32(), kind: (kind | UNCOMPRESSED).to_u8(), size: raw, raw, crc })
+	} else {
+		out.bytes.push_bytes(m.packed)
+		let crc = std.hash.crc32(m.packed)
+		out.chunks.push(ChunkEntry { tile: tile.to_u32(), kind: kind.to_u8(), size: m.packed.len().to_u32(), raw, crc })
+	}
+}
+
+/// Appends the number of points or runs and room for a byte count per track, which `put_offsets` fills in.
+fn CutCollector.put_offsets_header(mut m: CutCollector, tracks: u64) {
+	m.chunk.push_u32_le(m.offsets.len().to_u32())
+	for _k in 0..tracks { m.chunk.push_u32_le(0) }
+}
+
+/// Appends `offsets[from..to]`, those of track `k`, as differences.
+@inline
+@overflow(wrap)
+fn CutCollector.put_offsets(mut m: CutCollector, k: u64, from: u64, to: u64) {
+	let begun = m.chunk.len()
+	let last: u32 = 0
+	for i in from..to {
+		put_varint(mut m.chunk, (m.offsets[i] - last).to_u64())
+		last = m.offsets[i]
+	}
+	let taken = (m.chunk.len() - begun).to_u32()
+	m.chunk.put_u32_le(4 + 4 * k, taken)
+}
+
+/// Fills `chunk` up to a multiple of four bytes, where values begin.
+fn CutCollector.align_values(mut m: CutCollector) { while (m.chunk.len() & 3) != 0 { m.chunk.push(0) } }
+
+/// Encodes the number of cuts over each base of `[from, to)`, which is whole tiles or ends with its sequence. `windows`
+/// has the base of each cut. With two `stats` there is a second track, of `end_windows`.
+@overflow(wrap)
+fn CutCollector.put_signal(
+	mut m: CutCollector, from: u64, to: u64, first_tile: u64, mut out: EncodedTiles, mut stats: Vec<TrackStats>,
+) {
+	let tracks = stats.len()
+	let windows: [Vec<u64>; 2] = [std.mem.take(mut m.windows), std.mem.take(mut m.end_windows)]
+	let begun: [u64; 2] = [0, 0]
+	let ended: [u64; 2] = [0, 0]
+	let tile = first_tile
+	let at = from
+	while at < to {
+		let end = std.num.min(at + TILE_BASES, to)
+		m.offsets.clear()
+		m.values.clear()
+		let first_run: [u64; 3] = [0, 0, 0]
+		let sums: [f64; 2] = [0.0, 0.0]
+		let both = TrackStats {}
+		for k in 0..tracks {
+			let (i, j) = (begun[k], ended[k])
+			let s = m.put_runs(windows[k], at, end, mut i, mut j)
+			begun[k] = i
+			ended[k] = j
+			first_run[k + 1] = m.offsets.len()
+			sums[k] = s.sum
+			both.join(s)
+			let track = stats[k]
+			track.join(s)
+			stats[k] = track
+		}
+		if both.bases > 0 {
+			m.put_tile(tile, first_run, tracks, both, mut out)
+			for k in 0..tracks { out.sums.push(sums[k]) }
+		}
+		tile += 1
+		at += TILE_BASES
+	}
+}
+
+/// Appends the runs of equal values in the tile `[at, end)` to `offsets` and `values`; a run goes on to the next offset.
+/// `i` and `j` are the numbers of windows that begin and that end up to the base at hand, kept from tile to tile.
+/// A sequence that ends inside its tile is followed by zeros.
+@overflow(wrap)
+fn CutCollector.put_runs(
+	mut m: CutCollector, windows: [u64], at: u64, end: u64, mut i: u64, mut j: u64,
+) -> TrackStats {
+	let s = TrackStats {}
+	let size = windows.len()
+	while i < size && windows[i] <= at { i += 1 }
+	while j < size && windows[j] + 1 <= at { j += 1 }
+	let x = at
+	let v = i - j
+	if v > 0 { m.offsets.push(0); m.values.push(v.to_u32()) }
+	loop {
+		let next = end
+		if i < size && windows[i] < next { next = windows[i] }
+		if j < size && windows[j] + 1 < next { next = windows[j] + 1 }
+		if v > 0 { s.add(v, next - x) }
+		x = next
+		if x >= end { break }
+		while i < size && windows[i] <= x { i += 1 }
+		while j < size && windows[j] + 1 <= x { j += 1 }
+		if i - j != v {
+			v = i - j
+			m.offsets.push((x - at).to_u32())
+			m.values.push(v.to_u32())
+		}
+	}
+	if v > 0 && end < at + TILE_BASES { m.offsets.push((end - at).to_u32()); m.values.push(0) }
+	s
+}
+
+/// Encodes a tile in the smallest of three layouts. The runs of track `k` are `first_run[k]..first_run[k + 1]`; `both` is
+/// over all tracks.
+fn CutCollector.put_tile(
+	mut m: CutCollector, tile: u64, first_run: [u64; 3], tracks: u64, both: TrackStats, mut out: EncodedTiles,
+) {
+	let value = value_type(both.high)
+	let value_bytes = 1u64 << value
+	let run_bytes = m.offsets.len() * (value_bytes + 1)
+	let all_ones = both.high == 1
+	let point_bytes = if all_ones { both.bases } else { both.bases * (value_bytes + 1) }
+	m.chunk.clear()
+	if std.num.min(run_bytes, point_bytes) >= tracks * TILE_BASES * value_bytes {
+		for k in 0..tracks { m.put_every_base(first_run[k], first_run[k + 1], value) }
+		m.put_chunk(tile, chunk_kind(LAYOUT_DENSE, value), mut out)
+		return
+	}
+	let first = first_run
+	let points = point_bytes <= run_bytes
+	if points { first = m.points_of_runs(first_run, tracks) }
+	m.put_offsets_header(tracks)
+	for k in 0..tracks { m.put_offsets(k, first[k], first[k + 1]) }
+	m.align_values()
+	if points && all_ones {
+		m.put_chunk(tile, chunk_kind(LAYOUT_POINTS, ALL_ONES), mut out)
+		return
+	}
+	for y in m.values { put_value(mut m.chunk, value, y) }
+	m.put_chunk(tile, chunk_kind(if points { LAYOUT_POINTS } else { LAYOUT_RUNS }, value), mut out)
+}
+
+/// Appends the value of every base of a tile, from the runs `from..to` of a track. Bases before the first run are 0.
+fn CutCollector.put_every_base(mut m: CutCollector, from: u64, to: u64, value: u64) {
+	let zeros = if from < to { m.offsets[from].to_u64() } else { TILE_BASES }
+	for _p in 0..zeros { put_value(mut m.chunk, value, 0) }
+	for i in from..to {
+		let stop = if i + 1 < to { m.offsets[i + 1].to_u64() } else { TILE_BASES }
+		for _p in m.offsets[i].to_u64()..stop { put_value(mut m.chunk, value, m.values[i]) }
+	}
+}
+
+/// Replaces the runs in `offsets` and `values` by every base that is not 0, and returns where each track's points begin.
+fn CutCollector.points_of_runs(mut m: CutCollector, first_run: [u64; 3], tracks: u64) -> [u64; 3] {
+	let offsets = std.mem.take(mut m.offsets)
+	let values = std.mem.take(mut m.values)
+	let first: [u64; 3] = [0, 0, 0]
+	for k in 0..tracks {
+		let to = first_run[k + 1]
+		for i in first_run[k]..to {
+			if values[i] == 0 { continue }
+			let stop = if i + 1 < to { offsets[i + 1] } else { TILE_BASES.to_u32() }
+			for p in offsets[i]..stop { m.offsets.push(p); m.values.push(values[i]) }
+		}
+		first[k + 1] = m.offsets.len()
+	}
+	first
+}
+
+/// A figwig file being written: chunks first, in order, then the tables. The next chunk belongs at byte `end`.
+struct Figwig { path: str, fd: i32, end: u64 = FIGWIG_HEADER, chunks: Vec<ChunkEntry> = [], sums: Vec<f64> = [] }
+
+fn Figwig.open(mut outs: Outputs, path: str) -> Figwig needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	Figwig { path: path.clone(), fd: outs.open(path)?.raw }
+}
+
+/// Stands for a file where none is wanted; nothing may be written to it.
+fn Figwig.none() -> Figwig { Figwig { path: "", fd: -1 } }
+
+fn zlib(d: [u8]) -> Vec<u8> { std.compress.deflate.deflate_zlib_level(d, 1) }
+
+/// Where the parts behind the chunks begin in the file, their end, and their checksum.
+struct FigwigTables { stats: u64, meta: u64, meta_len: u64, index: u64, end: u64, crc: u32 }
+
+/// Writes the tables behind the chunks, then the header. All tracks form one group.
+fn Figwig.finish(
+	f: Figwig, lay: Layout, tile: u64, meta: str, tracks: [TrackStats],
+) needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let t: Vec<u8> = []
+	for i in 0..lay.names.len() {
+		t.push_u16_le(lay.names[i].len().to_u16())
+		t.push_bytes(lay.names[i])
+		t.push_u64_le(lay.lens[i])
+	}
+	let stats_at = f.end + t.len()
+	for s in tracks {
+		t.push_u64_le(s.sum.to_bits())
+		t.push_u64_le(s.bases)
+		t.push_u64_le((if s.bases == 0 { 0.0 } else { s.low.to_f64() }).to_bits())
+		t.push_u64_le(s.high.to_f64().to_bits())
+	}
+	let meta_at = f.end + t.len()
+	t.push_bytes(std.bytes.of_str(meta))
+	let index_at = f.end + t.len()
+	t.push_u64_le(index_at + 8)
+	let crc = std.hash.crc32(t)
+	f.put_chunk_index(mut t)
+	f.put_tile_sums(tracks.len(), mut t)
+	t.push_u32_le(0)
+	let places = FigwigTables { stats: stats_at, meta: meta_at, meta_len: meta.len(), index: index_at, end: f.end + t.len(), crc }
+	let h = f.header(tile, lay.names.len(), tracks.len(), places)
+	let good = write_range(f.fd, f.end, t, true) && write_range(f.fd, 0, h, true)
+	if !closed(f.fd) || !good { fail wrong("cannot write ${f.path}") }
+}
+
+/// Appends the index of the only group: one run of bytes from the first to the last chunk, and what is known of each.
+fn Figwig.put_chunk_index(f: Figwig, mut t: Vec<u8>) {
+	let n = f.chunks.len()
+	let body: Vec<u8> = []
+	if n > 0 {
+		let bytes: u64 = 0
+		for x in f.chunks { bytes += x.size.to_u64() }
+		body.push_u64_le(f.chunks[0].tile.to_u64())
+		body.push_u64_le(f.chunks[n - 1].tile.to_u64())
+		body.push_u64_le(FIGWIG_HEADER)
+		body.push_u64_le(bytes)
+	}
+	let list: Vec<u8> = []
+	for x in f.chunks { list.push_u32_le(x.tile) }
+	for x in f.chunks { list.push(x.kind) }
+	for x in f.chunks { list.push_u32_le(x.size) }
+	for x in f.chunks { list.push_u32_le(x.raw) }
+	for x in f.chunks { list.push_u32_le(x.crc) }
+	let packed = zlib(list)
+	body.push_u32_le(n.to_u32())
+	body.push_u32_le(packed.len().to_u32())
+	body.push_bytes(packed)
+	t.push_u32_le(if n > 0 { 1 } else { 0 })
+	t.push_u32_le(std.hash.crc32(body))
+	t.push_bytes(body)
+}
+
+/// Appends the sum of each track in each chunk, or an empty table if they are not known.
+fn Figwig.put_tile_sums(f: Figwig, tracks: u64, mut t: Vec<u8>) {
+	if f.sums.len() != f.chunks.len() * tracks {
+		for _i in 0..3u64 { t.push_u32_le(0) }
+		return
+	}
+	let sums: Vec<u8> = []
+	for x in f.chunks { sums.push_u32_le(x.tile) }
+	for x in f.sums { sums.push_u32_le(x.to_f32().to_bits()) }
+	let packed = zlib(sums)
+	t.push_u32_le(f.chunks.len().to_u32())
+	t.push_u32_le(packed.len().to_u32())
+	t.push_u32_le(std.hash.crc32(packed))
+	t.push_bytes(packed)
+}
+
+/// The header of format 1.0, with one group and no zoom levels.
+fn Figwig.header(f: Figwig, tile: u64, sequences: u64, tracks: u64, tables: FigwigTables) -> Vec<u8> {
+	let h: Vec<u8> = []
+	h.push_bytes(std.bytes.of_str("FIGW"))
+	h.push_u16_le(1)
+	h.push_u16_le(0)
+	h.push_u32_le(tile.to_u32())
+	h.push_u16_le(1)
+	h.push_u16_le(1)
+	h.push_u32_le(sequences.to_u32())
+	h.push_u32_le(tracks.to_u32())
+	h.push_u32_le(1)
+	h.push_u32_le(tables.crc)
+	h.push_u64_le(f.end)
+	h.push_u64_le(tables.stats)
+	h.push_u64_le(tables.index)
+	h.push_u64_le(FIGWIG_HEADER)
+	h.push_u64_le(tables.meta)
+	h.push_u64_le(tables.meta_len)
+	h.push_u64_le(0)
+	h.push_u64_le(tables.end)
+	h.push_u32_le(0)
+	h.push_u32_le(1)
+	while h.len() < FIGWIG_HEADER { h.push(0) }
+	let crc = std.hash.crc32(h)
+	h.put_u32_le(FIGWIG_HEADER_CRC, crc)
+	h
+}
+
+/// Encodes sorted cuts of `Cuts.collect`, whose tiles are numbered from `first_tile`. There is a track per item of `stats`.
+@overflow(wrap)
+fn CutCollector.put_cell_cuts(
+	mut m: CutCollector, keys: [u64], first_tile: u64, mut out: EncodedTiles, mut stats: Vec<TrackStats>,
+) {
+	let begins: Vec<u32> = []
+	let slots: Vec<u32> = []
+	let i: u64 = 0
+	while i < keys.len() {
+		let tile = cell_cut_tile(keys[i])
+		begins.clear()
+		slots.clear()
+		m.offsets.clear()
+		m.values.clear()
+		while i < keys.len() && cell_cut_tile(keys[i]) == tile {
+			let row = cell_cut_row(keys[i])
+			let slot = row & (MOST_SLOTS - 1)
+			slots.push(slot.to_u32())
+			begins.push(m.offsets.len().to_u32())
+			while i < keys.len() && cell_cut_row(keys[i]) == row {
+				let j = i + 1
+				while j < keys.len() && keys[j] == keys[i] { j += 1 }
+				m.offsets.push(cell_cut_base(keys[i]).to_u32())
+				m.values.push((j - i).to_u32())
+				stats[slot].add(j - i, 1)
+				i = j
+			}
+		}
+		begins.push(m.offsets.len().to_u32())
+		m.put_sparse(stats.len(), first_tile + tile, slots, begins, mut out)
+	}
+}
+
+/// Byte counts of tracks are nearly all 0 and deflate to almost nothing, so in the choice of a layout they weigh this many
+/// times less than other bytes.
+const EMPTY_TRACK_SAVING: u64 = 64
+
+/// Encodes a tile of `n` tracks: the points of track `slots[i]` are `begins[i]..begins[i + 1]`. Of the two layouts for
+/// points it takes the one that figwig would.
+@overflow(wrap)
+fn CutCollector.put_sparse(mut m: CutCollector, n: u64, tile: u64, slots: [u32], begins: [u32], mut out: EncodedTiles) {
+	let high: u64 = 0
+	let sum: u64 = 0
+	for x in m.values { high = std.num.max(high, x.to_u64()); sum += x.to_u64() }
+	m.chunk.clear()
+	let as_differences = 4 * n / EMPTY_TRACK_SAVING + 8 + m.difference_bytes(slots.len(), begins)
+	let differences = as_differences <= 8 + 8 * slots.len() + 2 * m.offsets.len()
+	if differences {
+		m.put_offsets_header(n)
+		for i in 0..slots.len() { m.put_offsets(slots[i].to_u64(), begins[i].to_u64(), begins[i + 1].to_u64()) }
+	} else {
+		m.chunk.push_u32_le(slots.len().to_u32())
+		for x in slots { m.chunk.push_u32_le(x) }
+		for x in begins { m.chunk.push_u32_le(x) }
+		for x in m.offsets { m.chunk.push_u16_le((x & 65535).to_u16()) }
+	}
+	m.align_values()
+	let value = if high > 1 { value_type(high) } else { ALL_ONES }
+	if high > 1 { for x in m.values { put_value(mut m.chunk, value, x) } }
+	m.put_chunk(tile, chunk_kind(if differences { LAYOUT_POINTS } else { LAYOUT_LISTED_POINTS }, value), mut out)
+	out.sums.push(sum.to_f64())
+}
+
+/// Bytes of all offsets as differences: one each, and a second from 128 on. None needs a third, as a tile is short.
+@overflow(wrap)
+fn CutCollector.difference_bytes(m: CutCollector, tracks: u64, begins: [u32]) -> u64 {
+	let bytes = m.offsets.len()
+	for i in 0..tracks {
+		let last: u32 = 0
+		for j in begins[i].to_u64()..begins[i + 1].to_u64() {
+			if m.offsets[j] - last > 127 { bytes += 1 }
+			last = m.offsets[j]
+		}
+	}
+	bytes
+}

@@ -1,0 +1,69 @@
+/// Tests of the word that holds a placed fragment.
+namespace bloodmap
+
+test "a packed fragment gives back what it was made of" {
+	for (start, len, q, forward) in [
+		(0u64, 0u64, 0u64, false), (1, 1, 1, true), (4294967295, 65535, 60, true), (123456789, 2000, 60, false), (77, 256, 0, true),
+	] {
+		let x = pack_record(start, len, q, forward)
+		assert (start_in(x), length_of(x), quality_of(x), is_forward(x)) == (start, len, q, forward)
+	}
+	assert pack_record(3, 5, 7, true) == 3 * 16777216 + 5 * 256 + 7 * 4 + 2
+	assert pack_record(3, 5, 7, false) == 3 * 16777216 + 5 * 256 + 7 * 4
+	assert length_of(pack_record(9, 65537, 0, false)) == 1
+	assert start_in(pack_record(9, 65537, 0, false)) == 9
+}
+
+test "packed fragments sort by start, length, quality and strand" {
+	let last: u64 = 0
+	for start in [5u64, 6] {
+		for len in [255u64, 256] {
+			for q in [0u64, 60] {
+				for forward in [false, true] {
+					let x = pack_record(start, len, q, forward)
+					assert x > last
+					last = x
+				}
+			}
+		}
+	}
+}
+
+test "counters add up" {
+	let a = Stats { mapped: 5, unique: 3, moved_out: 2 }
+	a.add(Stats { mapped: 20, unique: 10, moved_out: 5 })
+	assert (a.mapped, a.unique, a.moved_out) == (25, 13, 7)
+	let none = Stats {}
+	assert (none.mapped, none.unique, none.moved_out) == (0, 0, 0)
+}
+
+/// Where the ends of a fragment `(start, end)` of the second sequence of `run_layout`, of 500 bases, are moved; (0, 0) if nothing is left.
+fn moved_to(z: Shift, start: u64, end: u64, single: bool, forward: bool) -> (u64, u64) {
+	let lay = run_layout()
+	let (from, len) = z.move_ends(lay, 1, lay.starts[1] + start, end - start, single, forward)
+	if len == 0 { (0, 0) } else { (from - lay.starts[1], from - lay.starts[1] + len) }
+}
+
+test "both ends of a pair are moved, and of a single read the one where it was cut" {
+	let z = Shift { start: 4, end: NONE - 4 }
+	for forward in [false, true] { assert moved_to(z, 100, 150, false, forward) == (104, 145) }
+	assert moved_to(z, 100, 150, true, true) == (104, 150) && moved_to(z, 100, 150, true, false) == (100, 145)
+	assert moved_to(Shift {}, 0, 500, false, true) == (0, 500) && moved_to(Shift {}, 0, 500, true, false) == (0, 500)
+}
+
+test "a fragment is left out if an end leaves its sequence or no base is left" {
+	let out = Shift { start: NONE - 2, end: 3 }
+	assert moved_to(out, 3, 497, false, true) == (0, 500)
+	assert moved_to(out, 2, 400, false, true) == (0, 0) && moved_to(out, 100, 498, false, true) == (0, 0)
+	assert moved_to(out, 2, 400, true, false) == (2, 403) && moved_to(out, 100, 498, true, true) == (97, 498)
+	let far = Shift { start: 0u64.wrapping_sub(1000), end: 0u64.wrapping_sub(1000) }
+	assert moved_to(far, 100, 200, false, true) == (0, 0)
+	let on = Shift { start: 5, end: NONE - 4 }
+	assert moved_to(on, 10, 21, false, true) == (15, 16)
+	for end in [20u64, 12] { assert moved_to(on, 10, end, false, true) == (0, 0) }
+}
+
+test "the most bases after a shift" {
+	assert Shift {}.longest(2000) == 2000 && Shift { start: 4, end: NONE - 4 }.longest(2000) == 2000
+	assert Shift { start: NONE - 9, end: 38 }.longest(2000) == 2048
+}

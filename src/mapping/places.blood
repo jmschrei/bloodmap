@@ -1,0 +1,49 @@
+/// Places of mates, which are the position of a mate's first base << 1 | its strand, and the fragments between two of them.
+namespace bloodmap
+
+/// Places of a mate at most this far apart are one locus: 8 bases on one strand, as places are positions << 1.
+const SAME_LOCUS: u64 = 16
+
+@inline(always)
+@overflow(wrap)
+fn same_locus(u: u64, v: u64) -> bool { (u ^ v) & 1 == 0 && v + SAME_LOCUS >= u && v <= u + SAME_LOCUS }
+
+/// The place of a mate of `len` bases whose leftmost one on the reference is at `start`.
+@inline(always)
+@overflow(wrap)
+fn place_from(start: u64, len: u64, forward: bool) -> u64 { if forward { start << 1 } else { ((start + len - 1) << 1) | 1 } }
+
+/// Where the leftmost of the `len` bases of a mate at `place` lies.
+@inline(always)
+@overflow(wrap)
+fn start_of(place: u64, len: u64) -> u64 { if (place & 1) == 0 { place >> 1 } else { (place >> 1) + 1 - len } }
+
+/// The place of a mate from that of one of its seeds, which begins at base `p` of the mate and at `pos` of the reference. `same`
+/// tells that both have it on one strand.
+@inline(always)
+@overflow(wrap)
+fn place_of(pos: u64, p: u64, same: bool) -> u64 { if same { (pos - p) << 1 } else { ((pos + p + SEED_K - 1) << 1) | 1 } }
+
+/// The place of a mate from a seed that occurs once: `found` is what `look_up_seed` returned for it, and `at` its first
+/// base in the mate << 1 | strand.
+@inline(always)
+@overflow(wrap)
+fn place_of_single(found: u64, at: u32) -> u64 {
+	place_of(found >> 3, (at >> 1).to_u64(), ((found >> 2) & 1) == (at & 1).to_u64())
+}
+
+/// The fragment between a place of each mate. False if there is none: a place is 0, the strands are the same, or the
+/// length or the sequence's end does not allow it.
+@inline(always)
+@overflow(wrap)
+fn fragment_between(
+	r: Rules, lay: Layout, place1: u64, place2: u64, mut start: u64, mut len: u64, mut forward: bool,
+) -> bool {
+	if place1 == 0 || place2 == 0 || ((place1 ^ place2) & 1) == 0 { return false }
+	forward = (place1 & 1) == 0
+	start = if forward { place1 >> 1 } else { place2 >> 1 }
+	let last = if forward { place2 >> 1 } else { place1 >> 1 }
+	if last < start + r.min_len - 1 || last + 1 > start + r.max_insert { return false }
+	len = last + 1 - start
+	inside(lay, start, len)
+}

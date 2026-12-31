@@ -1,0 +1,181 @@
+/// Tests of adapters: telling which one there is, and cutting it off.
+namespace bloodmap
+
+/// Where an adapter begins in a read, counted base by base: all of it with one mismatch in ten bases, or as much as there is room for.
+fn reads_adapter_at(adapter: [u8], d: [u8]) -> u64 {
+	for start in 0..d.len() {
+		let j = std.num.min(adapter.len(), d.len() - start)
+		if j < 3 { break }
+		let wrong: u64 = 0
+		for i in 0..j { if adapter[i] != d[start + i] & 223 { wrong += 1 } }
+		if wrong <= j / 10 { return start }
+	}
+	d.len()
+}
+
+test "an adapter is cut where it first follows with one mismatch in ten bases" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for size in [3u64, 9, 10, 12, 13, 20, 33, 60] {
+		let adapter = reads_letters(mut r, size, "ACGT")
+		let t = AdapterPattern.new(text_of(adapter))
+		for _i in 0..200u64 {
+			let read = reads_letters(mut r, r.below(80), "ACGTacgtN")
+			read.push_bytes(adapter.view_of()[0..r.below(size + 1)])
+			read.push_bytes(reads_letters(mut r, if r.below(2) == 0 { 0 } else { r.below(8) }, "ACGT"))
+			for _k in 0..r.below(1 + size / 8) { if read.len() > 0 { read[r.below(read.len())] = "ACGTN".byte(r.below(5)) } }
+			let d = b"AGC".to_vec()
+			d.push_bytes(read)
+			d.push_bytes(adapter)
+			assert t.cut(d, 3, read.len()) == reads_adapter_at(adapter, read)
+		}
+	}
+}
+
+test "an adapter is found in either case, and its first three bases are enough at the end" {
+	let t = AdapterPattern.new("CTGTCTCTTATA")
+	assert t.on && !AdapterPattern.none().on
+	assert t.cut(b"AAAAACTGTCTCTTATACC", 0, 19) == 5
+	assert t.cut(b"aaaaactgtctcttatacc", 0, 19) == 5
+	assert t.cut(b"AAAAACTGTATCTTATACC", 0, 19) == 5
+	assert t.cut(b"AAAAACTGTATCTAATACC", 0, 19) == 19
+	assert t.cut(b"AAAAACTG", 0, 8) == 5
+	assert t.cut(b"AAAAACT", 0, 7) == 7
+	assert t.cut(b"AAAAACTC", 0, 8) == 8
+	assert t.cut(b"CTGTCTCTTATA", 0, 12) == 0
+	assert t.cut(b"", 0, 0) == 0
+}
+
+/// A sample of these reads.
+fn reads_sampled(reads: [str]) -> ReadSample {
+	let s = ReadSample {}
+	let all = AdapterSet.new()
+	for x in reads { s.add(all, std.bytes.of_str(x)) }
+	s
+}
+
+test "reads that hold an adapter are counted once for each adapter" {
+	let s = reads_sampled([
+		"AAGATCGGAAGAGCAA", "AGATCGGAAGAGC", "AGATCGGAAGAGCAGATCGGAAGAGC", "CTGTCTCTTATA", "TGGAATTCTCGG", "TGGAATTCTCGGCTGTCTCTTATA",
+		"AGATCGGAAGAG", "GATCGGAAGAGC", "CTGTCTCTTATT", "CTGTCTCTTAT", "GGAATTCTCGG", "TGGAATTCTCG", "CTGTCTCTTGGAATTCTCGG", "",
+	])
+	assert s.reads == 14 && s.hits == [3, 2, 3]
+	assert s.shortest == 0 && s.longest == 26
+}
+
+test "the lengths of the shortest and the longest read" {
+	let s = reads_sampled(["ACGTA", "ACG", "ACGTAC", "ACGT"])
+	assert s.shortest == 3 && s.longest == 6
+	assert reads_sampled([""]).longest == 0
+}
+
+test "the commonest adapter, the first of equals" {
+	assert ReadSample {}.which() == NONE && ReadSample {}.share() == 0.0
+	let s = ReadSample { reads: 40, hits: [0, 0, 10], shortest: 5, longest: 5 }
+	assert s.which() == 2 && s.share() == 0.25
+	s.hits = [0, 10, 10]
+	assert s.which() == 1
+	s.hits = [9, 10, 8]
+	assert s.which() == 1 && s.share() == 0.25
+	s.hits = [1, 0, 0]
+	assert s.which() == 0
+}
+
+test "whether reads were trimmed is told from adapters, in one read of a thousand or more, and from lengths" {
+	assert ReadSample {}.state() == "unknown"
+	let s = ReadSample { reads: 1000, hits: [0, 1, 0], shortest: 50, longest: 50 }
+	assert s.state() == "untrimmed"
+	s.shortest = 49
+	assert s.state() == "partly trimmed"
+	s.reads = 1001
+	assert s.state() == "trimmed"
+	s.shortest = 50
+	assert s.state() == "no adapter seen"
+}
+
+test "the first reads of a file, with the part of them that is used" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let path = dir.join("x")?
+		std.sys.Fs.write(path, b"@a\r\nAACTGTCTCTTATA\r\n+\r\nIIIIIIIIIIIIII\r\n@CTGTCTCTTATA\r\nACGTA\r\n+\r\nIIIII\r\n".to_vec())?
+		let s = ReadSample.look(path, Piece.whole())?
+		assert s.reads == 2 && s.hits == [0, 1, 0] && s.shortest == 5 && s.longest == 14
+		let part = ReadSample.look(path, Piece { from: [3], to: [-1], minus: false })?
+		assert part.reads == 2 && part.hits == [0, 0, 0] && part.shortest == 2 && part.longest == 11
+		std.sys.Fs.write(path, b"@a\nTATAAGAGACAG\n+\nIIIIIIIIIIII\n".to_vec())?
+		assert ReadSample.look(path, Piece { from: [0], to: [-1], minus: true })?.hits == [0, 1, 0]
+		std.sys.Fs.write(path, std.compress.gzip.compress(b"@a\nACGT\n+\nIIII\n@b\nACGTA\n+\nIIIII"))?
+		let z = ReadSample.look(path, Piece.whole())?
+		assert z.reads == 2 && z.shortest == 4 && z.longest == 5
+		std.sys.Fs.write(path, [])?
+		assert ReadSample.look(path, Piece.whole())?.reads == 0
+	}
+}
+
+test "250000 reads are looked at, in as many parts as it takes" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let path = dir.join("x")?
+		let text: Vec<u8> = []
+		let record = b"@\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTA\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n"
+		for _i in 0..190000u64 { text.push_bytes(record) }
+		std.sys.Fs.write(path, text)?
+		assert text.len() > SAMPLED_BYTES && ReadSample.look(path, Piece.whole())?.reads == 190000
+		for _i in 0..60000u64 { text.push_bytes(record) }
+		text.push_bytes(b"@\nA\n+\nI\n")
+		std.sys.Fs.write(path, text)?
+		let s = ReadSample.look(path, Piece.whole())?
+		assert s.reads == 250000 && s.shortest == 41 && s.longest == 41
+	}
+}
+
+test "both mates are looked at if the report wants it or a single read's adapter is to be found" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let (one, two) = (dir.join("1")?, dir.join("2")?)
+		std.sys.Fs.write(one, b"@a\nACGT\n+\nIIII\n@b\nCTGTCTCTTATA\n+\nIIIIIIIIIIII\n".to_vec())?
+		std.sys.Fs.write(two, b"@a\nACG\n+\nIII\n".to_vec())?
+		let o = Options.new()
+		o.reads1 = [one.clone(), dir.join("none")?]
+		o.reads2 = [two.clone()]
+		provide { std.sys.Stdio.Capture } {
+			assert look_at_reads(o)?.len() == 0
+			o.qc = "x"
+			let looks = look_at_reads(o)?
+			assert looks.len() == 2 && looks[0].reads == 2 && looks[1].reads == 1 && looks[1].longest == 3
+			let said = std.sys.Stdio.CaptureControl.stderr_text()?
+			assert said.contains("First reads: partly trimmed, nextera adapter in 50") && said.contains(", 4 to 12 bases in the first 2.\n")
+			assert said.contains("Second reads: no adapter seen, 3 to 3 bases in the first 1.\n")
+			o.qc = ""
+			o.single = true
+			o.reads2 = []
+			assert look_at_reads(o)?.len() == 1
+			o.adapter = "ACGT"
+			assert look_at_reads(o)?.len() == 0
+			o.adapter = "auto"
+			o.reads1 = [dir.join("none")?]
+			assert look_at_reads(o)?[0].reads == 0
+		}
+	}
+}
+
+test "the adapter to cut is the one asked for or, for single reads, the one that is there" {
+	provide { std.sys.Stdio.Capture } {
+		let o = Options.new()
+		o.adapter = "ACGTA"
+		assert !choose_tail(o, []).on
+		o.single = true
+		assert choose_tail(o, []).len == 5
+		o.adapter = ""
+		assert !choose_tail(o, []).on
+		o.adapter = "auto"
+		assert choose_tail(o, [ReadSample { reads: 1000, hits: [0, 0, 1], shortest: 50, longest: 50 }]).len == 12
+		assert choose_tail(o, [ReadSample { reads: 1000, hits: [1, 0, 0], shortest: 50, longest: 50 }]).len == 13
+		assert !choose_tail(o, [ReadSample { reads: 1001, hits: [0, 0, 1], shortest: 50, longest: 50 }]).on
+		assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+		assert !choose_tail(o, [ReadSample {}]).on
+		assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("no adapter is cut; --adapter can name it")
+	}
+}

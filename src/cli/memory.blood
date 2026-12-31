@@ -1,0 +1,69 @@
+/// How much memory there is, to say so before a run becomes slow or is killed.
+namespace bloodmap
+
+/// The first number in a file of the kernel, or NONE.
+fn first_number(path: str, after: str) -> u64 needs { std.sys.Fs } {
+	let d = try { std.sys.Fs.read(path)? } catch { _ => return NONE }
+	let i = std.text.from_utf8_lossy(d).find(after) ?? NONE
+	if i == NONE { return NONE }
+	i += after.len()
+	while i < d.len() && d[i] == ' ' { i += 1 }
+	let x: u64 = 0
+	let from = i
+	while i < d.len() && d[i] >= '0' && d[i] <= '9' && i < from + 18 { x = 10 * x + (d[i] - '0').to_u64(); i += 1 }
+	if i == from { NONE } else { x }
+}
+
+/// Bytes that this process can use: what the machine has free, or less if its control groups set a limit, as
+/// job schedulers and containers do. In a container its own group can be the top one.
+fn free_memory() -> u64 needs { std.sys.Fs } {
+	let free = first_number("/proc/meminfo", "MemAvailable:")
+	if free != NONE { free = free * 1024 }
+	let d = try { std.sys.Fs.read("/proc/self/cgroup")? } catch { _ => return free }
+	for line in std.text.from_utf8_lossy(d).split("\n") {
+		if !line.starts_with("0::/") { continue }
+		let group = "/sys/fs/cgroup"
+		for name in line.split("/") {
+			if name.len() == 0 { continue }
+			if name != "0::" { group = "$group/$name" }
+			let most = first_number("$group/memory.max", "")
+			let used = first_number("$group/memory.stat", "anon ")
+			if most != NONE && used != NONE { free = std.num.min(free, if most > used { most - used } else { 0 }) }
+		}
+	}
+	free
+}
+
+/// Tenths of a gigabyte as text.
+fn gigabytes(x: u64) -> str { "${x / 1000000000}.${x / 100000000 % 10} GB" }
+
+/// How many CPUs this process may use, as its affinity says, which job schedulers set.
+fn own_cpus() -> u64 needs { std.sys.Fs } {
+	let d = try { std.sys.Fs.read("/proc/self/status")? } catch { _ => return 1 }
+	for line in std.text.from_utf8_lossy(d).split("\n") {
+		if !line.starts_with("Cpus_allowed:") { continue }
+		let n: u64 = 0
+		for c in std.bytes.of_str(line[13..line.len()]) {
+			let x = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { 0 }
+			n += ((x & 1) + ((x >> 1) & 1) + ((x >> 2) & 1) + (x >> 3)).to_u64()
+		}
+		return std.num.max(n, 1)
+	}
+	1
+}
+
+/// Stops a run whose index of `size` bytes does not fit, unless it is forced: it would read the index from disk over and over, for hours.
+fn demand_memory(size: u64, force: bool) needs { std.sys.Fs, std.sys.Stdio } fails { InputError } {
+	let free = free_memory()
+	if free >= size { return }
+	let state = "this index takes ${gigabytes(size)} of memory, and ${gigabytes(free)} can be used"
+	if force { std.sys.Stdio.eprintln("Note: $state."); return }
+	fail wrong("$state; ask for more, or try all the same with --force")
+}
+
+/// Warns if there is less memory than `need` bytes.
+fn warn_of_memory(need: u64, what: str, else_what: str) needs { std.sys.Fs, std.sys.Stdio } {
+	let free = free_memory()
+	if free >= need { return }
+	std.sys.Stdio.eprintln("Note: $what about ${gigabytes(need)} of memory, and ${gigabytes(free)} can be used; $else_what.")
+}

@@ -1,0 +1,180 @@
+/// Maps single reads: two long seeds, up to seven more where those leave doubt, and at last the
+/// first few of all k-mers that the index has. Without a mate to go by, a read is compared at all places that its seeds have.
+namespace bloodmap
+
+/// Parts of a read between whose borders more seeds are looked up.
+const SEED_STEPS: u64 = 8
+
+/// Fewest points, see `doubt_points`, with which the place of a single read counts as ambiguous. For a place that only the last seeds
+/// gave it is `DOUBTFUL`.
+const DOUBTFUL_ALONE: u64 = 108
+
+/// A read to map, what its seeds say, and where it was placed.
+struct SingleRead {
+	/// The bases that are compared, and how many the read has with those behind them.
+	read: ReadPlanes, whole: u64, code: u64, seeds: MateSeeds = MateSeeds {},
+	is_placed: bool = false, start: u64 = 0, forward: bool = false, errors: u64 = 0, gap: u64 = 0, quality: u64 = 0,
+}
+
+/// Reads waiting to be mapped, and the buffers that mapping them needs.
+struct SingleMapper {
+	reads: Vec<SingleRead> = [],
+	/// The reads that two seeds do not settle.
+	open: Vec<u32> = [],
+	/// Seeds to look up; their owners are the numbers of the reads.
+	seeds: SeedQueue = SeedQueue {},
+	addresses: Vec<u64> = [],
+	/// The places of one read, those of all, and where each one's begin.
+	own: Vec<u64> = [], places: Vec<u64> = [], begins: Vec<u64> = [],
+}
+
+@inline
+fn SingleMapper.push(mut z: SingleMapper, read: ReadPlanes, whole: u64, code: u64) { z.reads.push(SingleRead { read, whole, code }) }
+
+/// Looks up the seeds that were queued. With `every`, those that the index lacks say nothing.
+@overflow(wrap)
+fn SingleMapper.look_up(mut z: SingleMapper, d: [u8], ix: Index, every: bool) {
+	prefetch_buckets(d, ix, z.seeds.keys)
+	for j in 0..z.seeds.keys.len() {
+		let i = z.seeds.owners[j].to_u64()
+		let found = look_up_seed(d, ix, z.seeds.keys[j])
+		if (found == 0 && every) || z.reads[i].seeds.is_known(z.seeds.ats[j]) { continue }
+		z.reads[i].seeds.add(found, z.seeds.ats[j])
+	}
+	z.seeds.clear()
+}
+
+/// The errors of a read at `place`, `NONE` if there are more than `most`. `read` is on the strand of the place. With `gaps`, a read
+/// with more than `ERRORS_WITHOUT_GAP` errors may have a gap, of `gap` bases. `start` is where it begins.
+@inline
+@overflow(wrap)
+fn single_errors(
+	d: [u8], ix: Index, lay: Layout, read: ReadPlanes, place: u64, most: u64, gaps: bool, mut start: u64, mut gap: u64,
+) -> u64 {
+	let forward = (place & 1) == 0
+	start = start_of(place, read.len)
+	gap = 0
+	if !inside(lay, start, read.len) { return NONE }
+	let bits = differing(d, ix, read, 0, start, read.len)
+	let errors = direct_errors(bits, read.len, !forward)
+	if gaps && count_bits(bits) > ERRORS_WITHOUT_GAP {
+		let to: u64 = 0
+		let width: u64 = 0
+		let fewer = errors_with_outer_gap(d, ix, read, 0, start, read.len, forward, bits, most, mut to, mut width)
+		if fewer < errors && inside(lay, to, read.len) { errors = fewer; start = to; gap = width }
+	}
+	errors += read.unknown_errors()
+	if errors > most { NONE } else { errors }
+}
+
+/// Places a read at the best of `places`, with a quality of 0 if another is as good or too much speaks against it. For `late` see
+/// `place_open`.
+@overflow(wrap)
+fn SingleRead.place_at_best(mut p: SingleRead, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, places: [u64], late: bool) {
+	let turned = p.read.flip()
+	let tally = Tally.start(r.errors + 1)
+	for pass in 0..2u64 {
+		tally = Tally.start(r.errors + 1)
+		for place in places {
+			let start: u64 = 0
+			let gap: u64 = 0
+			let forward = (place & 1) == 0
+			let own = if forward { p.read } else { turned }
+			let errors = single_errors(d, ix, lay, own, place, r.errors, pass == 1, mut start, mut gap)
+			if errors == NONE { continue }
+			if errors < tally.best {
+				p.start = start
+				p.forward = forward
+				p.errors = errors
+				p.gap = gap
+			}
+			tally.add(errors)
+		}
+		if tally.best_count > 0 && tally.best <= ERRORS_WITHOUT_GAP { break }
+	}
+	p.is_placed = tally.best_count > 0
+	if tally.best_count != 1 { p.quality = 0; return }
+	let votes = p.seeds.votes_on(d, place_from(p.start, p.read.len, p.forward))
+	let points = doubt_points(p.read.len, events(p.errors, p.gap), p.gap, tally.margin(), votes, Votes {}, false)
+	let quality = single_quality(logs, AlignedMate { tally, len: p.read.len, errors: p.errors }, r.errors)
+	let limit = if late { DOUBTFUL } else { DOUBTFUL_ALONE }
+	p.quality = if points >= limit { 0 } else { std.num.min(std.num.max(quality, LISTED_QUALITY), UNSURE_QUALITY) }
+	if p.quality == 0 || p.errors < 2 || p.gap > 0 { return }
+	let to = moved_by_end_gap(d, ix, if p.forward { p.read } else { turned }, p.start, p.forward)
+	if inside(lay, to, p.read.len) { p.start = to }
+}
+
+/// Compares the reads in `open` at all places of their seeds. `late` tells that these are the last seeds.
+@overflow(wrap)
+fn SingleMapper.place_open(mut z: SingleMapper, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, late: bool) {
+	z.addresses.clear()
+	for i in z.open { z.reads[i.to_u64()].seeds.queue_lists(mut z.addresses) }
+	prefetch(d, z.addresses)
+	z.addresses.clear()
+	z.places.clear()
+	z.begins.clear()
+	for i in z.open {
+		z.begins.push(z.places.len())
+		seed_places(d, z.reads[i.to_u64()].seeds, MOST_PLACES, mut z.own)
+		for place in z.own { z.places.push(place); z.addresses.push(reference_word(ix, place >> 1)) }
+	}
+	z.begins.push(z.places.len())
+	prefetch(d, z.addresses)
+	for j in 0..z.open.len() {
+		z.reads[z.open[j].to_u64()].place_at_best(d, ix, r, lay, logs, z.places.view_of()[z.begins[j]..z.begins[j + 1]], late)
+	}
+}
+
+/// Finds the places of the waiting reads.
+@overflow(wrap)
+fn SingleMapper.map(mut z: SingleMapper, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs) {
+	for i in 0..z.reads.len() {
+		let len = z.reads[i].read.len
+		if len < SEED_SPAN { continue }
+		z.seeds.push_near(z.reads[i].read, 0, i)
+		z.seeds.push_near(z.reads[i].read, std.num.min(len - SEED_SPAN, SEED_SPAN), i)
+	}
+	z.look_up(d, ix, false)
+	z.addresses.clear()
+	for i in 0..z.reads.len() {
+		if z.reads[i].seeds.votes > 0 { z.addresses.push(reference_word(ix, z.reads[i].seeds.place >> 1)) }
+	}
+	prefetch(d, z.addresses)
+	z.open.clear()
+	for i in 0..z.reads.len() { if !z.reads[i].settle(d, ix, r, lay) { z.open.push(i.to_u32()) } }
+	for i in z.open {
+		let read = z.reads[i.to_u64()].read
+		if read.len < SEED_SPAN { continue }
+		for j in 1..SEED_STEPS { z.seeds.push_near(read, j * (read.len - SEED_SPAN) / SEED_STEPS, i.to_u64()) }
+	}
+	z.look_up(d, ix, false)
+	z.place_open(d, ix, r, lay, logs, false)
+	z.open.clear()
+	for i in 0..z.reads.len() {
+		if z.reads[i].is_placed { continue }
+		z.open.push(i.to_u32())
+		z.reads[i].seeds = MateSeeds {}
+		z.seeds.push_all(z.reads[i].read, i)
+	}
+	z.look_up(d, ix, true)
+	z.place_open(d, ix, r, lay, logs, true)
+}
+
+/// Places a read whose first two seeds have the same only place, if it has at most one error there.
+@inline
+@overflow(wrap)
+fn SingleRead.settle(mut p: SingleRead, d: [u8], ix: Index, r: Rules, lay: Layout) -> bool {
+	if p.seeds.votes < 2 || p.seeds.other != 0 || p.seeds.lists > 0 { return false }
+	let forward = (p.seeds.place & 1) == 0
+	let start: u64 = 0
+	let gap: u64 = 0
+	let own = if forward { p.read } else { p.read.flip() }
+	let errors = single_errors(d, ix, lay, own, p.seeds.place, std.num.min(1, r.errors), false, mut start, mut gap)
+	if errors == NONE { return false }
+	p.is_placed = true
+	p.start = start
+	p.forward = forward
+	p.errors = errors
+	p.quality = BEST_QUALITY
+	true
+}

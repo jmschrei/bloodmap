@@ -1,0 +1,139 @@
+/// Tests of the bins that fragments wait in.
+namespace bloodmap
+
+/// A style without options: paired reads, no barcodes, all fragments written as they are.
+fn files_style() -> Style {
+	Style {
+		quality: 0, dedup: false, cells: false, packed: false, even: false, counted: false, copies_known: true,
+		bc_len: 16, names: Translation.none(), gz: false, tabix: "",
+		marks: CutSettings {
+			on: false, cells: false, single: false, shift: Shift {}, quality: false, mito: NONE, cell_list: CellList.none(),
+		},
+	}
+}
+
+/// The fragments of a bin, from the stores of all workers, sorted.
+fn files_stored(all: [Store], bin: u64, per: u64) -> Vec<u64> {
+	let out: Vec<u64> = []
+	for s in all { s.collect(bin, per, mut out) }
+	out.sort_u64()
+	out
+}
+
+test "the bin of a place is the last that starts at or before it" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let pages = 40u64
+	let bounds: Vec<u64> = [0]
+	let wide = if seed % 2 == 0 { pages * PAD } else { 3 * PAD }
+	for _i in 1..BINS { bounds.push(r.pick(wide) << 24) }
+	if seed % 4 > 1 { for i in 500..BINS { bounds[i] = NONE >> 24 << 24 } }
+	bounds.sort_u64()
+	let b = Borders.new(bounds.clone(), pages)
+	let places: Vec<u64> = [0, 255, (pages * PAD) << 24]
+	for i in 0..BINS { if bounds[i] < (pages * PAD) << 24 { places.push(bounds[i]); if bounds[i] > 0 { places.push(bounds[i] - 1) } } }
+	for _i in 0..1000u64 { places.push((r.pick(pages * PAD) << 24) | r.pick(1 << 24)) }
+	for i in 0..pages { places.push((i * PAD) << 24); places.push(((i + 1) * PAD << 24) - 1) }
+	for x in places {
+		let want: u64 = 0
+		for i in 0..BINS { if bounds[i] <= x { want = i } }
+		assert b.find(x) == want
+	}
+}
+
+test "borders share the fragments of all workers equally and are whole positions" {
+	let workers: Vec<Worker> = [Worker.new(), Worker.new()]
+	for i in 0..2 * BINS { workers[i % 2].out.push(((10 * i + 5) << 24) | 77) }
+	let b = choose_bounds(workers)
+	assert b.len() == BINS
+	assert b[0] == 0
+	for i in 1..BINS { assert b[i] == (20 * i + 5) << 24 }
+}
+
+test "without fragments all lie in the first bin" {
+	let b = choose_bounds([Worker.new()])
+	assert b.len() == BINS && b[0] == 0
+	for i in 1..BINS { assert b[i] == NONE >> 24 << 24 }
+	assert Borders.new(move b, 4).find((4 * PAD) << 24) == 0
+}
+
+test "a bin gives back what was put into it" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let s = files_style()
+	s.cells = seed % 2 == 1
+	let per = s.width()
+	let bounds: Vec<u64> = []
+	for i in 0..BINS { bounds.push((64 * i) << 24) }
+	let borders = Borders.new(move bounds, 2)
+	let k = Worker.new()
+	let want: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(BINS, [])
+	assert k.store.words(3, per) == 0
+	assert files_stored([Store.new()], 3, per).len() == 0
+	for n in [1u64, 254, 1, 3000, 0, 127, 255, 256] {
+		for _i in 0..n {
+			let bin = if r.pick(2) == 0 { 3 } else { r.pick(BINS) }
+			let x = ((64 * bin + r.pick(64)) << 24) | r.pick(1 << 24)
+			k.out.push(x)
+			want[bin].push(x)
+			if s.cells { let c = r.pick(1 << 40); k.out_bc.push(c); want[bin].push(c) }
+		}
+		k.moved = 1
+		k.bin(borders, s)
+		assert k.out.len() == 0 && k.out_bc.len() == 0 && k.moved == 0
+		assert k.store.words(3, per) == want[3].len()
+	}
+	for bin in 0..BINS {
+		want[bin].sort_u64()
+		assert k.store.words(bin, per) == want[bin].len()
+		assert files_stored([Store.new(), k.store.clone()], bin, per) == want[bin]
+	}
+}
+
+test "a store uses more than one block" {
+	let s = files_style()
+	s.even = true
+	let k = Worker.new()
+	let full = BLOCK_WORDS / SLAB * (SLAB - 1)
+	let n: u64 = 0
+	for (more, blocks) in [(full, 1u64), (1, 2), (999, 2)] {
+		for i in n..n + more { k.out.push(((2 << 20) | i) << 24) }
+		n += more
+		k.bin(Borders { bounds: [], spans: [] }, s)
+		assert k.store.blocks.len() == blocks && k.store.words(2, 1) == n && k.store.words(1, 1) == 0
+	}
+	let got = files_stored([std.mem.replace(mut k.store, Store.new())], 2, 1)
+	assert got.len() == n
+	for i in 0..n { assert got[i] == ((2 << 20) | i) << 24 }
+}
+
+test "even bins have 2^20 bases each and cover the axis" {
+	let s = files_style()
+	s.even = true
+	assert s.bins() == EVEN
+	let k = Worker.new()
+	let last = ((AXIS - 1) << 24) | 9
+	k.out = [5, ((1 << 20) - 1) << 24, 1 << 44, last]
+	k.bin(Borders { bounds: [], spans: [] }, s)
+	assert files_stored([k.store.clone()], 0, 1) == [5, ((1 << 20) - 1) << 24]
+	assert files_stored([k.store.clone()], 1, 1) == [1 << 44]
+	assert files_stored([k.store.clone()], EVEN - 1, 1) == [last]
+}
+
+test "a packed fragment keeps its place in the bin, its length, barcode and whether its quality passes" {
+	let x = pack_record((5 << 20) | 1048575, 2047, 30, true)
+	assert pack_cell(x, 4294967295, 30) == NONE
+	assert pack_cell(x, 4294967295, 31) == NONE - 1
+	assert pack_cell(pack_record(7 << 20, 0, 0, false), 0, 1) == 0
+	assert pack_cell(pack_record((7 << 20) | 3, 100, 0, false), 9, 1) == (3 << 44) | (100 << 33) | (9 << 1)
+}
+
+test "fragments move with their sequence, each once" {
+	let old = Layout { starts: [PAD, 3 * PAD], lens: [100, 200], names: [['a'], ['b']], page: [NO_SEQ, 0, NO_SEQ, 1, NO_SEQ, NO_SEQ] }
+	let new = Layout { starts: [3 * PAD, PAD], lens: [100, 200], names: [['a'], ['b']], page: [NO_SEQ, 1, NO_SEQ, 0, NO_SEQ, NO_SEQ] }
+	let k = Worker.new()
+	k.out = [pack_record(PAD + 7, 50, 9, true), pack_record(3 * PAD + 8, 60, 8, false)]
+	k.reorder(old, new)
+	assert k.out == [pack_record(3 * PAD + 7, 50, 9, true), pack_record(PAD + 8, 60, 8, false)]
+	k.out.push(pack_record(PAD, 70, 0, true))
+	k.reorder(old, new)
+	assert k.out == [pack_record(3 * PAD + 7, 50, 9, true), pack_record(PAD + 8, 60, 8, false), pack_record(3 * PAD, 70, 0, true)]
+}

@@ -1,0 +1,120 @@
+/// Dividing bins that hold far more fragments than others, as that of chrM can, so that threads share them.
+namespace bloodmap
+
+/// What one thread sorts and writes at once: bin `slot` of the stores, which is part `part` of the genome's bin `bin`.
+@derive(Copy)
+struct BinPart { slot: u64, bin: u64, part: u64 = 0 }
+
+fn BinPart.whole(bin: u64) -> BinPart { BinPart { slot: bin, bin } }
+
+/// Bits for the number of a part in its key.
+const SPLIT_BITS: u64 = 20
+
+/// A number that sorts parts in the order of the genome.
+fn BinPart.key(p: BinPart) -> u64 { (p.bin << SPLIT_BITS) | p.part }
+
+/// Fragments above which a bin is divided, and those of a part, unless bins hold as many on average.
+const CROWDED: u64 = 2097152
+
+/// The start of a stored fragment in its bin of 2^20 bases.
+@inline(always)
+@overflow(wrap)
+fn start_in_bin(x: u64, packed: bool) -> u64 { if packed { x >> 44 } else { (x >> 24) & (EVEN_BASES - 1) } }
+
+/// Bases of an even bin.
+const EVEN_BASES: u64 = 1048576
+
+/// Counts the fragments of a bin by their start.
+@overflow(wrap)
+fn Store.count_starts(s: Store, bin: u64, per: u64, packed: bool) -> Vec<u32> {
+	let n: Vec<u32> = Vec.filled<u32>(EVEN_BASES, 0)
+	if bin >= s.last.len() { return n }
+	let i = s.last[bin].to_u64()
+	let end = s.fill[bin].to_u64()
+	while i != 0 {
+		let at = (i - 1) % (BLOCK_WORDS / SLAB) * SLAB
+		let b = s.blocks[(i - 1) / (BLOCK_WORDS / SLAB)].view_of()
+		let j = at + 1
+		while j < at + end { n[start_in_bin(b[j], packed)] += 1; j += per }
+		i = b[at]
+		end = 1 + (SLAB - 1) / per * per
+	}
+	n
+}
+
+/// Moves the fragments of a bin to the bins `first + parts[start]`. Its slabs are used again, so this needs little more memory.
+@overflow(wrap)
+fn Store.divide(mut s: Store, bin: u64, per: u64, packed: bool, first: u64, parts: [u32]) {
+	if bin >= s.last.len() { return }
+	let i = s.last[bin].to_u64()
+	let end = s.fill[bin].to_u64()
+	s.last[bin] = 0
+	s.fill[bin] = SLAB.to_u32()
+	s.count[bin] = 0
+	let words: Vec<u64> = []
+	while i != 0 {
+		let at = (i - 1) % (BLOCK_WORDS / SLAB) * SLAB
+		words.clear()
+		for w in s.blocks[(i - 1) / (BLOCK_WORDS / SLAB)].view_of()[at..at + end] { words.push(w) }
+		s.free.push((i - 1).to_u32())
+		i = words[0]
+		let j: u64 = 1
+		while j < end {
+			let to = first + parts[start_in_bin(words[j], packed)].to_u64()
+			if s.fill[to].to_u64() + per > SLAB { s.grow(to) }
+			let slab = (s.last[to] - 1).to_u64()
+			let place = slab % (BLOCK_WORDS / SLAB) * SLAB + s.fill[to].to_u64()
+			for w in 0..per { s.blocks[slab / (BLOCK_WORDS / SLAB)][place + w] = words[j + w] }
+			s.fill[to] += per.to_u32()
+			j += per
+		}
+		end = 1 + (SLAB - 1) / per * per
+	}
+}
+
+/// The part of every start, where a new part begins once the one before has `most` fragments, and the number of parts. Fragments of
+/// one start stay together, so that duplicates do.
+@overflow(wrap)
+fn part_starts(counts: [u64], most: u64) -> (Vec<u32>, u64) {
+	let parts: Vec<u32> = []
+	let (part, held) = (0u64, 0u64)
+	for n in counts {
+		if n > 0 && held > 0 && held + n > most { part += 1; held = 0 }
+		held += n
+		parts.push(part.to_u32())
+	}
+	(parts, part + 1)
+}
+
+/// Divides the bins with more than `crowded` fragments, and returns what there is to write, in the order of the genome. Only even bins
+/// are divided: the others were chosen to hold equal shares.
+@overflow(wrap)
+fn divide_bins(mut all: Vec<Store>, s: Style, crowded: u64) -> Vec<BinPart> needs { std.tasks.Tasks } {
+	let out: Vec<BinPart> = []
+	let per = s.width()
+	let slots = s.bins()
+	let (total, bins) = (0u64, Vec.filled<u64>(slots, 0))
+	for b in 0..slots {
+		for i in 0..all.len() { bins[b] += all[i].words(b, per) / per }
+		total += bins[b]
+	}
+	let most = std.num.max(crowded, 4 * total / slots)
+	for b in 0..slots {
+		if bins[b] <= most || !(s.packed || s.even) { out.push(BinPart.whole(b)); continue }
+		let sums = std.sync.Mutex.new(Vec.filled<u64>(EVEN_BASES, 0))
+		std.tasks.par_for_chunks_mut(mut all.view_of_mut(), 1, { _id, mut one =>
+			let mine = one[0].count_starts(b, per, s.packed)
+			sums.with({ mut n => for i in 0..EVEN_BASES { n[i] += mine[i].to_u64() } })
+		})
+		let counts = std.sync.Mutex.into_inner(move sums)
+		let (parts, n) = part_starts(counts, most / 2)
+		let first = slots
+		slots += n
+		std.tasks.par_for_chunks_mut(mut all.view_of_mut(), 1, { _id, mut one =>
+			one[0].widen(first + n)
+			one[0].divide(b, per, s.packed, first, parts)
+		})
+		for i in 0..n { out.push(BinPart { slot: first + i, bin: b, part: i }) }
+	}
+	out
+}

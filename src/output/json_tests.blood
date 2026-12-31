@@ -1,0 +1,49 @@
+/// Tests of numbers and JSON as text.
+namespace bloodmap
+
+test "a JSON string has quotes and backslashes escaped and no control characters" {
+	assert json_text(std.bytes.of_str("")) == "\"\""
+	assert json_text(std.bytes.of_str("chr 1")) == "\"chr 1\""
+	assert json_text(['a', '"', 'b', '\\', 'c']) == r#""a\"b\\c""#
+	assert json_text(['a', 9, 10, 31, 32, 'b']) == "\"a b\""
+}
+
+test "a JSON string of bytes that are no text" {
+	assert json_text(['a', 255]) == "\"?\""
+}
+
+test "numbers that wrapped are negative" {
+	assert signed(0) == "0"
+	assert signed(12) == "12"
+	assert signed(NONE) == "-1"
+}
+
+test "decimals are rounded and padded" {
+	assert decimal(0.0, 4) == "0.0000"
+	assert decimal(1.0, 1) == "1.0"
+	assert decimal(0.05, 2) == "0.05"
+	assert decimal(3.14159, 4) == "3.1416"
+	assert decimal(0.12346, 3) == "0.123"
+	assert decimal(0.99996, 4) == "1.0000"
+	assert decimal(12.0625, 3) == "12.063"
+}
+
+test "a ratio, or what stands for it where there is nothing to divide by" {
+	assert ratio(1.0, 3.0, "null") == "0.3333"
+	assert ratio(1.0, 0.0, "null") == "null"
+	assert ratio(0.0, 0.5, "null") == "0.0000"
+}
+
+test "values" {
+	assert quoted("a") == "\"a\""
+	assert json_if(true, "7") == "7"
+	assert json_if(false, "7") == "null"
+}
+
+test "an object has commas between its entries only" {
+	let j = JsonObject {}
+	j.put("a", "\"x\"")
+	j.put_count("b", 12)
+	assert j.finish("c", "null") == "{\n\t\"a\": \"x\",\n\t\"b\": 12,\n\t\"c\": null\n}\n"
+	assert (JsonObject {}).finish("c", "1") == "{\n\t\"c\": 1\n}\n"
+}

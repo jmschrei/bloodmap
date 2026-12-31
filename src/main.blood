@@ -1,0 +1,60 @@
+/// bloodmap: maps ATAC-seq reads to fragments, peaks and signal.
+namespace bloodmap
+
+const VERSION: str = "0.1.0"
+
+/// The error number for a lack of memory.
+const ENOMEM: i32 = 12
+
+fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+	let a = std.os.args()
+	provide { std.tasks.PoolTasks, Memory } {
+		try { command(a)? } catch {
+			InputError { message } => { give_up(message) }
+			std.sys.IoError { .. } => { give_up("cannot read or write a file") }
+			std.os.Errno { code } => {
+				give_up(if code == ENOMEM { "there is not enough memory for the index" }
+					else { "cannot open a file, or it changed while it was read" })
+			}
+		}
+	}
+}
+
+/// Ends the program with a message.
+fn give_up(m: str) needs { std.sys.Stdio, std.os.Libc } {
+	std.sys.Stdio.eprintln("bloodmap: $m")
+	std.os.exit(1)
+}
+
+/// Does what the arguments say.
+fn command(a: [str])
+	needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, Memory, std.tasks.Tasks }
+	fails { std.sys.IoError, std.os.Errno, InputError }
+{
+	if a.len() == 0 {
+		std.sys.Stdio.eprintln(usage(0))
+		std.os.exit(1)
+	}
+	if a[0] == "skill" { return run_skill(a[1..a.len()])? }
+	let o = Options.parse(a)?
+	if o.help {
+		std.sys.Stdio.write_out(usage(o.command))?
+		return
+	}
+	if o.version {
+		std.sys.Stdio.write_out("$VERSION\n")?
+		return
+	}
+	note_old_skill()
+	for x in o.notes { std.sys.Stdio.eprintln("Note: $x") }
+	if o.command == INDEX && !o.check {
+		o.check_files()?
+		return build_index(o)?
+	}
+	if !(std.sys.Fs.exists(o.index) ?? false) { fail wrong("cannot find ${o.index}") }
+	let regular = try { std.sys.Fs.stat(follow(o.index))?.kind == std.sys.FileKind.File } catch { _ => false }
+	if !regular { fail wrong("the index ${o.index} is not a file") }
+	if o.check { return check_index(o)? }
+	if o.command == PEAKS { return run_fragments(o)? }
+	run(o)?
+}

@@ -1,0 +1,191 @@
+/// Adapters: which one a library has, whether its reads were trimmed before, and cutting them off single reads.
+/// Paired reads need no adapter for that: their mates overlap where they ran into it.
+namespace bloodmap
+
+/// The three that ENCODE's pipeline looks for, in its order.
+const ADAPTERS: [(str, str); 3] = [("illumina", "AGATCGGAAGAGC"), ("nextera", "CTGTCTCTTATA"), ("small_rna", "TGGAATTCTCGG")]
+
+/// Reads of each mate that are looked at to learn about their length and adapters.
+const SAMPLED_READS: u64 = 250000
+
+/// The fewest bases of an adapter that are cut from the end of a read.
+const SHORTEST_CUT: u64 = 3
+
+const LONGEST_ADAPTER: u64 = 60
+
+/// The adapter to cut off reads, if `on`: `at` has a bit for each of its `len` places, by the letter that they hold.
+struct AdapterPattern { on: bool = false, len: u64 = 0, at: Vec<u64> = [] }
+
+fn AdapterPattern.none() -> AdapterPattern { AdapterPattern {} }
+
+/// The pattern of an adapter in upper case. It finds letters of either case.
+fn AdapterPattern.new(adapter: str) -> AdapterPattern {
+	let t = AdapterPattern { on: true, len: adapter.len(), at: Vec.filled<u64>(256, 0) }
+	let b = std.bytes.of_str(adapter)
+	for i in 0..b.len() {
+		t.at[b[i].to_u64()] = t.at[b[i].to_u64()] | (1u64 << i)
+		t.at[b[i].to_u64() + 32] = t.at[b[i].to_u64()]
+	}
+	t
+}
+
+/// How long a read is without the adapter: the first place where all of it follows, or as much as there is room for, with
+/// one mismatch in ten bases, as `cutadapt -e 0.1 -O 3` allows (which also allows for insertions and deletions). Bit j of
+/// `row[e]` says whether the last j + 1 bases are the first ones of the adapter but for at most e of them.
+@overflow(wrap)
+fn AdapterPattern.cut(t: AdapterPattern, d: [u8], from: u64, len: u64) -> u64 {
+	let row: [u64; 7] = [0; 7]
+	let most = t.len / 10
+	let last = 1u64 << (t.len - 1)
+	for i in 0..len {
+		let m = t.at[d[from + i].to_u64()]
+		let old = row[0]
+		row[0] = ((old << 1) | 1) & m
+		for e in 1..most + 1 {
+			let was = row[e]
+			row[e] = (((was << 1) | 1) & m) | ((old << 1) | 1)
+			old = was
+		}
+		if (row[most] & last) != 0 { return i + 1 - t.len }
+	}
+	let j = std.num.min(t.len - 1, len)
+	while j >= SHORTEST_CUT {
+		if ((row[j / 10] >> (j - 1)) & 1) == 1 { return len - j }
+		j -= 1
+	}
+	len
+}
+
+/// What the first reads of a file look like: their number, how many hold each of `ADAPTERS`, and the lengths of the shortest
+/// and the longest.
+struct ReadSample { reads: u64 = 0, hits: [u64; 3] = [0; 3], shortest: u64 = 0, longest: u64 = 0 }
+
+/// The number of the commonest adapter in `ADAPTERS`, or NONE where none was seen.
+fn ReadSample.which(s: ReadSample) -> u64 {
+	let k = NONE
+	for i in 0..3u64 { if s.hits[i] > 0 && (k == NONE || s.hits[i] > s.hits[k]) { k = i } }
+	k
+}
+
+/// The share of the reads that hold the commonest adapter.
+fn ReadSample.share(s: ReadSample) -> f64 {
+	let k = s.which()
+	if k == NONE { 0.0 } else { s.hits[k].to_f64() / s.reads.to_f64() }
+}
+
+/// Whether the reads were trimmed, in words. A few reads hold twelve such bases by chance or from the genome, so less than one
+/// in a thousand counts as none.
+fn ReadSample.state(s: ReadSample) -> str {
+	if s.reads == 0 { return "unknown" }
+	let found = s.share() >= ADAPTER_SHARE
+	let cut = s.shortest < s.longest
+	if found && cut { return "partly trimmed" }
+	if found { "untrimmed" } else if cut { "trimmed" } else { "no adapter seen" }
+}
+
+/// All of `ADAPTERS` as one pattern, one after the other: `at` as in `AdapterPattern`, and the bits of the first and last base
+/// of each.
+struct AdapterSet { at: Vec<u64>, firsts: u64 = 0, lasts: [u64; 3] = [0; 3] }
+
+fn AdapterSet.new() -> AdapterSet {
+	let t = AdapterSet { at: Vec.filled<u64>(256, 0) }
+	let n: u64 = 0
+	for k in 0..ADAPTERS.len() {
+		let b = std.bytes.of_str(ADAPTERS[k].1)
+		t.firsts = t.firsts | (1u64 << n)
+		for i in 0..b.len() { t.at[b[i].to_u64()] = t.at[b[i].to_u64()] | (1u64 << (n + i)) }
+		n += b.len()
+		t.lasts[k] = 1u64 << (n - 1)
+	}
+	t
+}
+
+/// Counts a read and the adapters that it holds without a mismatch.
+fn ReadSample.add(mut s: ReadSample, all: AdapterSet, bases: [u8]) {
+	let last = all.lasts[0] | all.lasts[1] | all.lasts[2]
+	let (x, seen) = (0u64, 0u64)
+	for c in bases {
+		x = ((x << 1) | all.firsts) & all.at[c.to_u64()]
+		seen = seen | (x & last)
+	}
+	for k in 0..3u64 { if (seen & all.lasts[k]) != 0 { s.hits[k] += 1 } }
+	s.shortest = if s.reads == 0 { bases.len() } else { std.num.min(s.shortest, bases.len()) }
+	s.longest = std.num.max(s.longest, bases.len())
+	s.reads += 1
+}
+
+/// Bytes of text that are decoded at a time to look at the first reads.
+const SAMPLED_BYTES: u64 = 64 * SAMPLED_READS
+
+/// Looks at the first reads of a file, up to where it is damaged. A pipe is left alone, as it can be read only once.
+fn ReadSample.look(path: str, span: Piece) -> ReadSample needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let out = ReadSample {}
+	let s = Stream.open(0, [path.clone()])?
+	defer s.close()
+	if s.sizes[0] == 0 { return out }
+	let all = AdapterSet.new()
+	let r = s.reader()
+	let g = DecodedPiece.new([], 0, 0)
+	let part: Vec<u8> = []
+	let rest: Vec<u8> = []
+	let line: u64 = 0
+	while !g.end_of_file && r.fill(SAMPLED_BYTES, mut g).len() == 0 {
+		rest.push_bytes(g.text)
+		let from: u64 = 0
+		loop {
+			let to = std.bytes.find_byte(rest, from, rest.len(), '\n')
+			if to >= rest.len() { break }
+			if line % 4 == 1 {
+				let end = if to > from && rest[to - 1] == '\r' { to - 1 } else { to }
+				span.cut(rest, from, end - from, true, mut part)
+				out.add(all, part)
+				if out.reads == SAMPLED_READS { return out }
+			}
+			line += 1
+			from = to + 1
+		}
+		let left = rest.view_of()[from..rest.len()].to_vec()
+		rest = move left
+	}
+	out
+}
+
+/// Looks at the first file of each mate, both at the same time. One that cannot be read counts as one without reads; the
+/// error is reported where the run opens it.
+fn sample_reads(o: Options) -> Vec<ReadSample> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let out: Vec<ReadSample> = [ReadSample {}]
+	if !o.single { out.push(ReadSample {}) }
+	std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 1, { i, mut ws =>
+		let (path, span) = if i == 0 { (o.reads1[0].clone(), o.span1.clone()) } else { (o.reads2[0].clone(), o.span2.clone()) }
+		ws[0] = try { ReadSample.look(path, span)? } catch { _ => ReadSample {} }
+	})
+	out
+}
+
+/// Looks at the first reads, if the report wants to know them or the adapter of single reads is to be found, and prints what
+/// they are like.
+fn look_at_reads(o: Options) -> Vec<ReadSample> needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	if o.qc.len() == 0 && !(o.single && o.adapter == "auto") { return [] }
+	let looks = sample_reads(o)?
+	for i in 0..looks.len() {
+		let k = looks[i].which()
+		let which = if i == 0 { "First" } else { "Second" }
+		let adapter = if k == NONE { "" } else { ", ${ADAPTERS[k].0} adapter in ${ratio(100.0 * looks[i].share(), 1.0, "0")}%" }
+		let lengths = "${looks[i].shortest} to ${looks[i].longest} bases"
+		std.sys.Stdio.eprintln("$which reads: ${looks[i].state()}$adapter, $lengths in the first ${looks[i].reads}.")
+	}
+	looks
+}
+
+/// The share of reads with an adapter from which on it is cut.
+const ADAPTER_SHARE: f64 = 0.001
+
+/// The adapter to cut from single reads.
+fn choose_tail(o: Options, looks: [ReadSample]) -> AdapterPattern needs { std.sys.Stdio } {
+	if !o.single || o.adapter.len() == 0 { return AdapterPattern.none() }
+	if o.adapter != "auto" { return AdapterPattern.new(o.adapter) }
+	if looks[0].reads == 0 {
+		std.sys.Stdio.eprintln("Note: there are no reads to look at ahead, as in a pipe, so no adapter is cut; --adapter can name it.")
+	}
+	if looks[0].share() >= ADAPTER_SHARE { AdapterPattern.new(ADAPTERS[looks[0].which()].1) } else { AdapterPattern.none() }
+}

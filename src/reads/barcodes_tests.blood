@@ -1,0 +1,406 @@
+/// Tests of barcodes.
+namespace bloodmap
+
+/// The code of a barcode as `barcode_code` defines it.
+fn reads_code(text: str) -> u64 {
+	let x: u64 = 0
+	for c in std.bytes.of_str(text) { x = (x << 2) | (match c { 'C' | 'c' => 1u64, 'G' | 'g' => 2u64, 'T' | 't' => 3u64, _ => 0u64 }) }
+	x
+}
+
+/// A list of barcodes with how often each was read.
+fn reads_list(known: [(str, u64)]) -> Whitelist {
+	let w = Whitelist {
+		keys: Vec.filled<u64>(1024, 0), counts: Vec.filled<u64>(1024, 0), used: Vec.filled<u8>(1024, 0), mask: 1023, len: known[0].0.len(),
+	}
+	for x in known {
+		w.insert(reads_code(x.0))
+		w.counts[w.find(reads_code(x.0))] = x.1
+	}
+	w
+}
+
+/// Corrects one barcode with one list: L and its code if it is listed, C and the correction, or U.
+fn reads_correct(w: Whitelist, text: str, qual: str, errors: u64) -> str {
+	let d = std.bytes.of_str("xx$text$qual")
+	let key = reads_code(text)
+	let how = match w.correct(mut key, d, 2, text.len(), 2 + text.len(), errors) {
+		.Listed => "L", .Corrected => "C", .Unknown => return "U",
+	}
+	"$how ${reads_uncode(key, text.len())}"
+}
+
+fn reads_uncode(code: u64, len: u64) -> str {
+	let out: Vec<u8> = []
+	for i in 0..len { out.push(std.bytes.of_str("ACGT")[(code >> (2 * (len - 1 - i))) & 3]) }
+	text_of(out)
+}
+
+/// What a call that has to fail says.
+fn reads_refusal<T>(move x: std.Result<T, InputError>) -> str { match move x { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "a table finds what was put into it, also when it is almost full" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	let w = Whitelist { keys: Vec.filled<u64>(64, 0), counts: [], used: Vec.filled<u8>(64, 0), mask: 63, len: 4 }
+	let known: std.Set<u64> = std.Set.new<u64>()
+	while known.len() < 63 {
+		let key = r.below(256)
+		w.insert(key)
+		known.insert(key)
+		assert w.size == known.len()
+	}
+	let slots: std.Set<u64> = std.Set.new<u64>()
+	for key in 0..256u64 {
+		let at = w.find(key)
+		assert (at != NONE) == known.contains(key)
+		if at != NONE {
+			assert w.keys[at] == key
+			slots.insert(at)
+		}
+	}
+	assert slots.len() == 63
+}
+
+test "a table without the barcode of As does not find it" {
+	let w = reads_list([("ACGT", 1)])
+	assert w.find(0) == NONE
+	w.insert(0)
+	assert w.find(0) != NONE && w.size == 2
+}
+
+test "barcodes of one base over and over, of 8 bases and more" {
+	for len in [8u64, 16, 31, 32] {
+		for c in ["A", "C", "G", "T"] {
+			let text = ""
+			for _i in 0..len { text.push(c) }
+			let code = reads_code(text)
+			assert one_base(code, len)
+			assert !one_base(code ^ 1, len) && !one_base(code ^ (2u64 << (2 * len - 2)), len)
+		}
+	}
+	assert !one_base(0, 7) && !one_base(reads_code("CCCCCCC"), 7)
+}
+
+test "lines end with a line feed, with or without a carriage return, or with the text" {
+	let d = b"ab\ncd\r\n\r\n\n\rx"
+	let l = Lines {}
+	let got: Vec<str> = []
+	while l.step(d) { got.push("${l.number}:${text_of(d[l.from..l.to])}") }
+	assert got == ["1:ab", "2:cd", "3:", "4:", "5:\rx"]
+	assert !l.step(d) && l.number == 5
+	let none = Lines {}
+	assert !none.step(b"")
+}
+
+test "a text is read from plain files, gzip and BGZF" {
+	let r = std.rand.seeded(3)
+	let text = reads_letters(mut r, 300000, "ACGTNacgtn0123456789\n")
+	provide { std.sys.MemFs } {
+		std.sys.Fs.write("plain", text)?
+		std.sys.Fs.write("gz", std.compress.gzip.compress(text))?
+		let two = std.compress.gzip.compress(text.view_of()[0..1000])
+		two.push_bytes(std.compress.gzip.compress(text.view_of()[1000..300000]))
+		std.sys.Fs.write("two", two)?
+		std.sys.Fs.write("bgzf", bgzf(text))?
+		for path in ["plain", "gz", "two", "bgzf"] { assert read_text(path)? == text }
+		std.sys.Fs.write("long", reads_long_gzip(b"ACGT\n"))?
+		assert text_of(read_text("long")?) == "ACGT\n"
+		std.sys.Fs.write("empty", [])?
+		assert read_text("empty")?.len() == 0
+	}
+}
+
+test "a missing or damaged text is refused" {
+	provide { std.sys.MemFs } {
+		assert reads_refusal(try read_text("none")) == "cannot read none"
+		let r = std.rand.seeded(3)
+		let whole = std.compress.gzip.compress(reads_letters(mut r, 5000, "ACGT"))
+		std.sys.Fs.write("cut", whole.view_of()[0..whole.len() - 9].to_vec())?
+		assert reads_refusal(try read_text("cut")) == "cut is damaged or truncated"
+		whole[40] = whole[40] ^ 255
+		std.sys.Fs.write("bad", whole)?
+		assert reads_refusal(try read_text("bad")).starts_with("bad is damaged")
+	}
+}
+
+test "a list is loaded once per barcode" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	provide { std.sys.MemFs } {
+		for len in [1u64, 16, 32] {
+			let known: std.Set<str> = std.Set.new<str>()
+			let text: Vec<u8> = []
+			for i in 0..700u64 {
+				let x = reads_letters(mut r, len, "ACGT")
+				known.insert(text_of(x))
+				if i > 0 { text.push_bytes(std.bytes.of_str(if i % 2 == 0 { "\r\n" } else { "\n" })) }
+				text.push_bytes(x)
+			}
+			std.sys.Fs.write("list", text)?
+			let w = Whitelist.load("list")?
+			assert w.len == len && w.size == known.len()
+			assert w.used.len() == w.mask + 1 && w.used.len() > w.size
+			for n in w.counts { assert n == 0 }
+			for x in known.items_view() { assert w.keys[w.find(reads_code(x))] == reads_code(x) }
+		}
+	}
+}
+
+test "a table has three slots for each barcode of a long list" {
+	provide { std.sys.MemFs } {
+		let text: Vec<u8> = []
+		for i in 0..3000u64 { text.push_bytes(std.bytes.of_str("${reads_uncode(i, 6)}\n")) }
+		std.sys.Fs.write("list", text)?
+		let w = Whitelist.load("list")?
+		assert w.size == 3000 && w.used.len() >= 9000 && w.used.len() & w.mask == 0
+	}
+}
+
+test "a list that is no list of barcodes is refused" {
+	provide { std.sys.MemFs } {
+		let long = "ACGTACGTACGTACGTACGTACGTACGTACGTA"
+		for (text, says) in [
+			("", "the whitelist x does not begin with a barcode"),
+			("\nACGT\n", "the whitelist x does not begin with a barcode"),
+			("$long\n", "the whitelist x holds barcodes of 33 bases, and they can have at most 32"),
+			("ACGT\nACG\n", "the whitelist x holds barcodes of 4 and of 3 bases"),
+			("ACGT\nACGTA", "the whitelist x holds barcodes of 4 and of 5 bases"),
+		] {
+			std.sys.Fs.write("x", std.bytes.of_str(text))?
+			assert reads_refusal(try Whitelist.load("x")) == says
+		}
+	}
+}
+
+test "lists serve the pieces of a barcode in order" {
+	provide { std.sys.MemFs } {
+		std.sys.Fs.write("two", b"AC\nGT\n")?
+		std.sys.Fs.write("three", b"AAA\nTGC\n")?
+		let one = load_whitelists(["three"], 3)?
+		assert one.len() == 1 && one[0].shift == 0 && one[0].piece(reads_code("TGC")) == reads_code("TGC")
+		let lists = load_whitelists(["two", "three", "two"], 7)?
+		let code = reads_code("ACTGCGT")
+		assert lists.len() == 3
+		assert lists[0].piece(code) == reads_code("AC") && lists[1].piece(code) == reads_code("TGC")
+		assert lists[2].piece(code) == reads_code("GT")
+		let same = load_whitelists(["two"], 6)?
+		assert same.len() == 3 && same[1].size == 2
+		assert same[0].piece(reads_code("ACTGGT")) == reads_code("AC") && same[1].piece(reads_code("ACTGGT")) == reads_code("TG")
+	}
+}
+
+test "lists of another length than the barcodes are refused" {
+	provide { std.sys.MemFs } {
+		std.sys.Fs.write("two", b"AC\nGT\n")?
+		std.sys.Fs.write("three", b"AAA\nTGC\n")?
+		assert reads_refusal(try load_whitelists(["two"], 5))
+			== "the whitelist holds barcodes of 2 bases, but the reads have barcodes of 5"
+		assert reads_refusal(try load_whitelists(["three"], 2))
+			== "the whitelist holds barcodes of 3 bases, but the reads have barcodes of 2"
+		assert reads_refusal(try load_whitelists(["two", "three"], 10))
+			== "the whitelists together hold barcodes of 5 bases, but the reads have barcodes of 10"
+	}
+}
+
+test "a piece of 32 bases is the whole code" {
+	let w = Whitelist { len: 32 }
+	assert w.bits() == NONE && w.piece(NONE - 5) == NONE - 5
+}
+
+test "Phred scores are held between 3 and 40" {
+	let want: [u64; 9] = [3, 3, 3, 4, 20, 39, 40, 40, 40]
+	let q = std.bytes.of_str("!#$$%5HIJ~")
+	for i in 0..9u64 { assert phred(q[i]) == want[i] }
+}
+
+test "one base of a code is moved on" {
+	let key = reads_code("ACGT")
+	assert reads_uncode(other_base(key, 0, 1), 4) == "ACGA"
+	assert reads_uncode(other_base(key, 1, 3), 4) == "ACCT"
+	assert reads_uncode(other_base(key, 3, 2), 4) == "GCGT"
+	assert other_base(key, 2, 4) == key
+}
+
+test "a listed barcode is left alone, and one with a wrong base is corrected if that is allowed" {
+	let w = reads_list([("ACGT", 0), ("ACGA", 1000), ("TTTT", 0)])
+	assert reads_correct(w, "ACGT", "!!!!", 1) == "L ACGT"
+	assert reads_correct(w, "ACGT", "!!!!", 0) == "L ACGT"
+	assert reads_correct(w, "TTCT", "IIII", 1) == "C TTTT"
+	assert reads_correct(w, "CTTT", "IIII", 1) == "C TTTT"
+	assert reads_correct(w, "TTTG", "IIII", 1) == "C TTTT"
+	assert reads_correct(w, "TTCT", "IIII", 0) == "U"
+	assert reads_correct(w, "TCCT", "IIII", 1) == "U"
+}
+
+test "an N is the base to correct, and may be an A" {
+	let w = reads_list([("ACGA", 5), ("TTTT", 5), ("GAAA", 5)])
+	assert reads_correct(w, "ACGN", "IIII", 1) == "C ACGA"
+	assert reads_correct(w, "ACNA", "IIII", 1) == "C ACGA"
+	assert reads_correct(w, "NCGA", "IIII", 1) == "C ACGA"
+	assert reads_correct(w, "TCTN", "IIII", 1) == "U"
+	assert reads_correct(w, "NNTT", "IIII", 1) == "U"
+	assert reads_correct(w, "ACGN", "IIII", 0) == "U"
+	assert reads_correct(w, "GANN", "IIII", 1) == "U"
+}
+
+test "frequency and quality decide between two corrections, one of which must have more than 0.9 of the likelihood" {
+	let counts = [("AAAA", 90u64), ("AACC", 10)]
+	assert reads_correct(reads_list(counts), "AAAC", "++++", 1) == "U"
+	counts[0].1 = 91
+	counts[1].1 = 9
+	assert reads_correct(reads_list(counts), "AAAC", "++++", 1) == "C AAAA"
+	counts[1].1 = 91
+	assert reads_correct(reads_list(counts), "AAAC", "++++", 1) == "U"
+	assert reads_correct(reads_list(counts), "AAAC", "IIII", 1) == "U"
+	assert reads_correct(reads_list(counts), "AAAC", "II+I", 1) == "C AACC"
+	assert reads_correct(reads_list(counts), "AAAC", "III+", 1) == "C AAAA"
+	counts[0].1 = 0
+	counts[1].1 = 0
+	assert reads_correct(reads_list(counts), "AAAC", "III+", 1) == "U"
+}
+
+test "ten more of quality make an error ten times less likely" {
+	assert reads_correct(reads_list([("AAAA", 1), ("AACC", 1)]), "AAAC", "II5+", 1) == "C AAAA"
+	assert reads_correct(reads_list([("AAAA", 1), ("AACC", 2)]), "AAAC", "II5+", 1) == "U"
+	assert reads_correct(reads_list([("AAAA", 1), ("AACC", 100)]), "AAAC", "II5+", 1) == "C AACC"
+}
+
+test "a correction is the likeliest listed barcode one base away" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	let known: Vec<(str, u64)> = []
+	let names: std.Set<str> = std.Set.new<str>()
+	while known.len() < 60 {
+		let x = text_of(reads_letters(mut r, 5, "ACGT"))
+		if names.insert(x.clone()) { known.push((move x, r.below(4) * r.below(300))) }
+	}
+	let w = reads_list(known)
+	for _i in 0..300u64 {
+		let text = reads_letters(mut r, 5, "ACGT")
+		if r.below(3) == 0 { text[r.below(5)] = 'N' }
+		let qual = reads_letters(mut r, 5, "!#+5?IK")
+		let (sum, top, seen) = (0.0f64, -1.0f64, 0u64)
+		let best = ""
+		for (name, count) in known {
+			let b = std.bytes.of_str(name)
+			let (apart, at, on_n) = (0u64, 0u64, true)
+			for i in 0..5u64 { if b[i] != text[i] { apart += 1; at = i } }
+			for i in 0..5u64 { if text[i] == 'N' && i != at { on_n = false } }
+			if apart != 1 || !on_n { continue }
+			let q = std.f64.min(std.f64.max(qual[at].to_f64() - 33.0, 3.0), 40.0)
+			let score = std.f64.pow(10.0, 0.0 - q / 10.0) * count.to_f64()
+			seen += 1
+			sum += score
+			if score > top { top = score; best = name.clone() }
+		}
+		if seen > 1 && sum > 0.0 && std.f64.abs(top / sum - 0.9) < 0.000001 { continue }
+		let want = if names.contains(text_of(text)) { "L ${text_of(text)}" }
+			else if seen == 1 || (sum > 0.0 && top / sum > 0.9) { "C $best" } else { "U" }
+		assert reads_correct(w, text_of(text), text_of(qual), 1) == want
+	}
+}
+
+/// Corrects a barcode in pieces of 4, 3 and 4 bases, of which `text` may have some more or less.
+fn reads_in_pieces(text: str, qual: str) -> str needs { std.sys.Fs } fails { InputError, std.sys.IoError } {
+	std.sys.Fs.write("four", b"ACGT\nTTAA\n")?
+	std.sys.Fs.write("three", b"AAA\nCCC\n")?
+	let lists = load_whitelists(["four", "three", "four"], 11)?
+	let d = std.bytes.of_str("$text$qual")
+	d.resize_u8(100, 0)
+	let code = barcode_code(d, 0, text.len(), 11)
+	let how = match correct_pieces(lists, mut code, d, 0, std.num.min(text.len(), 11), 11, text.len(), 1) {
+		.Listed => "L", .Corrected => "C", .Unknown => return "U",
+	}
+	"$how ${reads_uncode(code, 11)}"
+}
+
+test "each piece of a barcode can have an error" {
+	provide { std.sys.MemFs } {
+		assert reads_in_pieces("ACGTCCCTTAA", "IIIIIIIIIII")? == "L ACGTCCCTTAA"
+		assert reads_in_pieces("ACGTCCCTTAAGG", "IIIIIIIIIIIII")? == "L ACGTCCCTTAA"
+		assert reads_in_pieces("ACGTCCCTTGA", "IIIIIIIIIII")? == "C ACGTCCCTTAA"
+		assert reads_in_pieces("NCGTCGCTTAN", "IIIIIIIIIII")? == "C ACGTCCCTTAA"
+		assert reads_in_pieces("ACGTCGCTTAA", "IIIIIIIIIII")? == "C ACGTCCCTTAA"
+		assert reads_in_pieces("ACCCCCCTTAA", "IIIIIIIIIII")? == "U"
+		assert reads_in_pieces("ACGTCCCTGGA", "IIIIIIIIIII")? == "U"
+		assert reads_in_pieces("ACGTCCCTTA", "IIIIIIIIII")? == "U"
+	}
+}
+
+test "a barcode in one piece is corrected with the one list" {
+	let d = std.bytes.of_str("ACGATTTTIIIIIIII")
+	let code = reads_code("ACGA")
+	assert correct_pieces([reads_list([("ACGT", 1)])], mut code, d, 0, 4, 4, 8, 1) is .Corrected
+	assert code == reads_code("ACGT")
+}
+
+test "the qualities of a piece are its own" {
+	provide { std.sys.MemFs } {
+		std.sys.Fs.write("two", b"AA\nCC\n")?
+		let lists = load_whitelists(["two"], 4)?
+		for i in 0..2u64 { lists[i].counts = Vec.filled<u64>(lists[i].counts.len(), 1) }
+		for (qual, want) in [("I+I+", "AAAA"), ("I++I", "AACC"), ("+II+", "CCAA")] {
+			let d = std.bytes.of_str("ACAC$qual")
+			let code = reads_code("ACAC")
+			assert correct_pieces(lists, mut code, d, 0, 4, 4, 4, 1) is .Corrected
+			assert reads_uncode(code, 4) == want
+		}
+	}
+}
+
+test "a barcode's code is that of its first bases, with As for others and for those that lack" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for full in 1..33u64 {
+		for len in [0u64, 1, full - 1, full, full + 1, 40] {
+			let d = reads_letters(mut r, 80, if r.below(2) == 0 { "ACGTacgt" } else { "ACGTacgtNn." })
+			let text = d.view_of()[5..5 + std.num.min(len, full)].to_vec()
+			while text.len() < full { text.push('A') }
+			assert barcode_code(d, 5, len, full) == reads_code(text_of(text))
+		}
+	}
+}
+
+test "barcodes are translated piece by piece" {
+	provide { std.sys.MemFs } {
+		std.sys.Fs.write("t", b"one\tACG\r\n\nthirteen,TTT\n,CCC")?
+		let t = Translation.load("t", 9)?
+		assert t.len == 3 && t.longest == 8 && t.width(9) == 27
+		assert t.text(reads_code("ACGTTTACG"), 9) == .Some("one-thirteen-one")
+		assert t.text(reads_code("TTT"), 3) == .Some("thirteen")
+		assert t.text(reads_code("CCCACG"), 6) == .Some("-one")
+		assert t.text(reads_code("ACGTTTACC"), 9) == .None
+		assert t.text(reads_code("ACCTTTACG"), 9) == .None
+		let long = "ACGTACGTACGTACGTACGTACGTACGTACGT"
+		std.sys.Fs.write("t", std.bytes.of_str("x\t$long\n"))?
+		assert Translation.load("t", 32)?.text(reads_code(long), 32) == .Some("x")
+	}
+}
+
+test "a table that translates nothing is refused" {
+	provide { std.sys.MemFs } {
+		let uneven = "t: the old barcodes must all have the same length, at most 32"
+		for (text, says) in [
+			(Vec.new<u8>(), "t is empty"),
+			(b"\n\n".to_vec(), "t is empty"),
+			(b"one ACGT\n".to_vec(), "t: every line needs a new and an old barcode"),
+			(b"one\tACGT\ntwo\tACG\n".to_vec(), uneven.clone()),
+			(b"one\t\n".to_vec(), uneven.clone()),
+			(b"one\tACGTACGTACGTACGTACGTACGTACGTACGTA\n".to_vec(), uneven),
+			(b"one\tACG\n".to_vec(), "barcodes of 8 bases cannot be split into the 3-base pieces of t"),
+			(b"\xFFne\tACGT\n".to_vec(), "t is not a text file"),
+		] {
+			std.sys.Fs.write("t", text)?
+			assert reads_refusal(try Translation.load("t", 8)) == says
+		}
+	}
+}
+
+test "an n is a base that was not read, and a barcode shorter than the list is not known" {
+	let lists = [reads_list([("ACGA", 1), ("GGCA", 1)])]
+	for (text, errors, want) in [("ACGn", 0u64, ""), ("ACGn", 1, "ACGA"), ("ACG", 1, ""), ("GGN", 1, ""), ("GGnA", 1, "GGCA")] {
+		let d = std.bytes.of_str("${text}FFFF")
+		d.resize_u8(64, 0)
+		let code = barcode_code(d, 0, text.len(), 4)
+		let how = correct_pieces(lists, mut code, d, 0, text.len(), 4, text.len(), errors)
+		assert (how is .Unknown) == (want == "")
+		if want != "" { assert how is .Corrected && reads_uncode(code, 4) == want }
+	}
+}

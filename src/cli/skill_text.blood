@@ -1,0 +1,525 @@
+/// The skill for coding agents. Written by skill/embed.py from skill/bloodmap/: change it there.
+namespace bloodmap
+
+/// A file of the skill, and its place in the folder.
+struct SkillFile { path: str, text: str }
+
+const SKILL: [SkillFile; 11] = [
+	SkillFile { path: "SKILL.md", text: r#"---
+name: bloodmap
+description: >-
+  Map ATAC-seq and single-cell ATAC-seq reads with the `bloodmap` command, and make fragment files, peaks, signal tracks, cell
+  matrices and quality reports. Use when going from ATAC FASTQ files to fragments or peaks; building a bloodmap index; choosing
+  `--shift`, `--chemistry`, whitelist or other barcode options; calling peaks per cluster, sample or replicate from fragment files
+  (also Cell Ranger's); following ENCODE's ATAC-seq settings; judging a library or its cells by TSS enrichment, FRiP, duplicates
+  or `qc.json`; replacing chromap; loading bloodmap's output into scanpy, Signac or ArchR; or when bloodmap prints an error or
+  note, or its output looks wrong. Not for ChIP-seq, Hi-C, RNA-seq or BAM output. Router skill: read the reference file for the
+  task before running a command.
+license: MIT
+---
+
+# bloodmap
+
+| Command | From | To |
+|---|---|---|
+| `bloodmap index` | reference FASTA | index, once per genome |
+| `bloodmap map` | FASTQ | fragments, and all outputs below |
+| `bloodmap peaks` | fragment files | peaks, signal, matrices, quality figures; no mapping |
+
+`bloodmap map --help` and the like list every option of a command. The files here hold what the help does not say.
+Without these files, `bloodmap skill TOPIC` prints one: `bloodmap skill shift` prints `references/shift.md`.
+
+## Rules for every run
+
+1. **Decide on `--shift`.** The default moves nothing. Files for Signac, ArchR or anything that expects Cell Ranger's or chromap's
+   fragments need `--shift 4,-5`. Other uses: `references/shift.md`. Tell the user which shift was used.
+2. **For single cells give `-b`.** Without it the run succeeds as bulk, without a warning: `fragments.bed.gz` with `N` in column 4
+   instead of `fragments.tsv.gz` with barcodes. Map again.
+3. **Index a reference without ALT sequences.**
+4. **Read what the run prints.** Lines that begin with `Note:` name wrong inputs that do not stop the run.
+5. **Map pairs once.** `bloodmap peaks` makes everything but the fragments again from the fragment file, in seconds, with the same
+   options as `bloodmap map` for peaks, signal, matrices and quality. Single reads have to be mapped again.
+6. Give each run an `--outdir` of its own. A second run replaces the files of the first.
+
+## Tasks
+
+| To | Read |
+|---|---|
+| build, check or copy an index; choose a reference | `references/index.md` |
+| map bulk libraries, paired or single reads | `references/map.md` |
+| map single-cell or multiome libraries, find the barcodes, choose cells | `references/single-cell.md` |
+| choose `--shift` | `references/shift.md` |
+| call peaks from fragments, per cluster, sample or replicate | `references/peaks.md` |
+| follow ENCODE's ATAC-seq pipeline | `references/encode.md` |
+| know a file's columns, get a track for a genome browser, or load a file in Python or R | `references/outputs.md` |
+| judge a library or cells from `qc.json` or `cells.tsv` | `references/quality.md` |
+| turn a chromap command into a bloodmap command | `references/from-chromap.md` |
+
+## Symptoms
+
+| If | Read |
+|---|---|
+| a line begins with `bloodmap:` or `Note:` | `references/errors.md` |
+| few reads are mapped, or few fragments are written | `references/errors.md`, *Few fragments* |
+| no peaks, too many peaks, or tall peaks in repeats | `references/peaks.md`, *Number of peaks* |
+| too few or too many cells | `references/single-cell.md`, *Cells* |
+| fragments are 4 or 5 bases off those of another tool | `references/shift.md` |
+| a barcode is not found in another tool's table | `references/single-cell.md`, *Names of barcodes* |
+| a run is slow, or hardly advances | `references/index.md`, *Memory and disk* |
+
+## Use another tool for
+
+BAM or SAM output, ChIP-seq, Hi-C, RNA, long reads, variant calls or counts per allele, IDR, and clustering of cells.
+"# },
+	SkillFile { path: "references/encode.md", text: r#"# ENCODE's ATAC-seq settings
+
+bloodmap has no preset for them. For each replicate, with the read length, here 101, as `--peak-merge-max-length`:
+
+```bash
+bloodmap map -x ref.bloodmap -1 R1.fq.gz -2 R2.fq.gz -o rep1.bed.gz --shift 4,-5 \
+	--call-peaks rep1.narrowPeak --peak-pvalue 0.01 --peak-merge-max-length 101 --call-summits --max-peaks 300000 \
+	--genome-size 2.7e9 --exclude not-main,blacklist.bed.gz \
+	--qc rep1.json --tss tss.bed.gz --signal rep1.bw
+```
+
+Then the peaks that replicates share. The files hold the shift already, so there is none here:
+
+```bash
+bloodmap peaks -x ref.bloodmap --fragments rep1=rep1.bed.gz,rep2=rep2.bed.gz --replicated-peaks \
+	--call-peaks replicated.narrowPeak --peak-pvalue 0.01 --peak-merge-max-length 101 --call-summits --max-peaks 300000 \
+	--genome-size 2.7e9 --exclude not-main,blacklist.bed.gz --qc replicated.json
+```
+
+| Setting | Note |
+|---|---|
+| `--peak-pvalue 0.01` | loose by design, for the comparison of replicates. Do not use the peaks of one replicate as a final set |
+| `--peak-merge-max-length` | the longest read; `read_length` under `settings` in `qc.json` has it |
+| `--genome-size 2.7e9` | human, as in MACS2; `hs` stands for another number here. For mouse 1.87e9 |
+| `--exclude` | blacklists: `references/peaks.md`, *Number of peaks*. On scaffolds, chrM and in the blacklist nothing is counted |
+| `--tss` | the limits for TSS enrichment are for ENCODE's RefSeq sites, `ENCFF493CCB` for hg38. A GTF gives other numbers |
+
+## What differs from the pipeline
+
+- It aligns with Bowtie 2 and keeps reads with up to four places; bloodmap keeps those with one.
+- It removes peaks in the blacklist after calling; here cuts there are left out before.
+- `fraction_in_peaks` and `--regions` count cuts, ENCODE counts reads.
+- IDR is not computed.
+
+Say so when results are reported as "ENCODE's settings". `encode_checks` in `qc.json` has verdicts for bulk hg38 and mm10 only.
+"# },
+	SkillFile { path: "references/errors.md", text: r#"# Messages
+
+A message after `bloodmap:` stopped the run, and no output was written unless it says that the other outputs are complete. A `Note:` did not
+stop it.
+
+## Index and references
+
+| Message | Do |
+|---|---|
+| `is not an index of this program` | `-x` was given a FASTA, or an index of another program: build one |
+| `is damaged; build it again or get another copy` | copy again and run `bloodmap index --check-index -x FILE` |
+| `sequences are ALT or HLA sequences` | use another reference: `references/index.md` |
+| `chrX and chrY both hold the regions that they share` | the same |
+| `ask for more, or try all the same with --force` | too little memory. Ask the scheduler for more; do not add `--force` |
+
+## Reads
+
+| Message | Do |
+|---|---|
+| `of the reads were mapped. Is the index of the right genome` | *Few fragments* below |
+| `the input files hold different numbers of records` | a file is cut short, or lanes are in another order in `-1`, `-2` and `-b` |
+| `is given both as first and as second reads` | correct `-1` and `-2` |
+| `is damaged or truncated` | download the file again; check its size or checksum |
+| `no end marker of BGZF in` | many complete files lack it, all of ENCODE's among them; a file cut exactly between two blocks does too: compare the number of reads or the checksum with the source |
+| `this program writes BED, not alignments` | there is no BAM output |
+| `inputs are pipes. Each needs a program of its own` | one program that writes two named pipes, such as `samtools fastq -1 p1 -2 p2`, can make the run wait for ever: write files instead |
+| `is a plain gzip file, which only one thread can decode` | harmless. `bgzip` the files if they are mapped often |
+
+`--force` goes on where names of mates differ. Use it only if the user knows that the files belong together: the result is wrong otherwise.
+
+## Barcodes
+
+| Message | Do |
+|---|---|
+| `less than 5% of the barcodes are in the whitelist` | the list of another kit (for multiome the RNA list instead of ATAC), a wrong `--chemistry`, or `-b` is not the barcode file. Do not add `--force` |
+| `the barcodes match the whitelist as reverse complements` | harmless |
+| `the reads of -b are too short for` | `-b` names the sample index, or the kit is wrong |
+| `so there is nothing to write to`, `the other outputs are complete` | no barcode is a cell, so matrices are missing, and the exit code is 1: `references/single-cell.md`, *Cells* |
+| `do not stand out from the background` | look at the ranks in `report.html`, then set `--min-cell-fragments` |
+
+## Peaks and files
+
+| Message | Do |
+|---|---|
+| `no fragment is on a sequence of the index` | the file and the index name chromosomes differently, `1` and `chr1`, or are of different genomes |
+| `names sequences that are not in the index` | `chr1` and `1`: rename in the BED or GTF file |
+| `reach over an end of their sequence and were left out` | the index is of another genome or assembly |
+| `they look like single reads, as in tagAlign files` | `bloodmap peaks` needs fragments of pairs: map the reads instead |
+| `peaks overlap at` | merge the BED file first |
+| `no sequence of the index has a usual name of chrM` | `--mito NAME`, or harmless if the reference has none |
+| `fragments were left out, as --shift` | harmless if few |
+| `unknown option --preset` | an option of chromap: `references/from-chromap.md` |
+
+## Few fragments
+
+Fewer than another tool: first ask whether both numbers are after the removal of duplicates, which chromap does only with `--preset atac` or
+`--remove-pcr-duplicates`, and whether they count fragments or reads. Then read the counts the run printed, in this order:
+
+| Low number | Reason |
+|---|---|
+| `Number of mapped reads` | wrong genome; `-2` is the barcode file (10x: R2 is the barcode, R3 the second mate); mates in another order |
+| `Number of uniquely mapped reads`, mapped is fine | ALT sequences in the reference, or a library of repeats |
+| fragments, mapped is fine | duplicates (`duplicate_rate`), or `-q` above 40 |
+| barcodes left out | sequencing of the barcode failed |
+"# },
+	SkillFile { path: "references/from-chromap.md", text: r#"# From chromap
+
+| chromap | bloodmap |
+|---|---|
+| `chromap -i -r ref.fa -o index` | `bloodmap index -r ref.fa -o ref.bloodmap` |
+| `chromap --preset atac -x index -r ref.fa -1 R1.fq.gz -2 R2.fq.gz -o out.bed` | `bloodmap map -x ref.bloodmap -1 R1.fq.gz -2 R2.fq.gz --shift 4,-5 -o out.bed` |
+| `--Tn5-shift`, or `--preset atac` | `--shift 4,-5`. **Not the default** |
+| `-r` when mapping | leave out |
+| `--trim-adapters`, `--remove-pcr-duplicates`, `--remove-pcr-duplicates-at-cell-level`, `--low-mem`, `--BED` | leave out: always so |
+| no `--remove-pcr-duplicates` | `--keep-duplicates` |
+| `--summary` | `--cell-qc`, with other columns |
+| `--remove-pcr-duplicates-at-bulk-level` | none |
+| `--preset chip`, `--preset hic`, `--SAM`, `--TagAlign`, `--pairs`, `--split-alignment` | none: keep chromap |
+
+`-1`, `-2`, `-b`, `-o`, `-t`, `-q`, `-e`, `-l`, `--barcode-whitelist`, `--read-format` and `--barcode-translate` have the same names.
+
+## Differences in the result
+
+- With the same shift, bloodmap has about 98 to 99% of chromap's fragments, and more of its own. A file is not byte-identical.
+- MAPQ limits above 40 lose many good pairs: `references/map.md`.
+- Only one wrong base of a barcode is corrected.
+- Barcodes of one base alone, such as all G, are left out if there is no whitelist.
+- For single reads on the forward strand, only the start is shifted.
+"# },
+	SkillFile { path: "references/index.md", text: r#"# Index
+
+```bash
+bloodmap index -r ref.fa -o ref.bloodmap
+bloodmap index --check-index -x ref.bloodmap
+```
+
+- One index serves all read lengths, paired and single reads, bulk and single cells.
+- The FASTA can be plain or gzipped. Mapping does not need it again.
+- The index is bloodmap's own format. An index of chromap, or of an older bloodmap, has to be built again.
+
+## Reference
+
+| Genome | Use |
+|---|---|
+| hg38 | NCBI's `GCA_000001405.15_GRCh38_no_alt_analysis_set`, not UCSC's `hg38.fa` |
+| others | the primary assembly, without ALT or HLA sequences |
+
+With ALT sequences, reads from the regions they repeat fit several places and are dropped at the default MAPQ of 30: nearly all of the
+MHC is lost. Building prints a note that begins `sequences are ALT or HLA sequences`; stop there and get another reference.
+
+Names of sequences must agree between the index and every other file (`--tss`, `--exclude`, `--use-peaks`): `chr1` and `1` differ.
+
+## Memory and disk
+
+| Step for hg38 | Memory |
+|---|---|
+| building | about 8 GB |
+| mapping | about 6 GB, 10 to 12 GB for some 500 million pairs, 22 GB for 1.9 billion |
+| `bloodmap peaks` | about 2 GB |
+
+- Keep the index (5.5 GB for hg38) on a local disk. From a network disk each run takes seconds longer.
+- With less memory than the index needs, a run stops. In a Slurm job ask for 16 GB, or for 32 GB with more than a billion pairs. `--force` goes on and can take hours.
+- `cp` leaves the index slower to read until it leaves the page cache. Copy with `dd if=ref.bloodmap of=copy.bloodmap bs=64M`.
+"# },
+	SkillFile { path: "references/map.md", text: r#"# Mapping bulk libraries
+
+```bash
+bloodmap map -x ref.bloodmap -1 R1.fq.gz -2 R2.fq.gz --shift 4,-5 --tss genes.gtf.gz --outdir sample -t 16
+```
+
+Without `--outdir`, name each file: `-o`, `--call-peaks`, `--signal`, `--qc`, `--report`.
+
+## What always happens
+
+- Fragments up to 2,000 bases are kept (`-l`), with a MAPQ of 30 or more (`-q`).
+- Duplicates are removed. `--keep-duplicates` keeps them, for pairs and single reads; `duplicates` and `nrf` are then `null`.
+- Adapters are trimmed. For pairs they are found by the overlap of the mates; do not trim before.
+- Reads are taken as ATAC-seq. DNase-seq works the same way without a shift.
+
+## Choices
+
+| Case | Do |
+|---|---|
+| several lanes | `-1 L1_R1.fq.gz,L2_R1.fq.gz -2 L1_R2.fq.gz,L2_R2.fq.gz`, in the same order, or a quoted pattern `-1 'L*_R1.fq.gz'` |
+| single reads | leave out `-2`. The output is `reads.bed.gz`: one read per line, not a fragment |
+| single reads with an unusual adapter, or from a pipe | `--adapter SEQ`. From a pipe no adapter is looked for |
+| single reads that are not to be trimmed | `--adapter none`. The log still says which adapter it saw. For pairs, trimming cannot be turned off |
+| reads under 30 bases | `--min-read-length 24`, the lowest that maps |
+| a higher MAPQ is asked for | do not set `-q` above 40: it drops 15 to 40% of the pairs, nearly all of them right |
+
+- A plain gzip file is decompressed by one thread, which then limits the run. Files from `bgzip` use all threads.
+- Mates must have the same names in the same order. A run stops where they differ.
+"# },
+	SkillFile { path: "references/outputs.md", text: r#"# Files
+
+Names are those of `--outdir`. All positions are 0-based, half-open.
+
+| File | Columns or content |
+|---|---|
+| `fragments.tsv.gz` (barcodes) | sequence, start, end, barcode, copies; with `.tbi` |
+| `fragments.bed.gz` (bulk) | sequence, start, end, `N`, MAPQ, strand of read 1, copies; with `.tbi` |
+| `reads.bed.gz` (single reads) | the same, a read per line |
+| `peaks.narrowPeak` | narrowPeak; column 8 is -log10 p, column 9 is always -1, column 10 the summit from the start |
+| `signal.fw` | figwig, cuts per base, raw counts, not normalized |
+| `peak_matrix/` | `matrix.mtx.gz` (peaks by cells, counts of cuts), `features.tsv.gz`, `barcodes.tsv.gz` |
+| `gene_matrix/` | the same per gene and the 2,000 bases before it; needs a GTF or GFF3 file as `--tss` |
+| `cells.tsv` | a line per barcode with 10 fragments or more; `is_cell` is 1 for cells |
+| `qc.json`, `report.html` | figures of the library; `references/quality.md` |
+| `group_signal.fw`, `group_peaks/`, `group_counts.tsv` | per group; `sample_...` per sample |
+
+- Copies are counted up to 255.
+- Genome browsers do not read `.fw`. Ask for `--signal signal.bw`, or for both with `--signal signal.fw,signal.bw`. With
+  `--outdir`, name the folder too: `--signal sample/signal.bw`.
+- A failed run leaves older files as they were. Files ending in `.part` are from a killed run and can be deleted.
+
+## Python
+
+```python
+import scanpy
+cells = scanpy.read_10x_mtx("sample/peak_matrix", gex_only=False)
+```
+
+Without `gex_only=False` all peaks are dropped, as they are not genes.
+
+```python
+import figwig
+signal = figwig.FigWigReader("sample/signal.fw")
+counts = signal.sums(["chr1"], [1000000], [1001000])
+```
+
+`figwig fw2bw` turns a `.fw` file into bigWig files. figwig: `pip install figwig`.
+
+## R
+
+Signac takes `sample/fragments.tsv.gz` in `CreateFragmentObject`, with its `.tbi` beside it, and ArchR in `createArrowFiles`. Map with
+`--shift 4,-5` for both. The names of cells must be those of the other object: `references/single-cell.md`, *Names of barcodes*.
+"# },
+	SkillFile { path: "references/peaks.md", text: r#"# Peaks from fragments
+
+```bash
+bloodmap peaks -x ref.bloodmap --fragments fragments.tsv.gz --call-peaks peaks.narrowPeak --exclude blacklist.bed.gz
+```
+
+- Fragment files of bloodmap, chromap or Cell Ranger work, sorted or not, gzipped or not. They must be of pairs: files of single reads give
+  only a note, and wrong peaks.
+- Do not repeat the shift the file already has: `references/shift.md`, *From fragment files*.
+- Peaks are those of `macs3 callpeak --nomodel --shift -75 --extsize 150 --keep-dup all -p 1e-5`. There are no q-values: column 9 is -1.
+
+## Clusters
+
+```bash
+bloodmap peaks -x ref.bloodmap --fragments fragments.tsv.gz --cell-groups clusters.tsv --outdir clusters_out
+```
+
+`clusters.tsv` has a barcode and a group per line, cut by a tab or a comma; a header line does no harm. It writes for each group a track in `group_signal.fw`, peaks in
+`group_peaks/`, and a column in `group_counts.tsv`; `peaks.narrowPeak` and the matrix then use the joined peaks of all groups.
+For genome browsers, `figwig fw2bw clusters_out/group_signal.fw -o bigwigs` writes a bigWig per group (`pip install figwig`).
+Call peaks this way after clustering: peaks of all cells together miss those of small groups.
+
+## Samples
+
+```bash
+bloodmap peaks -x ref.bloodmap --fragments control=a.bed.gz,treated=b.bed.gz --outdir samples_out
+```
+
+- `sample_counts.tsv` has whole counts per joined peak and sample, for DESeq2 or edgeR.
+- **Files without names are one library:** a fragment in two of them is removed as a duplicate. Name the files of different libraries.
+- With barcodes the sample's name comes first, as in `treated_ACGT...`, also in the list for `--cell-groups`.
+
+## Replicates
+
+```bash
+bloodmap peaks -x ref.bloodmap --fragments rep1=a.bed.gz,rep2=b.bed.gz --replicated-peaks --call-peaks replicated.narrowPeak --qc qc.json
+```
+
+Keeps peaks that two replicates share, by ENCODE's overlap rule; IDR is not computed. `replicates` in `qc.json` has the ratios and a verdict.
+
+## The same peaks for all libraries
+
+```bash
+bloodmap peaks -x ref.bloodmap --fragments fragments.tsv.gz --use-peaks peaks.bed --peak-matrix matrix
+```
+
+The peaks of `--use-peaks` must not overlap. Merge them first, for example with `bedtools merge`.
+
+## Number of peaks
+
+| Problem | Do |
+|---|---|
+| tall peaks in repeats, human or mouse | `--exclude` with ENCODE's blacklist: `ENCFF356LFX` for hg38, `ENCFF999QPV` for mm10 |
+| peaks on scaffolds | `--exclude not-main,blacklist.bed.gz` |
+| too many | `--peak-pvalue 1e-7`, or `--max-peaks` |
+| nearly none | read `mapped_reads` and `tss_enrichment` in `qc.json`. An enrichment near 1 means no signal at genes: report that. `--peak-pvalue 0.01` then gives noise |
+| none on chrM | by intention. `--mito none` treats it like other sequences |
+| a line per summit wanted | `--call-summits` |
+
+`--exclude` also acts on signal, matrices and quality figures, not on `-o`. Leave it out for a track to train a model on, which would else have
+holes.
+"# },
+	SkillFile { path: "references/quality.md", text: r#"# Quality
+
+`qc.json` holds figures of the library. `null` means not computed, not 0: `tss_enrichment` needs `--tss`, and
+`mitochondrial_fraction` a sequence with a usual name of chrM, or `--mito NAME`.
+
+## Bulk
+
+`encode_checks` has verdicts for hg38 and mm10: `pass`, `acceptable` (ENCODE accepts it) or `low`. The limits:
+
+| Figure | Pass | Acceptable |
+|---|---|---|
+| `nrf`, `pbc1` | above 0.9 | |
+| `pbc2` | above 3 | |
+| `tss_enrichment_encode`, hg38 | above 7 | above 5 |
+| `tss_enrichment_encode`, mm10 | above 15 | above 10 |
+| `fraction_in_peaks` | above 0.3 | above 0.2 |
+| `nucleosome_free_fraction`, under 150 bases | above 0.4 | |
+| `nucleosome_free_per_mononucleosomal`, under 150 over 151 to 300 bases | above 2.5 | |
+
+- `tss_enrichment` is bloodmap's own definition. Compare it between bloodmap runs with the same `--tss` file only, not with those limits. Near 1 there is no signal at genes.
+- `fraction_in_peaks` counts cuts, without chrM, and grows with the number of peaks. Compare it at the same `--peak-pvalue`.
+- **Depth is not checked.** A shallow library or subsample passes `nrf`, `pbc1` and `pbc2` whatever its quality, and with `--peak-pvalue 0.01`
+  also `fraction_in_peaks`, as single cuts become peaks: the log then says `at least 1 cuts`. Do not report these as passed.
+- `nrf` leaves out chrM, `duplicate_rate` does not, so the two can seem to disagree.
+- `duplicate_rate` and `estimated_library_size` say whether more sequencing would help. `report.html` draws it.
+
+## Cells
+
+`cells.tsv`, for rows with `is_cell` 1. Look at the distributions before choosing limits; they differ between tissues and kits.
+
+| Column | Means |
+|---|---|
+| `tss_enrichment` | as for the library; a barcode with few cuts is held low |
+| `fraction_in_peaks` | share of cuts in peaks |
+| `nucleosome_signal` | fragments of 151 to 300 bases over those under 150 |
+| `multiplet_score` | above 2 suggests two cells with one barcode |
+
+`multiplet_score` finds most doublets with about 20,000 fragments per cell and few under 3,000. A low score does not rule one out.
+"# },
+	SkillFile { path: "references/shift.md", text: r#"# `--shift A,B`
+
+A is added to the start and B to the end of each fragment, once, in all outputs of the run. Cuts, from which peaks, signal and counts are
+made, are the first and the last base of the fragment as written. The default is `0,0`.
+
+| The output is for | `bloodmap map` |
+|---|---|
+| Signac, ArchR, or beside files of Cell Ranger or chromap | `--shift 4,-5` |
+| ENCODE's ATAC-seq settings | `--shift 4,-5` |
+| training a model on base-resolution signal, both strands together | `--shift 4,-4`, which puts the cuts of both strands on the same base |
+| a tool that shifts by itself; its manual says so | none |
+| DNase-seq | none |
+
+If the user has named no use, take `4,-5` for ATAC-seq and say so. Before training a model, ask how its other data were shifted.
+
+## From fragment files
+
+`bloodmap peaks` takes the ends in the file as they are, and `--shift` **adds** to what was done before.
+
+| Ends in the file | Cuts wanted | `bloodmap peaks` |
+|---|---|---|
+| 4,-5 (Cell Ranger, chromap, or `--shift 4,-5`) | 4,-5 | none |
+| 4,-5 | 4,-4 | `--shift 0,1` |
+| 4,-5 | not moved | `--shift -4,5` |
+| not moved | 4,-5 | `--shift 4,-5` |
+
+- Giving `--shift 4,-5` twice moves ends by 8 and -10. Nothing warns of it.
+- A file does not say how it was shifted. `qc.json` of the `bloodmap map` run that made it does, under `settings`; that of
+  `bloodmap peaks` has only the shift added in that run.
+- Two files with different shifts cannot be compared base by base, nor their duplicates removed together.
+
+## Two shifts from one library
+
+One run has one shift. For peaks at 4,-5 and a training track at 4,-4, map with `--shift 4,-5`, then make the track from the fragments with
+`bloodmap peaks --shift 0,1 --signal track.bw`.
+
+## Single reads
+
+Only the end where the read was cut moves: the start of a forward read by A, the end of a reverse read by B. chromap moves both ends of a
+forward read.
+"# },
+	SkillFile { path: "references/single-cell.md", text: r#"# Single cells
+
+```bash
+bloodmap map -x ref.bloodmap -1 R1.fq.gz -2 R3.fq.gz -b R2.fq.gz --chemistry 10x-atac --barcode-whitelist barcodes.txt \
+	--shift 4,-5 --tss genes.gtf.gz --outdir sample
+```
+
+For multiome use `--chemistry 10x-multiome` and the ATAC list, and to match the RNA, `--barcode-translate`: *Names of barcodes*.
+
+## Which file holds what
+
+Look at the length of the first reads of each file; names differ between ways of demultiplexing.
+
+| Length | Holds | Option |
+|---|---|---|
+| 8 or 10 | sample index | leave out |
+| 16, or 24 (10x multiome with its spacer) | barcode | `-b` |
+| the two others | mates | `-1`, `-2` |
+
+From 10x these are usually `R1`, `R3` as mates, `R2` as barcode, `I1` as sample index. **`-2` is then R3, not R2.** With some
+demultiplexers the barcode is `I2` and the mates are `R1`, `R2`.
+
+## Kits
+
+| `--chemistry` | Barcode |
+|---|---|
+| `10x-atac` | first 16 bases |
+| `10x-multiome` | last 16 bases, after a spacer of 8 if the reads have it: right for all multiome data |
+| `share-seq` | three pieces of 8 in an index read of 99 bases |
+
+Other kits: `--read-format bc:0:15`, with first and last base from 0, both included. Pieces are joined: `bc:15:22,bc:53:60,bc:91:98`.
+A final `:-` takes the reverse complement.
+
+## Whitelist
+
+- Not included. For 10x use the list of the kit from Cell Ranger: `737K-cratac-v1.txt` for ATAC, and for multiome the **ATAC** list of
+  `737K-arc-v1.txt`, not the one for RNA, which has the same name. They are in folders named `barcodes` under `lib/python/` of its installation. For
+  multiome, `per_barcode_metrics.csv` of a Cell Ranger ARC run also has both barcodes. Gzipped lists work.
+- With a list, one wrong base is corrected and the direction is found by itself.
+- Without one, wrong barcodes stay as cells of few fragments, and reverse complements are not noticed.
+
+## Names of barcodes
+
+| Other data | Difference |
+|---|---|
+| Cell Ranger ATAC and ARC | their barcodes end in `-1`; bloodmap's do not. `--cell-groups` ignores a final `-1`, other tools do not |
+| RNA of a 10x multiome library | RNA and ATAC barcodes of a cell differ. Row i of the RNA list belongs to row i of the ATAC list |
+
+To write the barcodes of Cell Ranger ARC, those of the RNA with `-1`, give a table of new and old barcodes, new first:
+
+	paste <(zcat rna/737K-arc-v1.txt.gz | sed 's/$/-1/') <(zcat atac/737K-arc-v1.txt.gz) > translate.tsv
+
+and add `--barcode-translate translate.tsv`. For Cell Ranger ATAC, whose list has one column, put the same barcode in both. All outputs,
+and `--cell-groups`, then use the new names.
+
+## Cells
+
+Outputs per cell hold barcodes with enough fragments. The limit is found from the library, and the log names it. If cells do not stand
+out, 1000 is used, and a note says so. If no barcode has so many, as in a small test library, the matrices are not written and the run ends
+with an error, but the other files are complete. Then run `bloodmap peaks` on the fragments with one of the options below; do not map
+again. Look at the plot of ranks in `report.html` before changing the limit.
+
+| To | Add |
+|---|---|
+| set the limit | `--min-cell-fragments 1000` |
+| also ask for TSS enrichment | `--min-cell-tss 4`, with `--tss` |
+| take cells from another tool | `--cell-groups cells.txt`, a barcode per line; with a second column of groups also peaks per group |
+
+Peaks come from all barcodes, not only from cells.
+
+## Next steps
+
+1. Cluster in another tool, from `peak_matrix/`, from `--tile-matrix FOLDER`, or from `fragments.tsv.gz`.
+2. Call peaks per cluster: `references/peaks.md`, *Clusters*. If clusters are known before mapping, as from the RNA, give
+   `--cell-groups` to `bloodmap map` and leave out the second run.
+"# },
+]

@@ -1,0 +1,325 @@
+/// Tests of the checks of options against each other and against the files.
+namespace bloodmap
+
+/// Options of a run that maps pairs.
+fn cli_map() -> Options {
+	let o = Options.new()
+	o.command = MAP
+	o.index = "/w/x"
+	o.reads1.push("/w/1.fq")
+	o.reads2.push("/w/2.fq")
+	o.output = "/w/o.bed"
+	o
+}
+
+/// What `check_files` says where the folder /w holds the files of `cli_map`, a file `f` and a folder `d`.
+fn cli_checked(o: Options) -> str {
+	provide { std.sys.MemFs } {
+		try {
+			std.sys.Fs.make_dir_all("/w/d")?
+			std.sys.Fs.make_dir_all("/dev")?
+			for x in ["/w/x", "/w/1.fq", "/w/2.fq", "/w/f", "/dev/null"] { std.sys.Fs.write(x, std.bytes.of_str(x))? }
+		} catch { _ => return "no files" }
+		cli_said(try o.check_files())
+	}
+}
+
+test "what an option needs" {
+	let o = Options.new()
+	for (need, text) in [
+		(Need.Nothing, ""), (Need.Peaks, "an output that needs peaks to be called, such as --call-peaks"), (Need.Signal, "--signal"),
+		(Need.Cells, "an output per cell, or with --cell-groups"),
+		(Need.Mito, "peaks to call, --qc or --cell-qc"), (Need.List, "a barcode whitelist"),
+		(Need.Single, "single reads: the adapters of pairs are found by their overlap"), (Need.Paired, "paired reads"),
+		(Need.Tiles, "--tile-matrix"),
+	] {
+		assert need.text() == text
+		assert o.has(need) == (need == Need.Nothing || need == Need.Paired)
+	}
+}
+
+test "each need is met by its own options" {
+	assert Options { peaks: "a", ..Options.new() }.has(Need.Peaks) && Options { peaks: "a", ..Options.new() }.has(Need.Mito)
+	let given = Options { qc: "a", given: "b", ..Options.new() }
+	assert given.has(Need.Mito) && !given.has(Need.Peaks)
+	assert Options { bigwig: "a", ..Options.new() }.has(Need.Signal)
+	assert !Options { bigwig: "a", ..Options.new() }.has(Need.Cells)
+	assert Options { cell_signal: "a", ..Options.new() }.has(Need.Cells)
+	assert !Options { cell_signal: "a", cell_groups: "b", ..Options.new() }.has(Need.Cells)
+	assert Options { whitelist: ["a"], ..Options.new() }.has(Need.List) && Options { tile_matrix: "a", ..Options.new() }.has(Need.Tiles)
+	assert Options { single: true, ..Options.new() }.has(Need.Single) && !Options { single: true, ..Options.new() }.has(Need.Paired)
+}
+
+test "a text in a list" {
+	assert is_one_of("a", ["b", "a"]) && !is_one_of("a", ["b", "aa", ""]) && !is_one_of("", [])
+}
+
+test "a text in one line" {
+	assert one_line("a\n\t\tb  c ") == "a b c" && one_line("") == ""
+}
+
+test "the outputs of a run with their options" {
+	let o = Options {
+		output: "o.bed.gz", peaks: "a", signal: "b", bigwig: "c", matrix: "d", cell_signal: "e", group_signal: "f", qc: "g",
+		cell_qc: "h", report: "i", group_counts: "j", matrix_folder: "k", gene_matrix: "l", tile_matrix: "m",
+		group_peaks: "n", ..Options.new()
+	}
+	provide { std.sys.MemFs } {
+		assert Options.new().outputs().len() == 0
+		assert o.outputs() == [
+			("--output", "o.bed.gz"), ("the index of --output", "o.bed.gz.tbi"), ("--call-peaks", "a"), ("--signal", "b"),
+			("--signal", "c"),
+			("--peak-matrix", "d"), ("--cell-signal", "e"), ("--group-signal", "f"), ("--qc", "g"), ("--cell-qc", "h"), ("--report", "i"),
+			("--group-counts", "j"), ("--peak-matrix", "k"), ("--gene-matrix", "l"), ("--tile-matrix", "m"), ("--group-peaks", "n"),
+		]
+	}
+}
+
+test "a folder that is there already stands for the files that come into it" {
+	provide { std.sys.MemFs } {
+		std.sys.Fs.make_dir_all("/w/d")?
+		let o = Options { gene_matrix: "/w/d", group_peaks: "/w/d", ..Options.new() }
+		assert o.outputs() == [
+			("--gene-matrix", "/w/d/matrix.mtx.gz"), ("--gene-matrix", "/w/d/barcodes.tsv.gz"), ("--gene-matrix", "/w/d/features.tsv.gz"),
+			("--group-peaks", "/w/d/a_group.narrowPeak"),
+		]
+	}
+}
+
+test "the inputs of a run with their options" {
+	let o = Options {
+		reference: "a", index: "b", translate: "c", order: "d", given: "e", tss: "f", cell_groups: "g", whitelist: ["h", "i"],
+		fragments: ["j"], reads1: ["k"], reads2: ["l"], cells: ["m"], regions: [("n", "p")], exclude: "chr1,/w/q", ..Options.new()
+	}
+	provide { std.sys.MemFs } {
+		std.sys.Fs.make_dir_all("/w")?
+		std.sys.Fs.write("/w/q", [])?
+		assert Options.new().inputs().len() == 0
+		assert o.inputs() == [
+			("--ref", "a"), ("--index", "b"), ("--barcode-translate", "c"), ("--chr-order", "d"), ("--use-peaks", "e"), ("--tss", "f"),
+			("--cell-groups", "g"), ("--barcode-whitelist", "h"), ("--barcode-whitelist", "i"), ("--fragments", "j"), ("--read1", "k"),
+			("--read2", "l"), ("--barcode", "m"), ("--regions", "p"), ("--exclude", "/w/q"),
+		]
+	}
+}
+
+test "outputs that can be written" {
+	assert cli_checked(cli_map()) == ""
+	assert cli_checked(Options {
+		signal: "/w/s.fw", bigwig: "/w/s.bw", peaks: "/w/f", matrix: "/w/m.fw", matrix_folder: "/w/m", group_peaks: "/w/d", ..cli_map()
+	}) == ""
+	assert cli_checked(Options { output: "/dev/null", signal: "/dev/null", ..cli_map() }) == ""
+	assert cli_checked(Options { output: "/dev/stdout", ..cli_map() }) == ""
+}
+
+test "the folder for all outputs is made" {
+	provide { std.sys.MemFs } {
+		std.sys.Fs.make_dir_all("/w")?
+		std.sys.Fs.write("/w/f", [])?
+		let o = Options { folder: "/w/new/deep", ..Options.new() }
+		o.check_files()?
+		assert is_folder("/w/new/deep")
+		o.check_files()?
+		o.folder = "x"
+		o.check_files()?
+		assert is_folder("x")
+		o.folder = "/w/f/x"
+		assert cli_said(try o.check_files()) == "--outdir: cannot make the folder /w/f/x"
+	}
+}
+
+test "figwig and bigWig files cannot go to a pipe" {
+	let says = "writes a figwig file, which cannot go to a pipe"
+	assert cli_checked(Options { signal: "/dev/stdout", ..cli_map() }) == "--signal $says"
+	assert cli_checked(Options { matrix: "/dev/stdout", ..cli_map() }) == "--peak-matrix $says"
+	assert cli_checked(Options { cell_signal: "/dev/stdout", ..cli_map() }) == "--cell-signal $says"
+	assert cli_checked(Options { group_signal: "/dev/stdout", ..cli_map() }) == "--group-signal $says"
+	assert cli_checked(Options { bigwig: "/dev/stdout", ..cli_map() }) == "--signal writes a bigWig file, which cannot go to a pipe"
+}
+
+test "a figwig file is not named like another kind" {
+	for end in [".bw", ".bigwig", ".bigWig", ".gz", ".bed", ".bedgraph"] {
+		assert cli_checked(Options { signal: "/w/s$end", ..cli_map() })
+			== "--signal writes a figwig file (.fw) or a bigWig file (.bw), not $end"
+		assert cli_checked(Options { cell_signal: "/w/s$end", ..cli_map() }) == "--cell-signal writes a figwig file (.fw), not $end"
+	}
+}
+
+test "a folder is not named like a file, and is not one" {
+	for end in [".narrowPeak", ".bed", ".mtx", ".gz", ".tsv", ".bw", ".h5", ".h5ad"] {
+		assert cli_checked(Options { matrix_folder: "/w/m$end", ..cli_map() })
+			== "--peak-matrix writes several files into a folder, not $end"
+	}
+	let says = "needs a folder, and /w/f is not one"
+	assert cli_checked(Options { matrix_folder: "/w/f", ..cli_map() }) == "--peak-matrix $says"
+	assert cli_checked(Options { gene_matrix: "/w/f", ..cli_map() }) == "--gene-matrix $says"
+	assert cli_checked(Options { tile_matrix: "/w/f", ..cli_map() }) == "--tile-matrix $says"
+	assert cli_checked(Options { group_peaks: "/w/f", ..cli_map() }) == "--group-peaks $says"
+}
+
+test "alignments are not written" {
+	for end in ["sam", "bam", "cram"] {
+		assert cli_checked(Options { output: "/w/o.$end", ..cli_map() }) == "/w/o.$end: this program writes BED, not alignments"
+	}
+}
+
+test "an output does not replace an input or another output" {
+	assert cli_checked(Options { output: "/w/1.fq", ..cli_map() }) == "--output and --read1 name the same file, /w/1.fq"
+	assert cli_checked(Options { qc: "/w/o.bed", ..cli_map() }) == "--qc and --output name the same file, /w/o.bed"
+}
+
+test "one file cannot hold both mates, unless parts of it do, it is empty or not there" {
+	let o = cli_map()
+	o.reads2 = ["/w/1.fq"]
+	let says = "/w/1.fq is given both as first and as second reads"
+	assert cli_checked(o) == says
+	o.reads1 = ["/w/f", "/w/1.fq"]
+	o.reads2 = ["/w/2.fq", "/w/1.fq"]
+	assert cli_checked(o) == says
+	o.span1 = Piece { from: [0], to: [49], minus: false }
+	assert cli_checked(o) == ""
+	o.span1 = Piece.whole()
+	o.span2 = Piece { from: [50], to: [-1], minus: false }
+	assert cli_checked(o) == ""
+	provide { std.sys.MemFs } {
+		std.sys.Fs.make_dir_all("/w")?
+		std.sys.Fs.write("/w/1.fq", [])?
+		o.span2 = Piece.whole()
+		o.check_files()?
+		std.sys.Fs.remove("/w/1.fq")?
+		o.check_files()?
+	}
+}
+
+test "no file of fragments is given twice" {
+	let o = Options { command: PEAKS, fragments: ["/w/1.fq", "/w/2.fq", "/w/f"], ..Options.new() }
+	assert cli_checked(o) == ""
+	o.fragments.push("/w/2.fq")
+	assert cli_checked(o) == "/w/2.fq is given twice"
+}
+
+test "reads, barcodes, index and output go together" {
+	let o = cli_map()
+	o.check_inputs()?
+	o.reads2.push("/w/3.fq")
+	assert cli_said(try o.check_inputs()) == "1 files of first reads but 2 of second reads"
+	o.reads1.push("/w/4.fq")
+	o.whitelist.push("w")
+	assert cli_said(try o.check_inputs()) == "a barcode whitelist needs barcode files (-b)"
+	o.whitelist.clear()
+	o.translate = "t"
+	assert cli_said(try o.check_inputs()) == "--barcode-translate needs barcode files (-b)"
+	o.cells.push("b")
+	assert cli_said(try o.check_inputs()) == "2 files of reads but 1 of barcodes"
+	o.cells.push("c")
+	o.whitelist.push("w")
+	o.check_inputs()?
+	o.reads2.clear()
+	o.single = true
+	o.check_inputs()?
+	o.index = ""
+	assert cli_said(try o.check_inputs()) == "no index given (-x)"
+	o.reads1.clear()
+	assert cli_said(try o.check_inputs()) == "no reads given (-1)"
+	o.output = ""
+	assert cli_said(try o.check_inputs()) == "no output file given (-o)"
+	o.qc = "q"
+	assert cli_said(try o.check_inputs()) == "no reads given (-1)"
+}
+
+test "fragments need an index and an output that is made from them" {
+	let o = Options { command: PEAKS, output: "o", ..Options.new() }
+	assert cli_said(try o.check_inputs()) == "bloodmap peaks needs an output, such as --outdir or --call-peaks"
+	o.qc = "q"
+	assert cli_said(try o.check_inputs()) == "no index given (-x)"
+	o.index = "x"
+	o.check_inputs()?
+}
+
+test "options about cuts that lack something" {
+	let named = "--group-signal, --group-peaks and --group-counts need"
+	let cells = "output per cell needs barcode files (-b), or --fragments with barcodes"
+	for (o, says) in [
+		(Options { exclude: "a", ..Options.new() },
+			"--exclude does not change the fragments; it needs an output such as --signal or --call-peaks"),
+		(Options { cell_groups: "a", qc: "q", ..Options.new() },
+			"--cell-groups needs an output per cell or group, such as --group-signal"),
+		(Options { group_signal: "a", ..Options.new() }, "$named --cell-groups, or files with names as --fragments"),
+		(Options { group_counts: "a", cell_groups: "b", ..Options.new() },
+			"$named a second column with groups in the file of --cell-groups"),
+		(Options { group_peaks: "a", samples: ["b"], given: "c", ..Options.new() },
+			"--group-peaks calls peaks, so --use-peaks cannot go with it"),
+		(Options { replicated: true, qc: "q", given: "c", ..Options.new() },
+			"--replicated-peaks calls peaks of its own, so neither --use-peaks nor --group-peaks can go with it"),
+		(Options { replicated: true, group_peaks: "a", samples: ["b"], ..Options.new() },
+			"--replicated-peaks calls peaks of its own, so neither --use-peaks nor --group-peaks can go with it"),
+		(Options { replicated: true, signal: "a", ..Options.new() },
+			"--replicated-peaks needs an output that needs peaks, such as --call-peaks"),
+		(Options { stranded: true, bigwig: "a", ..Options.new() },
+			"--signal-stranded needs a figwig file (.fw) as --signal; a bigWig file holds one track"),
+		(Options { tss: "a", signal: "s", ..Options.new() }, "--tss needs --qc, --cell-qc, --report, --gene-matrix or --min-cell-tss"),
+		(Options { regions: [("a", "b")], report: "r", ..Options.new() }, "--regions needs --qc"),
+		(Options { gene_matrix: "a", barcoded: true, ..Options.new() }, "--gene-matrix needs a GTF or GFF3 file of genes as --tss"),
+		(Options { cell_rise: 1.0, cell_signal: "a", barcoded: true, ..Options.new() }, "--min-cell-tss needs --tss"),
+		(Options { given: "a", signal: "s", ..Options.new() }, "--use-peaks needs a peak matrix, --group-counts, --qc or --cell-qc"),
+		(Options { cell_signal: "a", ..Options.new() }, cells.clone()), (Options { matrix: "a", ..Options.new() }, cells),
+	] {
+		assert cli_said(try o.check_cuts()) == says
+	}
+}
+
+test "groups cannot be compared as replicates" {
+	let o = Options { replicated: true, cell_groups: "a", cell_signal: "b", peaks: "p", barcoded: true, ..Options.new() }
+	o.check_cuts()?
+	o.cell_list.group_names.push("g")
+	assert cli_said(try o.check_cuts()) == "--replicated-peaks compares samples, so --cell-groups must not have groups"
+	let bare = Options { cell_groups: "a", group_signal: "b", ..Options.new() }
+	bare.cell_list.group_names.push("g")
+	assert cli_said(try bare.check_cuts()) == "output per cell needs barcode files (-b), or --fragments with barcodes"
+}
+
+test "options about cuts that have what they need" {
+	for o in [
+		Options.new(), Options { exclude: "a", signal: "s", ..Options.new() },
+		Options { group_signal: "a", samples: ["b"], ..Options.new() },
+		Options { group_peaks: "a", samples: ["b"], ..Options.new() }, Options { replicated: true, peaks: "p", ..Options.new() },
+		Options { stranded: true, signal: "s", ..Options.new() }, Options { tss: "a", report: "r", ..Options.new() },
+		Options { tss: "a", gene_matrix: "g", barcoded: true, ..Options.new() },
+		Options { tss: "a", cell_rise: 1.0, cell_signal: "s", barcoded: true, ..Options.new() },
+		Options { regions: [("a", "b")], qc: "q", ..Options.new() }, Options { given: "a", qc: "q", ..Options.new() },
+		Options { given: "a", matrix: "m", barcoded: true, ..Options.new() },
+		Options { given: "a", group_counts: "m", samples: ["b"], ..Options.new() },
+		Options { cell_groups: "a", report: "r", barcoded: true, ..Options.new() },
+	] {
+		o.check_cuts()?
+	}
+}
+
+test "notes on barcodes" {
+	let o = cli_map()
+	o.note_the_idle()
+	assert o.notes.len() == 0
+	o.span_bc = Piece { from: [0], to: [15], minus: false }
+	o.note_the_idle()
+	assert o.notes == ["the part for barcodes in --read-format has no effect without barcodes (-b)"]
+	o.notes.clear()
+	o.cells.push("b")
+	o.note_the_idle()
+	assert o.notes == [
+		"no barcode whitelist given, so barcodes are used as they were read, and those with an N or of one base alone are left out",
+	]
+	o.notes.clear()
+	o.whitelist.push("w")
+	o.note_the_idle()
+	assert o.notes.len() == 0
+}
+
+test "options that were given in vain are named in their order" {
+	let o = cli_map()
+	o.asked = ["index", "tile-size", "max-insert-size", "adapter"]
+	o.note_the_idle()
+	assert o.notes == [
+		"--tile-size has no effect without --tile-matrix",
+		"--adapter has no effect without single reads: the adapters of pairs are found by their overlap",
+	]
+}

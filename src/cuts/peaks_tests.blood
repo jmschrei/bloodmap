@@ -1,0 +1,329 @@
+/// Tests of peak calling, against sums and scans that are computed the slow way.
+namespace bloodmap
+
+/// Draws a number below `n`.
+fn cells_draw(mut state: u64, n: u64) -> u64 {
+	state = mix(state.wrapping_add(77777))
+	(state >> 20) % n
+}
+
+fn cells_near(a: f64, b: f64, most: f64) -> bool { a - b <= most && b - a <= most }
+
+/// Sequences of these lengths, the first at 65536, with a free page between them.
+fn cells_layout(names: [str], lens: [u64]) -> Layout {
+	let lay = Layout { starts: [], lens: [], names: [], page: [NO_SEQ] }
+	for i in 0..names.len() {
+		lay.starts.push(lay.page.len() * PAD)
+		lay.lens.push(lens[i])
+		lay.names.push(std.bytes.of_str(names[i]))
+		for _p in 0..(lens[i] - 1) / PAD + 1 { lay.page.push(i.to_u32()) }
+		lay.page.push(NO_SEQ)
+	}
+	lay
+}
+
+fn cells_slow_ln_factorial(n: u64) -> f64 {
+	let sum: f64 = 0.0
+	for i in 1..n + 1 { sum = sum + std.f64.ln(i.to_f64()) }
+	sum
+}
+
+/// -log10 of the chance of more than `depth` cuts, from the chance of each number.
+fn cells_slow_tail(depth: u64, mean: f64) -> f64 {
+	let first = (depth + 1).to_f64() * std.f64.ln(mean) - mean - cells_slow_ln_factorial(depth + 1)
+	let sum: f64 = 0.0
+	for k in depth + 1..depth + 200 {
+		sum = sum + std.f64.exp(k.to_f64() * std.f64.ln(mean) - mean - cells_slow_ln_factorial(k) - first)
+	}
+	0.0 - (first + std.f64.ln(sum)) / std.f64.ln(10.0)
+}
+
+test "ln(n!) is the sum of the logarithms, on both sides of where Stirling's series begins" {
+	assert ln_factorial(0) == 0.0
+	assert ln_factorial(1) == 0.0
+	for n in 2..40u64 { assert cells_near(ln_factorial(n), cells_slow_ln_factorial(n), 0.00000000001) }
+	assert cells_near(ln_factorial(1000), cells_slow_ln_factorial(1000), 0.000000001)
+}
+
+test "the score of a base is -log10 of the Poisson tail" {
+	assert cells_near(tail_score(0, 0.5), 0.0 - std.f64.log10(1.0 - std.f64.exp(0.0 - 0.5)), 0.000000000001)
+	assert cells_near(tail_score(1, 0.5), 0.0 - std.f64.log10(1.0 - 1.5 * std.f64.exp(0.0 - 0.5)), 0.000000000001)
+	for depth in [1u64, 2, 7, 14, 15, 16, 40, 120] {
+		for mean in [0.001f64, 0.3, 1.0, 1.9, 6.5, 14.0] {
+			if mean < depth.to_f64() + 1.0 { assert cells_near(tail_score(depth, mean), cells_slow_tail(depth, mean), 0.000000001) }
+		}
+	}
+}
+
+test "a base with no more cuts than expected scores 0" {
+	assert tail_score(4, 5.0) == 0.0
+	assert tail_score(4, 70.0) == 0.0
+	assert tail_score(4, 4.999) > 0.2
+}
+
+test "the largest mean of a depth has the score of the cutoff" {
+	for cutoff in [2.0f64, 5.0, 20.0] {
+		for depth in [9u64, 20, 50, 1000] {
+			for start in [0.1f64, 1.0, 2000.0] {
+				let x = largest_mean(depth, cutoff, start, 0.0000001)
+				assert cells_near(tail_score(depth, x), cutoff, 0.0001)
+			}
+		}
+	}
+	assert largest_mean(3, 300.0, 1.0, 0.5) == 0.25
+}
+
+test "a test for peaks has the means that MACS3 uses" {
+	let t = PeakTest.new(3000, 90000, 150, 10001, 100, 150, 0.00001)
+	assert t.genome_mean == 5.0
+	assert t.half_local == 5000
+	assert t.per_local_cut == 0.015
+	assert t.local_floor == 333
+	assert cells_near(t.cutoff, 5.0, 0.000000000001)
+	assert t.expected(333) == 5.0
+	assert t.expected(334) == 334.0 * 0.015
+	assert t.expected(0) == 5.0
+	assert t.score(30, 0) == tail_score(30, 5.0)
+	assert t.score(30, 1000) == tail_score(30, 15.0)
+}
+
+test "the least depth is the first that is significant in the genome's mean" {
+	for cuts in [10u64, 600, 60000] {
+		let t = PeakTest.new(cuts, 90000, 150, 10000, 100, 150, 0.001)
+		let d: u64 = 0
+		while cuts.to_f64() / 600.0 >= d.to_f64() + 1.0 || cells_slow_tail(d, cuts.to_f64() / 600.0) <= 3.0 { d += 1 }
+		assert t.least_depth == std.num.max(d, 1)
+	}
+}
+
+test "without cuts no depth is significant" {
+	let t = PeakTest.new(0, 90000, 150, 10000, 100, 150, 0.00001)
+	assert t.least_depth == NONE
+	assert t.most_local.len() == 0
+}
+
+test "the table of limits says the same as the score of each depth and local number" (seed: u64) {
+	let state = seed
+	let extend = 2 * (1 + cells_draw(mut state, 200))
+	let cuts = 1 + cells_draw(mut state, 40000)
+	let p = [0.1f64, 0.001, 0.00001, 0.0000000001][cells_draw(mut state, 4)]
+	let t = PeakTest.new(cuts, 1000000, extend, 10000, 100, 150, p)
+	assert t.most_local.len() == 1024
+	for depth in t.least_depth..t.least_depth + 60 {
+		let last = true
+		for step in 0..500u64 {
+			let local = step * (1 + depth / 8)
+			let good = tail_score(depth, std.f64.max(local.to_f64() * extend.to_f64() / 10000.0, t.genome_mean)) > t.cutoff
+			assert t.passes(depth, local) == good
+			assert last || !good
+			last = good
+		}
+	}
+}
+
+test "the limit of a depth is exact, and depths beyond the table are scored" {
+	let t = PeakTest.new(1000, 1000000, 150, 10000, 100, 150, 0.00001)
+	for depth in [5u64, 9, 200, 1023, 1024, 1500] {
+		let n: u64 = 0
+		while tail_score(depth, std.f64.max(n.to_f64() * 0.015, 0.15)) > t.cutoff { n += 1 }
+		assert t.passes(depth, n - 1)
+		assert !t.passes(depth, n)
+	}
+}
+
+/// A test where every base with at least `least` cuts is significant whatever is around it.
+fn cells_plain_test(least: u64, gap: u64, shortest: u64) -> PeakTest {
+	PeakTest {
+		extend: 10, half_local: 50, gap, shortest, cutoff: 0.0, per_local_cut: 0.1, genome_mean: 0.001, local_floor: 0,
+		least_depth: least, most_local: Vec.filled<u64>(1024, NONE),
+	}
+}
+
+test "pieces join a hill up to the gap, and those of the greatest depth are its summits" {
+	let f = SpanResult { span: 0 }
+	f.add(100, 110, 3, 7, 5)
+	f.add(110, 121, 4, 8, 5)
+	f.add(126, 130, 4, 9, 5)
+	f.add(130, 140, 2, 9, 5)
+	assert f.hills.len() == 1
+	assert f.hills[0].start == 100 && f.hills[0].end == 140 && f.hills[0].depth == 4
+	assert f.hills[0].first_summit == 0 && f.hills[0].end_summit == 2
+	assert f.summits.len() == 2
+	assert f.summits[0].mid == 115 && f.summits[0].local == 8
+	assert f.summits[1].mid == 128 && f.summits[1].local == 9
+	f.add(146, 150, 1, 6, 5)
+	assert f.hills.len() == 2
+	assert f.hills[1].start == 146 && f.hills[1].end == 150 && f.hills[1].depth == 1
+	assert f.hills[1].first_summit == 2 && f.hills[1].end_summit == 3
+	assert f.pieces.len() == 0
+}
+
+test "pieces are kept only where they are asked for" {
+	let f = SpanResult { span: 0, keep_pieces: true }
+	f.add(100, 110, 3, 7, 5)
+	f.add(200, 210, 4, 8, 5)
+	assert f.pieces.len() == 2
+	assert f.pieces[1].from == 200 && f.pieces[1].to == 210 && f.pieces[1].depth == 4 && f.pieces[1].local == 8
+}
+
+/// How many windows of `width` bases, whose first bases are moved by `ahead` to the left, hold `x`. All numbers are moved up to stay
+/// positive.
+fn cells_slow_cover(windows: [u64], x: u64, ahead: u64, width: u64) -> u64 {
+	let n: u64 = 0
+	for w in windows { if w + 100000 - ahead <= x + 100000 && x + 100000 < w + 100000 - ahead + width { n += 1 } }
+	n
+}
+
+/// The pieces of `[from, to)` from a scan base by base.
+fn cells_slow_pieces(windows: [u64], t: PeakTest, from: u64, to: u64, gap: u64) -> SpanResult {
+	let g = SpanResult { span: 0, keep_pieces: true }
+	let begin = from
+	for x in from..to {
+		let (depth, local) = (cells_slow_cover(windows, x, 0, 20), std.num.max(cells_slow_cover(windows, x, 90, 200), t.local_floor))
+		let more = x + 1 < to
+			&& depth == cells_slow_cover(windows, x + 1, 0, 20)
+			&& local == std.num.max(cells_slow_cover(windows, x + 1, 90, 200), t.local_floor)
+		for w in windows { if w == x + 1 || w + 20 == x + 1 { more = false } }
+		if more { continue }
+		if depth >= t.least_depth && t.score(depth, local) > t.cutoff { g.add(begin, x + 1, depth, local, gap) }
+		begin = x + 1
+	}
+	g
+}
+
+test "hills are what a scan base by base finds" (seed: u64) {
+	let state = seed + 100
+	let pieces: u64 = 0
+	for round in 0..25u64 {
+		let windows: Vec<u64> = []
+		for _i in 0..10 + cells_draw(mut state, 60) { windows.push(1000 + cells_draw(mut state, 100 + 40 * round)) }
+		windows.sort_u64()
+		let t = PeakTest.new(windows.len(), 20000, 20, 200, 7, 1, 0.2)
+		let from = 1000 + cells_draw(mut state, 60)
+		let to = from + 100 + cells_draw(mut state, 200)
+		let f = SpanResult { span: 0, keep_pieces: true }
+		find_hills(windows, t, from, to, mut f)
+		let g = cells_slow_pieces(windows, t, from, to, 7)
+		pieces += g.pieces.len()
+		assert f.pieces.len() == g.pieces.len()
+		for i in 0..f.pieces.len() {
+			assert f.pieces[i].from == g.pieces[i].from && f.pieces[i].to == g.pieces[i].to
+			assert f.pieces[i].depth == g.pieces[i].depth && f.pieces[i].local == g.pieces[i].local
+		}
+		assert f.hills.len() == g.hills.len() && f.summits.len() == g.summits.len()
+		for i in 0..f.hills.len() { assert f.hills[i].start == g.hills[i].start && f.hills[i].end == g.hills[i].end }
+	}
+	assert pieces > 200
+}
+
+test "no windows give no hills" {
+	let f = SpanResult { span: 0 }
+	find_hills([], cells_plain_test(1, 5, 1), 0, 1000, mut f)
+	assert f.hills.len() == 0
+}
+
+fn cells_hill(start: u64, end: u64, depth: u64, first_summit: u64, end_summit: u64) -> Hill {
+	Hill { start, end, depth, first_summit, end_summit }
+}
+
+fn cells_summits_at(mids: [u64]) -> Vec<HillSummit> {
+	let out: Vec<HillSummit> = []
+	for x in mids { out.push(HillSummit { mid: x, local: x + 1 }) }
+	out
+}
+
+test "hills on both sides of a border are one peak if the gap allows it" {
+	let t = cells_plain_test(1, 5, 20)
+	let two = t.join_hills([cells_hill(100, 115, 3, 0, 1), cells_hill(120, 130, 3, 1, 2)], cells_summits_at([107, 125]))
+	assert two.len() == 1
+	assert two[0].start == 100 && two[0].end == 130 && two[0].summit == 107 && two[0].depth == 3 && two[0].local == 108
+	let hills = [cells_hill(100, 115, 3, 0, 1), cells_hill(120, 150, 3, 1, 2), cells_hill(155, 190, 3, 2, 3)]
+	let three = t.join_hills(hills, cells_summits_at([107, 125, 170]))
+	assert three.len() == 1
+	assert three[0].start == 100 && three[0].end == 190 && three[0].summit == 125
+	assert t.join_hills([cells_hill(100, 125, 3, 0, 1), cells_hill(131, 151, 3, 1, 2)], cells_summits_at([107, 135])).len() == 2
+}
+
+test "the deepest of joined hills has the summit" {
+	let t = cells_plain_test(1, 5, 20)
+	let rising = t.join_hills([cells_hill(100, 115, 3, 0, 1), cells_hill(120, 130, 4, 1, 2)], cells_summits_at([107, 125]))
+	assert rising[0].summit == 125 && rising[0].depth == 4
+	let falling = t.join_hills([cells_hill(100, 115, 4, 0, 1), cells_hill(120, 130, 3, 1, 2)], cells_summits_at([107, 125]))
+	assert falling[0].summit == 107 && falling[0].depth == 4
+}
+
+test "the summit is the middle one of the deepest pieces, the earlier of two" {
+	let t = cells_plain_test(1, 5, 20)
+	for (n, want) in [(1u64, 200u64), (2, 200), (3, 201), (4, 201), (5, 202)] {
+		let mids: Vec<u64> = []
+		for i in 0..n { mids.push(200 + i) }
+		assert t.join_hills([cells_hill(190, 230, 3, 0, n)], cells_summits_at(mids))[0].summit == want
+	}
+}
+
+test "a hill of fewer bases than the shortest peak is dropped" {
+	let t = cells_plain_test(1, 5, 20)
+	let out = t.join_hills([cells_hill(100, 119, 3, 0, 1), cells_hill(200, 220, 3, 1, 2)], cells_summits_at([110, 210]))
+	assert out.len() == 1
+	assert out[0].start == 200
+	assert t.join_hills([], []).len() == 0
+}
+
+fn cells_deep_peaks(depths: [u64]) -> Vec<Peak> {
+	let out: Vec<Peak> = []
+	for i in 0..depths.len() { out.push(Peak { start: 1000 * i, end: 1000 * i + 200, summit: 1000 * i + 90, depth: depths[i], local: 0 }) }
+	out
+}
+
+test "--max-peaks keeps the best scores in the order of the genome, and the earlier of equal ones" {
+	let o = Options.new()
+	let t = PeakTest.new(1000, 1000000, 150, 10000, 100, 150, 0.00001)
+	assert choose_peaks(o, t, cells_deep_peaks([9, 7, 8])).len() == 3
+	o.peak_most = 3
+	assert choose_peaks(o, t, cells_deep_peaks([9, 7, 8])).len() == 3
+	o.peak_most = 2
+	let two = choose_peaks(o, t, cells_deep_peaks([7, 9, 6, 8]))
+	assert two.len() == 2 && two[0].start == 1000 && two[1].start == 3000
+	let ties = choose_peaks(o, t, cells_deep_peaks([7, 8, 7, 7]))
+	assert ties.len() == 2 && ties[0].start == 0 && ties[1].start == 1000
+}
+
+test "a peak is scored at its summit, with the fold change over the expected depth and a number for a name" {
+	let t = PeakTest.new(1000, 1000000, 150, 10000, 100, 150, 0.00001)
+	let peaks = cells_deep_peaks([9, 11])
+	peaks[1].local = 100
+	let out = t.scored(peaks)
+	assert out.len() == 2
+	assert out[0].name == "peak_1" && out[1].name == "peak_2"
+	assert cells_near(out[0].fold, 10.0 / 1.15, 0.000000001) && cells_near(out[1].fold, 12.0 / 2.5, 0.000000001)
+	assert cells_near(out[0].score, cells_slow_tail(9, 0.15), 0.000001) && cells_near(out[1].score, cells_slow_tail(11, 1.5), 0.000001)
+	assert out[1].peak.start == 1000
+}
+
+test "a peak with several summits counts once, at the first of the highest" {
+	let t = PeakTest.new(1000, 1000000, 150, 10000, 100, 150, 0.00001)
+	let lines = cells_deep_peaks([5, 7, 7, 9])
+	for i in 0..3u64 { lines[i].start = 0; lines[i].end = 2500 }
+	let out = highest_summits(t.scored(lines))
+	assert out.len() == 2
+	assert out[0].name == "peak_2" && out[0].peak.summit == 1090
+	assert out[1].name == "peak_4"
+	assert highest_summits([]).len() == 0
+}
+
+test "a narrowPeak line has the place, ten times the score up to 1000, fold change, score and the summit from the start" {
+	let lay = cells_layout(["chr1", "chr2"], [1000, 5000])
+	let base = lay.starts[1] + ORIGIN
+	let one = ScoredPeak { peak: Peak { start: base + 200, end: base + 400, summit: base + 290 }, name: "x_1", score: 12.3456, fold: 3.5 }
+	let two = ScoredPeak { peak: Peak { start: base + 700, end: base + 900, summit: base + 700 }, name: "x_2", score: 100.19, fold: 10.0 }
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.with_prefix("cells")?
+		defer std.r#test.TempDir.close_quiet(move t)
+		let path = t.join("p.narrowPeak")?
+		let outs = Outputs.new()
+		write_peaks(mut outs, path, [one, two], lay)?
+		outs.publish()?
+		let want = "chr2\t200\t400\tx_1\t123\t.\t3.50000\t12.34560\t-1\t90\n"
+		assert std.sys.Fs.read_text(path)? == "${want}chr2\t700\t900\tx_2\t1000\t.\t10.00000\t100.19000\t-1\t0\n"
+	}
+}

@@ -1,0 +1,163 @@
+/// The index file: its head and its checksums.
+namespace bloodmap
+
+/// Stands for "no such place" and "no limit".
+const NONE: u64 = 18446744073709551615
+
+/// "bloodmap", the first word of an index file, and the version of the format, the second.
+const MAGIC: u64 = 8097873883122592866
+
+const FORMAT: u64 = 2
+
+/// Bytes of the header, after which the first section begins.
+const HEADER: u64 = 4096
+
+/// The header's words before those that say where the sections begin.
+const SETTINGS: u64 = 5
+
+/// The words that say where the sections begin, the last of which is the end of the file.
+const SECTIONS: u64 = 10
+
+/// Where the header has the checksum of the head, behind the words that it covers.
+const SEAL: u64 = 8 * (SETTINGS + SECTIONS)
+
+/// Bases that a bit of the coarse map covers. The length of the axis is a multiple of it.
+const COARSE: u64 = 256
+
+/// Bytes of a bucket: tags, values and a word that says what the slots hold, which is at `BUCKET_META`.
+const BUCKET: u64 = 64
+
+const BUCKET_META: u64 = 20
+
+/// Bits of that word: from 0 on the strands of the slots with one place, from `META_SEVERAL` on which slots have several,
+/// from `META_USED` on the number of slots in use, and `META_FULL` if a key found no room.
+const META_SEVERAL: u32 = 12
+
+const META_USED: u32 = 24
+
+const META_FULL: u32 = 31
+
+/// The value of a slot with several places has where their list starts among those of its part in the bits of `LIST_START`,
+/// and from bit `LIST_COUNT` on their number, at most `MOST_COUNTED`, which stands for that many or more.
+const LIST_START: u64 = 4194303
+
+const LIST_COUNT: u32 = 22
+
+const MOST_COUNTED: u64 = 1023
+
+/// An odd multiplier that mixes the bits of a word: 2^64 divided by the golden ratio.
+const MIX_A: u64 = 11400714819323198485
+
+/// The number of slots in use, from the word `meta` of a bucket.
+@inline(always)
+@overflow(wrap)
+fn slots_used(meta: u32) -> u64 { ((meta >> META_USED) & 15).to_u64() }
+
+/// The word of a bucket after one more slot is filled. `flag` is the strand of a single place, or 2 for several.
+@inline(always)
+@overflow(wrap)
+fn with_slot(meta: u32, flag: u32) -> u32 {
+	let used = slots_used(meta).to_u32()
+	(meta + (1u32 << META_USED)) | ((flag & 1) << used) | ((flag >> 1) << (used + META_SEVERAL))
+}
+
+/// Sizes of the index and where its sections begin, in bytes from the start of the file.
+@derive(Copy)
+struct Index {
+	seqs: u64, total: u64,
+	bucket_count: u64,
+	table: u64, names: u64, bases: u64, unknown: u64, coarse: u64, buckets: u64,
+	occ_base: u64, occ: u64, sums: u64,
+	/// One bit per 2^20 bases: set when any of them is ambiguous.
+	murky: [u64; 64],
+}
+
+/// The checksum of the head: the header and the small sections that say where things are.
+fn seal_of(d: [u8]) -> u64 {
+	let o: [u64; 10] = [0; 10]
+	for i in 0..SECTIONS { o[i] = std.bytes.load_u64_le(d, 8 * (SETTINGS + i)) }
+	let x: u64 = 0
+	for (from, to) in [(0u64, SEAL), (o[0], o[2]), (o[4], o[5]), (o[6], o[7]), (o[8], o[9])] {
+		x = (x ^ std.hash.crc32(d[from..to]).to_u64()).wrapping_mul(MIX_A).rotate_left(29)
+	}
+	x
+}
+
+/// What to say about a file that is no index of this version.
+fn foreign_index(d: [u8], path: str) -> str {
+	let first = if d.len() < 16 { 0 } else { std.bytes.load_u64_le(d, 0) }
+	if first == MAGIC {
+		let version = std.bytes.load_u64_le(d, 8)
+		if version < FORMAT { return "$path was built by an older version; build it again" }
+		return if version > FORMAT { "$path was built by a newer version" } else { "$path is cut short" }
+	}
+	let (chromap_k, chromap_w) = (first & 4294967295, first >> 32)
+	if chromap_k > 0 && chromap_k <= 28 && chromap_w > 0 && chromap_w <= 255 {
+		return "$path is an index of chromap; this program has its own, built in seconds with: bloodmap index -r REF.fa -o REF.bloodmap"
+	}
+	"$path is not an index of this program; build one with: bloodmap index -r REF.fa -o REF.bloodmap"
+}
+
+/// `Index.murky` from the coarse map, of which 512 bytes cover 2^20 bases.
+fn murky_of(coarse: [u8]) -> [u64; 64] {
+	let out: [u64; 64] = [0; 64]
+	for i in 0..coarse.len() {
+		if coarse[i] != 0 { out[(i >> 15) & 63] = out[(i >> 15) & 63] | (1u64 << ((i >> 9) & 63).to_u32()) }
+	}
+	out
+}
+
+/// Reads the head of an index and makes sure that it is whole.
+fn Index.read(d: [u8], path: str) -> Index fails { InputError } {
+	let ours = d.len() >= HEADER && std.bytes.load_u64_le(d, 0) == MAGIC && std.bytes.load_u64_le(d, 8) == FORMAT
+	if !ours { fail wrong(foreign_index(d, path)) }
+	let f: [u64; 16] = [0; 16]
+	for i in 0..f.len() { f[i] = std.bytes.load_u64_le(d, 8 * i) }
+	let sound = f[5] == HEADER
+	for i in SETTINGS..SETTINGS + SECTIONS - 1 { sound = sound && f[i] <= f[i + 1] }
+	if sound && f[14] > d.len() { fail wrong("$path is cut short: it has ${d.len()} bytes of ${f[14]}") }
+	if !sound || seal_of(d) != f[15] { fail wrong("$path is damaged; build it again or get another copy") }
+	Index {
+		seqs: f[2], total: f[3], bucket_count: f[4],
+		table: f[5], names: f[6], bases: f[7], unknown: f[8], coarse: f[9], buckets: f[10],
+		occ_base: f[11], occ: f[12], sums: f[13],
+		murky: murky_of(d[f[9]..f[9] + (f[3] + 8 * COARSE - 1) / (8 * COARSE)]),
+	}
+}
+
+/// Compares all of an index with the checksums it holds.
+fn Index.check_pieces(ix: Index, d: [u8], path: str, threads: u64)
+	needs { std.tasks.Tasks } fails { InputError } {
+	let whole = std.tasks.for_n_bounded((ix.sums - HEADER + PIECE - 1) / PIECE, threads) { i =>
+		let from = HEADER + i * PIECE
+		std.hash.crc32(d[from..std.num.min(from + PIECE, ix.sums)]) == std.bytes.load_u32_le(d, ix.sums + 4 * i)
+	}
+	for i in 0..whole.len() {
+		if whole[i] { continue }
+		let (from, to) = (HEADER + i * PIECE, std.num.min(HEADER + (i + 1) * PIECE, ix.sums))
+		fail wrong("$path is damaged between bytes $from and $to; build it again or get another copy")
+	}
+}
+
+/// Reads an index and says whether it is whole.
+fn check_index(o: Options)
+	needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, InputError } {
+	let m = std.os.mmap_ro(o.index)?
+	defer std.ReadMap.close(move m)?
+	let d = m.view_of()
+	let ix = Index.read(d, o.index)?
+	ix.check_pieces(d, o.index, o.threads)?
+	std.sys.Stdio.eprintln("${o.index} is whole: an index with ${ix.seqs} sequences.")
+}
+
+/// The first number in `[lo, hi)` for which `f` holds, or `hi`. `f` must hold for all numbers after one for which it holds.
+@inline
+fn first_where(lo: u64, hi: u64, f: u64 -> bool) -> u64 {
+	let a = lo
+	let b = hi
+	while a < b {
+		let mid = (a + b) / 2
+		if f(mid) { b = mid } else { a = mid + 1 }
+	}
+	a
+}

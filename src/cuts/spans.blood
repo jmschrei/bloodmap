@@ -1,0 +1,129 @@
+/// The genome in spans that threads work on, and their results in order.
+namespace bloodmap
+
+/// The number of the first tile of each sequence.
+fn first_tiles(lay: Layout, tile: u64) -> Vec<u64> {
+	let out: Vec<u64> = []
+	let sum: u64 = 0
+	for n in lay.lens { out.push(sum); sum += (n + tile - 1) / tile }
+	out
+}
+
+/// The part `[from, to)` of the genome, which one thread works on. In a file its tiles are numbered from `first_tile`,
+/// which begins at `base`. For counts in peaks it holds the peaks `[first_peak, end_peak)`, and the tiles are those of
+/// their summits; otherwise both are 0.
+@derive(Copy)
+struct GenomeSpan { from: u64, to: u64, base: u64, first_tile: u64, first_peak: u64 = 0, end_peak: u64 = 0 }
+
+/// The whole genome in spans of `SPAN_BASES`, each on one sequence.
+fn genome_spans(lay: Layout, tile: u64) -> Vec<GenomeSpan> {
+	let tiles = first_tiles(lay, tile)
+	let out: Vec<GenomeSpan> = []
+	for i in 0..lay.lens.len() {
+		let begin = lay.starts[i] + ORIGIN
+		let at: u64 = 0
+		while at < lay.lens[i] {
+			let to = begin + std.num.min(at + SPAN_BASES, lay.lens[i])
+			out.push(GenomeSpan { from: begin + at, to, base: begin + at, first_tile: tiles[i] + at / tile })
+			at += SPAN_BASES
+		}
+	}
+	out
+}
+
+/// The peaks in spans of about `SPAN_PEAKS`, each on one sequence. No two spans share a tile.
+fn peak_spans(lay: Layout, tile: u64, peaks: [Peak]) -> Vec<GenomeSpan> {
+	let tiles = first_tiles(lay, tile)
+	let out: Vec<GenomeSpan> = []
+	let low: u64 = 0
+	let (seq, begin) = (0u64, 0u64)
+	for i in 0..peaks.len() {
+		if i == low { let (a, b) = lay.under(peaks[i].start); seq = a; begin = b }
+		if i + 1 < peaks.len() {
+			let next = peaks[i + 1]
+			let same_tile = (next.summit - begin) / tile == (peaks[i].summit - begin) / tile
+			if lay.under(next.start).0 == seq && (i + 1 - low < SPAN_PEAKS || same_tile) { continue }
+		}
+		let skip = (peaks[low].summit - begin) / tile
+		out.push(GenomeSpan {
+			from: peaks[low].start, to: peaks[i].end, base: begin + skip * tile, first_tile: tiles[seq] + skip,
+			first_peak: low, end_peak: i + 1,
+		})
+		low = i + 1
+	}
+	out
+}
+
+/// What a thread found in span number `span`: hills, and the signal as tiles and as runs. With `keep_pieces` also every piece.
+struct SpanResult {
+	span: u64, hills: Vec<Hill> = [], summits: Vec<HillSummit> = [],
+	tiles: EncodedTiles = EncodedTiles {}, runs: EncodedRuns = EncodedRuns {},
+	keep_pieces: bool = false, pieces: Vec<HillPiece> = [],
+}
+
+/// Bytes that belong at byte `at` of an open file.
+struct Ready { fd: i32, at: u64, bytes: Vec<u8> }
+
+/// Puts the results of spans, which threads finish in any order, into the order of the genome. Those in `early` wait for
+/// span `next`. `tracks` are the statistics of the tracks in the figwig file.
+struct SpanQueue {
+	file: Figwig, bigwig: BigWig, early: Vec<SpanResult> = [], next: u64 = 0, hills: Vec<Hill> = [], summits: Vec<HillSummit> = [],
+	tracks: Vec<TrackStats>,
+}
+
+fn SpanQueue.new(move file: Figwig, move bigwig: BigWig, tracks: u64) -> SpanQueue {
+	SpanQueue { file: move file, bigwig: move bigwig, tracks: Vec.filled<TrackStats>(tracks, TrackStats {}) }
+}
+
+/// Adds a thread's part of the statistics.
+fn SpanQueue.join(mut q: SpanQueue, mine: [TrackStats]) {
+	for i in 0..mine.len() {
+		let x = q.tracks[i]
+		x.join(mine[i])
+		q.tracks[i] = x
+	}
+}
+
+/// Completes the figwig file. `about` is the JSON of the file's attributes; `heads` has each track's JSON object without its type
+/// and its closing brace.
+fn SpanQueue.finish(
+	q: SpanQueue, lay: Layout, tile: u64, about: str, heads: [str],
+) needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let meta = "{\"figwig\": \"bloodmap $VERSION\", \"genome\": null, \"attributes\": {$about}, \"order\": \"positions\", \"tracks\": ["
+	for i in 0..heads.len() {
+		if i > 0 { meta.push(", ") }
+		meta.push("${heads[i]}, \"dtype\": \"${q.tracks[i].dtype()}\", \"group\": 0}")
+	}
+	meta.push("]}")
+	q.file.finish(lay, tile, meta, q.tracks)?
+}
+
+/// Takes a finished span. Returns the bytes whose place in a file is known with it.
+fn SpanQueue.add(mut q: SpanQueue, move f: SpanResult) -> Vec<Ready> {
+	q.early.push(move f)
+	let out: Vec<Ready> = []
+	loop {
+		let i: u64 = 0
+		while i < q.early.len() && q.early[i].span != q.next { i += 1 }
+		if i == q.early.len() { return out }
+		let g = try { q.early.swap_remove(i)? } catch { _ => return out }
+		q.next += 1
+		let base = q.summits.len()
+		for h in g.hills { q.hills.push(Hill { first_summit: h.first_summit + base, end_summit: h.end_summit + base, ..h }) }
+		q.summits.append_copy(g.summits)
+		q.file.chunks.append_copy(g.tiles.chunks)
+		q.file.sums.append_copy(g.tiles.sums)
+		q.bigwig.sections.append_copy(g.runs.sections)
+		q.bigwig.bins.append_copy(g.runs.bins)
+		let (tiles, runs) = (std.mem.take(mut g.tiles.bytes), std.mem.take(mut g.runs.bytes))
+		let (tiles_at, runs_at) = (q.file.end, q.bigwig.end)
+		q.file.end += tiles.len()
+		q.bigwig.end += runs.len()
+		if tiles.len() > 0 { out.push(Ready { fd: q.file.fd, at: tiles_at, bytes: move tiles }) }
+		if runs.len() > 0 { out.push(Ready { fd: q.bigwig.fd, at: runs_at, bytes: move runs }) }
+	}
+}
+
+fn Worker.write_ready(mut k: Worker, all: [Ready]) needs { std.os.Libc } {
+	for x in all { if !write_range(x.fd, x.at, x.bytes, true) { k.problem = "cannot write a figwig or bigWig file" } }
+}

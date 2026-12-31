@@ -1,0 +1,44 @@
+/// Tests of what the program does without an index.
+namespace bloodmap
+
+/// What a command line writes to standard output and to standard error, and its error.
+fn cli_run(line: str) -> (str, str, str) needs { std.os.Libc, Memory, std.tasks.Tasks } {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+		let says = try {
+			std.sys.Fs.make_dir_all("/w/d")?
+			std.sys.Fs.write("/w/f", [])?
+			command(line.split(" "))?
+			""
+		} catch {
+			InputError { message } => message
+			_ => "another error"
+		}
+		(std.sys.Stdio.Capture.stdout_text() ?? "?", std.sys.Stdio.Capture.stderr_text() ?? "?", says)
+	}
+}
+
+test "help and the version go to standard output" {
+	provide { std.os.Libc, Memory, std.tasks.PoolTasks } {
+		assert cli_run("--help") == (usage(0), "", "") && cli_run("-h") == (usage(0), "", "")
+		for (name, command) in [("index", INDEX), ("map", MAP), ("peaks", PEAKS)] {
+			assert cli_run("$name --help") == (usage(command), "", "")
+		}
+		assert cli_run("-v") == ("$VERSION\n", "", "") && cli_run("map --version") == ("$VERSION\n", "", "")
+	}
+}
+
+test "an index that is not there or not a file, after the notes" {
+	provide { std.os.Libc, Memory, std.tasks.PoolTasks } {
+		let note = "Note: --tile-size has no effect without --tile-matrix\n"
+		assert cli_run("map -t 1 -x /w/x -1 a -o b --tile-size 60") == ("", note, "cannot find /w/x")
+		assert cli_run("map -t 1 -x /w/d -1 a -o b") == ("", "", "the index /w/d is not a file")
+		assert cli_run("index -t 1 --check-index -x /w/x") == ("", "", "cannot find /w/x")
+	}
+}
+
+test "the files of an index to build are checked first" {
+	provide { std.os.Libc, Memory, std.tasks.PoolTasks } {
+		assert cli_run("index -t 1 -r /w/f -o /w/f").2 == "--output and --ref name the same file, /w/f"
+		assert cli_run("index -t 1 -r /w/f -o /w/none/x").2.starts_with("cannot write /w/none/x;")
+	}
+}

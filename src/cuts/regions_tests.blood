@@ -1,0 +1,358 @@
+/// Tests of the files that say where and in which cells to count.
+namespace bloodmap
+
+/// A layout of a chromosome of 1000 bases, one of 500 and chrM of 100.
+fn regions_layout() -> Layout { signal_layout(["chr1", "chr2", "chrM"], [1000, 500, 100]) }
+
+/// The message with which reading the BED text `d` fails, or what it notes on the standard error.
+fn regions_said(d: str) -> str {
+	provide { std.sys.Stdio.Capture } {
+		try {
+			let _ = bed_lines("x.bed", std.bytes.of_str(d), regions_layout())?
+			std.sys.Stdio.Capture.stderr_text() ?? "?"
+		} catch { InputError { message } => message.clone() }
+	}
+}
+
+/// The lines of a BED text as (start, end, minus), counted from the first base of chr1.
+fn regions_lines(d: str) -> Vec<(u64, u64, bool)> {
+	let lay = regions_layout()
+	let out: Vec<(u64, u64, bool)> = []
+	provide { std.sys.Stdio.Null } {
+		for x in bed_lines("x.bed", std.bytes.of_str(d), lay) ?? [] {
+			out.push((x.start - lay.starts[0] - ORIGIN, x.end - lay.starts[0] - ORIGIN, x.minus))
+		}
+	}
+	out
+}
+
+test "the first area behind a place, and whether a stretch touches one, are found as by looking at each" (seed: u64) {
+	let r = seed
+	let edges = signal_sorted(mut r, 20, 5, 100)
+	edges.dedup()
+	let a = Areas {}
+	for i in 0..edges.len() / 2 { a.starts.push(edges[2 * i]); a.ends.push(edges[2 * i + 1]) }
+	for from in 0..110u64 {
+		let i: u64 = 0
+		while i < a.ends.len() && a.ends[i] <= from { i += 1 }
+		assert a.after(from) == i
+		for len in 1..20u64 {
+			let want = false
+			for x in from..from + len { for k in 0..a.ends.len() { if x >= a.starts[k] && x < a.ends[k] { want = true } } }
+			assert a.touch(from, from + len) == want
+		}
+	}
+}
+
+test "numbers have one to twelve digits and nothing else" {
+	let d = std.bytes.of_str("0123456789012x-5 7")
+	assert digits(d, (0, 1)) == 0 && digits(d, (1, 4)) == 123 && digits(d, (9, 10)) == 9
+	assert digits(d, (1, 13)) == 123456789012 && digits(d, (0, 13)) == NONE
+	assert digits(d, (3, 3)) == NONE && digits(d, (11, 14)) == NONE && digits(d, (14, 16)) == NONE && digits(d, (15, 18)) == NONE
+	assert digits(std.bytes.of_str("1/2"), (0, 3)) == NONE && digits(std.bytes.of_str("1:2"), (0, 3)) == NONE
+}
+
+test "empty lines, comments and lines for a genome browser are headers" {
+	for x in ["", "#chr1\t1\t2", "track name=x", "track", "browser position chr1", "browser"] {
+		assert is_bed_header(std.bytes.of_str(x), 0, x.len())
+	}
+	for x in ["chr1\t1\t2", "t", "b", "tracing", "brow", " track", "2R\t1\t2"] {
+		assert !is_bed_header(std.bytes.of_str(x), 0, x.len())
+	}
+	assert !is_bed_header(std.bytes.of_str("track"), 0, 4)
+}
+
+test "a BED line has up to six fields between tabs, some of them empty" {
+	let d = std.bytes.of_str("xa\tbc\t\td e\t")
+	let (f, n) = bed_fields(d, 1, d.len())
+	assert n == 5 && f[0] == (1, 2) && f[1] == (3, 5) && f[2] == (6, 6) && f[3] == (7, 10) && f[4] == (11, 11)
+	let long = std.bytes.of_str("a\tb\tc\td\te\tf\tg")
+	let (g, m) = bed_fields(long, 0, long.len())
+	assert m == 6 && g[5] == (10, 11)
+	assert bed_fields(d, 0, 0).1 == 1
+}
+
+test "texts are the same if all their bytes are" {
+	let d = std.bytes.of_str("chr1 chr2 chr1\tchr")
+	assert same_text(d, (0, 4), (10, 14)) && same_text(d, (10, 14), (0, 4)) && same_text(d, (0, 0), (5, 5))
+	assert !same_text(d, (0, 4), (5, 9)) && !same_text(d, (0, 4), (15, 18)) && !same_text(d, (15, 18), (0, 4))
+}
+
+test "lines of a BED file are sorted by place, with their strands" {
+	let text = "track x\nchr2\t0\t500\tn\t0\t-\r\n#c\n\nchr1\t7\t9\tn\t0\t+\nchr1\t7\t8\tn\t0\t-\tmore\nchr1\t999\t1000"
+	let second = 1000 + PAD
+	assert regions_lines(text) == [(7, 8, true), (7, 9, false), (999, 1000, false), (second, second + 500, true)]
+	assert regions_lines("chr1\t1\t2\nchr1\t3\t4\n") == [(1, 2, false), (3, 4, false)]
+	assert regions_lines("chr1\t1\t2\tn\t0\t--\nchr1\t1\t2\t-\t-\n") == [(1, 2, false), (1, 2, false)]
+}
+
+test "a sequence is not mistaken for a number of the line" {
+	let lay = signal_layout(["1", "2"], [100, 100])
+	provide { std.sys.Stdio.Null } {
+		let x = bed_lines("x.bed", std.bytes.of_str("1\t5\t6\n2\t1\t5\n"), lay)?
+		assert x[0].start == lay.starts[0] + ORIGIN + 5 && x[1].start == lay.starts[1] + ORIGIN + 1
+	}
+}
+
+test "lines on sequences that are not in the index are skipped with a note" {
+	assert regions_said("chr1\t1\t2\n") == ""
+	let note = regions_said("chrX\t1\t2\nchr1\t1\t2\nchrX\t1\t99999\n\t1\t2\n")
+	assert note.starts_with("Note: 3 lines of x.bed are on sequences that are not in the index")
+	assert regions_said("chrX\t1\t2\nchr1\t1\t2\n").starts_with("Note: 1 lines")
+	assert regions_said("chrX\t1\t2\n") == "x.bed holds no region on a sequence of the index"
+	assert regions_said("") == "x.bed holds no region on a sequence of the index"
+}
+
+test "a line that is not one of a BED file is named with its number" {
+	for x in ["chr1\t5", "chr1", "chr1 1 2", "chr1\t5\tx", "chr1\t-5\t6", "chr1\t\t6", "chr1\t6\t6", "chr1\t7\t6", "chrX\t7\t6"] {
+		assert regions_said("#\nchr1\t1\t2\n$x\n") == "x.bed, line 3: not a line of a BED file (sequence, start and end, cut by tabs)"
+	}
+	assert regions_said("chr1\t999\t1001\n") == "x.bed, line 1: ends behind the end of its sequence; is it for another genome?"
+}
+
+test "a place and its strand fit in one word that sorts by place" {
+	for (place, minus) in [(0u64, false), (5, true), (4294967296, true)] {
+		let x = pack_site(place, minus)
+		assert site_place(x) == place && site_is_minus(x) == minus
+	}
+	assert pack_site(5, true) < pack_site(6, false) && pack_site(5, false) < pack_site(5, true)
+}
+
+/// What `find_mito` returns, or its message.
+fn regions_mito(names: [str], name: str) -> (u64, str) {
+	let lens = Vec.filled<u64>(names.len(), 10)
+	provide { std.sys.Stdio.Capture } {
+		try {
+			let at = find_mito(name, true, signal_layout(names, lens))?
+			(at, std.sys.Stdio.Capture.stderr_text() ?? "?")
+		} catch { InputError { message } => (0u64, message.clone()) }
+	}
+}
+
+test "the mitochondrial sequence is known by its usual names in any case, or by the one given" {
+	for x in ["chrM", "MT", "chrMT", "Mito", "NC_012920.1", "mitochondrion_genome"] {
+		assert regions_mito(["chr1", x.clone()], "") == (1, "")
+	}
+	assert regions_mito(["chrM", "odd"], "odd") == (1, "")
+	assert regions_mito(["chrM", "Q"], "Q") == (1, "")
+	assert regions_mito(["chrM", "odd"], "none") == (NONE, "")
+	assert regions_mito(["chrM"], "Q").1 == "--mito: the index has no sequence 'Q'"
+	assert regions_mito(["chrM"], "chrm") == (0, "--mito: the index has no sequence 'chrm'")
+	let (at, note) = regions_mito(["chr1"], "")
+	assert at == NONE
+	assert note.starts_with("Note: no sequence of the index has a usual name of chrM") && note.ends_with("--mito can name it.\n")
+	provide { std.sys.Stdio.Capture } {
+		assert find_mito("", false, signal_layout(["chr1"], [10]))? == NONE
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+	}
+}
+
+test "areas that begin in a stretch are dropped" {
+	let a = Areas { starts: [5, 10, 19, 20], ends: [11, 12, 25, 30] }
+	a.leave_out(10, 20)
+	assert a.starts == [5, 20] && a.ends == [11, 30]
+}
+
+test "main chromosomes are known by their names" {
+	for x in ["chr1", "chr9", "NC_1", "chr22", "chrX", "chrY", "1", "22", "X", "Y", "chrW", "Z", "chrIV", "XVI", "chrXVIII", "2L", "9R",
+		"chr3R", "NC_000001.11", "Chr5", "CHR5", "chr100", "chr2X"] {
+		assert is_main(std.bytes.of_str(x))
+	}
+	for x in ["", "chr", "chrM", "MT", "chrUn_KI270302v1", "chr1_KI270706v1_random", "KI270728.1", "123", "GL000220.1", "chrEBV", "NC_",
+		"NT_1", "NCx1", "chrXXVIII", "L2", "-L", "2A", "2Lx", "U", "M", "chr1a", "NW_12", "VIIIII"] {
+		assert !is_main(std.bytes.of_str(x))
+	}
+}
+
+/// The areas that `list` names, from the first base of chr1, or the message.
+fn regions_areas(list: str, names: [str]) -> (Vec<(u64, u64)>, str) {
+	let lay = signal_layout(names, [1000, 500, 100])
+	let out: Vec<(u64, u64)> = []
+	provide { std.sys.MemFs, std.sys.Stdio.Null } {
+		std.sys.write_text("x.bed", "chr1\t10\t20\nchr1\t20\t30\nchr1\t5\t12\nchr1\t40\t60\nchr1\t45\t50\nchr1\t61\t62\n") ?? ()
+		let said = try {
+			let a = read_areas(list, lay)?
+			let first = lay.starts[0] + ORIGIN
+			assert a.starts.len() == a.ends.len()
+			for i in 0..a.starts.len() { out.push((a.starts[i] - first, a.ends[i] - first)) }
+			""
+		} catch { InputError { message } => message.clone() }
+		(out, said)
+	}
+}
+
+test "areas that touch or overlap are joined" {
+	assert regions_areas("x.bed", ["chr1", "chr2", "chrM"]).0 == [(5, 30), (40, 60), (61, 62)]
+}
+
+test "areas can be whole sequences, those that are not main chromosomes, and files" {
+	let (two, three) = (1000 + PAD, 1500 + 2 * PAD)
+	assert regions_areas("chr2,x.bed", ["chr1", "chr2", "chrM"]).0 == [(5, 30), (40, 60), (61, 62), (two, two + 500)]
+	assert regions_areas("chr2,not-main", ["chr1", "chr2", "chrM"]).0 == [(two, two + 500), (three, three + 100)]
+	assert regions_areas("x.bed,chr1", ["chr1", "chr2", "chrM"]).0 == [(0, 1000)]
+	assert regions_areas("chr3", ["chr1", "chr2", "chrM"]).1 == "'chr3' is neither a sequence of the index nor a file"
+	assert regions_areas("s1,not-main", ["s1", "s2", "s3"]).1 == "not-main: no sequence of the index is named like a main chromosome"
+}
+
+/// The peaks of a BED text from the first base of chr1, or the message.
+fn regions_peaks(text: str) -> (Vec<(u64, u64, u64)>, str) {
+	let lay = regions_layout()
+	let out: Vec<(u64, u64, u64)> = []
+	provide { std.sys.MemFs, std.sys.Stdio.Null } {
+		std.sys.write_text("p.bed", text) ?? ()
+		let said = try {
+			let first = lay.starts[0] + ORIGIN
+			for x in read_peaks("p.bed", lay)? { out.push((x.start - first, x.end - first, x.summit - first)) }
+			""
+		} catch { InputError { message } => message.clone() }
+		(out, said)
+	}
+}
+
+test "peaks may touch but not overlap, and are counted at their middle" {
+	assert regions_peaks("chr1\t20\t31\nchr1\t10\t20\n").0 == [(10, 20, 15), (20, 31, 25)]
+	let said = regions_peaks("chr2\t10\t20\nchr2\t19\t31\n").1
+	assert said == "p.bed: peaks overlap at chr2:19; merge them first, or sum --cell-signal over them"
+	assert regions_peaks("").1.len() > 0
+}
+
+/// The start sites that a file gives, with their strands, from the first base of chr1.
+fn regions_sites(text: str) -> (Vec<u64>, Vec<(u64, bool)>, u64) {
+	let lay = regions_layout()
+	let s = signal_settings()
+	s.mito = 2
+	provide { std.sys.MemFs, std.sys.Stdio.Null } {
+		std.sys.write_text("t", text) ?? ()
+		s.read_tss("t", lay) ?? ()
+	}
+	let (sites, stranded): (Vec<u64>, Vec<(u64, bool)>) = ([], [])
+	for x in s.tss { sites.push(x - lay.starts[0] - ORIGIN) }
+	for x in s.stranded_tss { stranded.push((site_place(x) - lay.starts[0] - ORIGIN, site_is_minus(x))) }
+	(sites, stranded, s.genes.len())
+}
+
+test "start sites are the first bases of lines, or the last on the minus strand, but not on chrM" {
+	let (sites, stranded, genes) = regions_sites("chr1\t50\t90\tn\t0\t+\nchrM\t1\t5\nchr1\t20\t51\tn\t0\t-\nchr1\t7\t9\n")
+	assert sites == [7, 50] && stranded == [(7, false), (50, false), (50, true)] && genes == 0
+}
+
+test "start sites of a file of genes are those of the genes" {
+	let (sites, stranded, genes) = regions_sites("chr1\ts\tgene\t51\t90\t.\t+\t.\tID=a\nchr1\ts\tgene\t21\t40\t.\t-\t.\tID=b\n")
+	assert sites == [39, 50] && stranded == [(39, true), (50, false)] && genes == 2
+}
+
+/// A list of barcodes from a text, or an empty one and the message.
+fn regions_cells(text: str) -> (CellList, str) {
+	provide { std.sys.MemFs } {
+		std.sys.write_text("c", text) ?? ()
+		try { (CellList.load("c")?, "") } catch { InputError { message } => (CellList.none(), message.clone()) }
+	}
+}
+
+test "a list of cells keeps their order and numbers their groups as they come" {
+	let (c, said) = regions_cells("barcode,group\n\n#x\nAAA-1,T cell\r\nCCC\tB\tmore\n\"GGG\",\"T cell\"\nTTT,\nACG\n")
+	assert said == "" && c.names == ["AAA-1", "CCC", "GGG", "TTT", "ACG"]
+	assert c.groups == [0, 1, 0, NONE, NONE] && c.group_names == ["T cell", "B"]
+}
+
+test "a barcode is found with and without a final -1" {
+	let c = regions_cells("AAA-1\nCCC\nGGG-2\n").0
+	assert c.find("AAA-1") == 0 && c.find("AAA") == 0 && c.find("CCC") == 1 && c.find("CCC-1") == 1
+	assert c.find("GGG-2") == 2 && c.find("GGG") == NONE && c.find("GGG-1") == NONE && c.find("TTT") == NONE && c.find("TTT-1") == NONE
+}
+
+test "a comma or a tab between quotes belongs to a name" {
+	let (c, said) = regions_cells("AAA,\"T cells, naive\"\nCCC,\"T cells, memory\",1\n\"G,G\"\t\"B\tcell\"\nTTT,\"open, x\n")
+	assert said == "" && c.names == ["AAA", "CCC", "G,G", "TTT"]
+	assert c.group_names == ["T cells, naive", "T cells, memory", "B\tcell", "\"open"]
+}
+
+test "only a first line can be a header" {
+	assert regions_cells("# made by x\n\nbarcode,group\nAAA,b\n").0.names == ["AAA"]
+	assert regions_cells("barcode\nbarcode\nAAA\n").0.names == ["barcode", "AAA"]
+	for x in ["barcode", "Barcode\tx", "cell_id", ",x", "index"] { assert regions_cells("$x\nAAA\n").0.names == ["AAA"] }
+	assert regions_cells("AAA").0.names == ["AAA"]
+	assert regions_cells("AAA\nbarcode\n").0.names == ["AAA", "barcode"]
+}
+
+test "a list of cells must have barcodes, each once" {
+	assert regions_cells("AAA\nCCC\nAAA\n").1 == "c, line 3: AAA is there twice"
+	assert regions_cells("AAA-1\nAAA\n").1 == "c, line 2: AAA is there twice"
+	assert regions_cells("AAA\nAAA-1\n").1 == "c, line 2: AAA-1 is there twice"
+	assert regions_cells("AAA\n,x\n").1 == "c, line 2: no barcode"
+	assert regions_cells("barcode\n").1 == "c holds no barcodes" && regions_cells("").1 == "c holds no barcodes"
+}
+
+test "text loses its quotes only if they are on both sides" {
+	for (x, want) in [("\"a\"", "a"), ("\"\"", ""), ("\"", "\""), ("\"a", "\"a"), ("a\"", "a\""), ("", "")] {
+		assert plain_text(std.bytes.of_str(x), 0, x.len()) == want
+	}
+	assert plain_text(std.bytes.of_str("x\"a\"y"), 1, 4) == "a"
+	let d = std.bytes.of_str("ab,c\td")
+	assert field_end(d, 0, 6) == 2 && field_end(d, 3, 6) == 4 && field_end(d, 5, 6) == 6
+	assert field_end(d, 0, 1) == 1 && field_end(d, 2, 6) == 2
+}
+
+/// Loads settings with these options and small files, or returns the message.
+fn regions_load(o: Options) -> (CutSettings, str) needs { std.tasks.Tasks } {
+	provide { std.sys.MemFs, std.sys.Stdio.Null } {
+		std.sys.write_text("a.bed", "chr1\t10\t20\nchrM\t5\t9\nchr1\t30\t40\n") ?? ()
+		std.sys.write_text("s", "chr1\t10\t20\n") ?? ()
+		std.sys.write_text("b.bed", "chr2\t10\t20\n") ?? ()
+		std.sys.write_text("bad.bed", "chr2\n") ?? ()
+		try { (CutSettings.load(o, regions_layout())?, "") } catch { InputError { message } => (signal_settings(), message.clone()) }
+	}
+}
+
+test "settings hold what the files that the options name say" {
+	provide { std.tasks.PoolTasks } {
+		let o = Options.new()
+		let first = regions_layout().starts[0] + ORIGIN
+		o.regions = [("one", "a.bed"), ("two", "b.bed")]
+		o.exclude = "chrM"
+		o.given = "b.bed"
+		o.tss = "a.bed"
+		o.qc = "q"
+		o.shift = Shift { start: 4, end: 5 }
+		let (s, said) = regions_load(o)
+		assert said == "" && s.mito == 2 && s.on && !s.cells && s.quality && s.shift == o.shift
+		assert s.regions.len() == 2 && s.regions[0].starts == [first + 10, first + 30] && s.regions[1].ends.len() == 1
+		assert s.excluded.ends.len() == 1 && s.given_peaks.len() == 1 && s.tss == [first + 10, first + 30]
+		o.replicated = true
+		o.mito = "none"
+		let (t, _said) = regions_load(o)
+		assert t.cells && t.mito == NONE && t.regions[0].ends.len() == 3
+		let (none, nothing) = regions_load(Options.new())
+		assert nothing == "" && !none.on && none.excluded.ends.len() + none.tss.len() + none.given_peaks.len() + none.regions.len() == 0
+		let short = Options.new()
+		short.exclude = "s"
+		short.tss = "s"
+		short.given = "s"
+		let (u, _nothing) = regions_load(short)
+		assert u.excluded.ends.len() == 1 && u.tss.len() == 1 && u.given_peaks.len() == 1
+	}
+}
+
+test "a mistake in a file of regions is reported, and a matrix of genes needs a file of genes" {
+	provide { std.tasks.PoolTasks } {
+		let o = Options.new()
+		o.regions = [("one", "a.bed"), ("two", "bad.bed")]
+		assert regions_load(o).1.starts_with("bad.bed, line 1: not a line")
+		let g = Options.new()
+		g.tss = "a.bed"
+		g.gene_matrix = "m"
+		assert regions_load(g).1 == "--gene-matrix needs a GTF or GFF3 file as --tss; a.bed has no names of genes"
+	}
+}
+
+test "a genome without a mitochondrial sequence is noted if peaks are called" {
+	provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+		let lay = signal_layout(["chr1"], [10])
+		let o = Options.new()
+		let _s = CutSettings.load(o, lay)?
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		o.peaks = "p"
+		let _t = CutSettings.load(o, lay)?
+		assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Note: no sequence of the index")
+	}
+}

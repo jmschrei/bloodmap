@@ -1,0 +1,446 @@
+/// Builds the index file: bases as bit planes, one-cache-line hash buckets and lists of places.
+namespace bloodmap
+
+/// The file is written in whole pieces of this size: the page cache then holds it in pages of
+/// 2 MB, which saves the mapper a tenth of its time. Each piece has a checksum.
+const PIECE: u64 = 2097152
+
+/// Sections of the index begin at multiples of this, unless one ends less than `READ_PAST` bytes before such a place.
+const PAGE: u64 = 4096
+
+/// Bytes after some sections that a load of a whole vector may read.
+const READ_PAST: u64 = 64
+
+/// The table is made in this many parts, and in passes over the genome that each make a share of them, so that not all
+/// seeds are in memory at once.
+const PART_BITS: u64 = 10
+
+const PASSES: u64 = 4
+
+/// A k-mer of the reference: its key in the table, and its place << 1 | strand.
+@derive(Copy, Eq)
+struct Entry { key: u64, hit: u64 }
+
+/// By key, then by place, as `@derive(Ord)` would have it. Written out because the derived comparison is not always inlined
+/// into the sort, which then takes a third longer.
+impl Ord for Entry {
+	@inline(always)
+	fn cmp(a: Entry, b: Entry) -> Ordering { if a.key == b.key { a.hit.cmp(b.hit) } else { a.key.cmp(b.key) } }
+
+	fn unordered(_v: Entry) -> bool { false }
+}
+
+/// The bases `[lo, hi)` to find seeds in, of a sequence that covers `[from, to)`.
+@derive(Copy)
+struct Span { from: u64, to: u64, lo: u64, hi: u64 }
+
+/// Entries of the parts of one pass, by part, and the number of those of all passes.
+struct Scatter { items: Vec<Entry>, starts: Vec<u32>, all: u64 }
+
+/// One part of the table: its buckets, its lists of places, and how many keys it holds and lost.
+struct Part { buckets: Vec<u8>, occ: Vec<u32>, keys: u64, lost: u64 }
+
+/// Sorts entries into the parts of the table, which the highest bits of their keys name.
+@overflow(wrap)
+fn Scatter.of(found: [Entry], pass: u64) -> Scatter {
+	let shift = 64 - PART_BITS
+	let parts: u64 = 1u64 << PART_BITS
+	let share = parts / PASSES
+	let starts: Vec<u32> = Vec.filled<u32>(parts + 1, 0)
+	for x in found { if (x.key >> shift) / share == pass { starts[(x.key >> shift) + 1] += 1 } }
+	for i in 0..parts { starts[i + 1] += starts[i] }
+	let fill = starts.clone()
+	let items: Vec<Entry> = Vec.filled<Entry>(starts[parts].to_u64(), Entry { key: 0, hit: 0 })
+	for x in found {
+		let slot = x.key >> shift
+		if slot / share != pass { continue }
+		items[fill[slot].to_u64()] = x
+		fill[slot] += 1
+	}
+	Scatter { items, starts, all: found.len() }
+}
+
+/// The entries of one part, sorted by key and place.
+fn entries_of(all: [Scatter], part: u64) -> Vec<Entry> {
+	let n: u64 = 0
+	for s in all { n += (s.starts[part + 1] - s.starts[part]).to_u64() }
+	let es: Vec<Entry> = Vec.with_capacity<Entry>(n)
+	for s in all { for i in s.starts[part].to_u64()..s.starts[part + 1].to_u64() { es.push(s.items[i]) } }
+	es.sort_unstable()
+	es
+}
+
+/// The end of the run of entries that have the key of entry `i`.
+@inline(always)
+@overflow(wrap)
+fn run_end(es: [Entry], i: u64) -> u64 {
+	let key = es[i].key
+	let n = es.len()
+	let j = i + 1
+	while j < n && es[j].key == key { j += 1 }
+	j
+}
+
+/// Appends the occurrence list of `es[i..j]`: its length, strand bits, then ascending positions. Returns the value that
+/// names the list, see `LIST_COUNT`.
+fn put_list(mut occ: Vec<u32>, es: [Entry], i: u64, j: u64) -> u32 {
+	assert occ.len() <= LIST_START
+	let value = occ.len().to_u32() | (std.num.min(j - i, MOST_COUNTED).to_u32() << LIST_COUNT)
+	occ.push((j - i).to_u32())
+	let m = i
+	while m < j {
+		let bits: u32 = 0
+		for b in 0..std.num.min(32, j - m) { bits = bits | ((es[m + b].hit & 1).to_u32() << b.to_u32()) }
+		occ.push(bits)
+		m += 32
+	}
+	for q in i..j { occ.push((es[q].hit >> 1).to_u32()) }
+	value
+}
+
+/// What a slot holds for the key of `es[i..j]`, and its flag. A single place is the value itself, and the flag is its strand.
+/// Several places go to a list and the flag is 2; if there are more than `MOST_PLACES`, the value has a count but no list.
+@inline(always)
+fn seed_value(mut occ: Vec<u32>, es: [Entry], i: u64, j: u64) -> (u32, u32) {
+	if j - i == 1 { return ((es[i].hit >> 1).to_u32(), (es[i].hit & 1).to_u32()) }
+	(if j - i <= MOST_PLACES { put_list(mut occ, es, i, j) } else { MOST_COUNTED.to_u32() << LIST_COUNT }, 2)
+}
+
+/// Two bit planes per 64 bases: the low bits of the base codes, then the high bits.
+fn base_planes(codes: [u8], from: u64, to: u64) -> Vec<u8> {
+	let out: Vec<u8> = Vec.with_capacity<u8>((to - from) / 4)
+	let at = from
+	while at < to {
+		let low: u64 = 0
+		let high: u64 = 0
+		for i in at..std.num.min(at + 64, codes.len()) {
+			let c = codes[i].to_u64()
+			if c < 4 {
+				low = low | ((c & 1) << (i - at))
+				high = high | ((c >> 1) << (i - at))
+			}
+		}
+		out.push_u64_le(low)
+		out.push_u64_le(high)
+		at += 64
+	}
+	out
+}
+
+/// A bit per base: set for ambiguous ones and behind the end.
+fn unknown_bits(codes: [u8], from: u64, to: u64) -> Vec<u8> {
+	let out: Vec<u8> = Vec.with_capacity<u8>((to - from) / 8)
+	let at = from
+	while at < to {
+		let word: u64 = 0
+		for i in 0..64u64 { if at + i >= codes.len() || codes[at + i] > 3 { word = word | (1u64 << i) } }
+		out.push_u64_le(word)
+		at += 64
+	}
+	out
+}
+
+/// One bit per `COARSE` bases, which are 32 bytes of `masks`: set when any of them is ambiguous.
+fn coarse_bits(masks: [Vec<u8>]) -> Vec<u8> {
+	let out: Vec<u8> = []
+	for v in masks {
+		let q: u64 = 0
+		let bits: u64 = 0
+		while q * 32 < v.len() {
+			let any: u64 = 0
+			for i in 0..4u64 { any = any | std.bytes.load_u64_le(v, q * 32 + 8 * i) }
+			if any != 0 { bits = bits | (1u64 << (q % 8)) }
+			q += 1
+			if q % 8 == 0 || q * 32 >= v.len() { out.push(bits.to_u8()); bits = 0 }
+		}
+	}
+	out
+}
+
+/// The index file while it is written: its length so far, the bytes not yet given to the kernel, and where its sections begin.
+struct IndexWriter { at: u64 = 0, held: Vec<u8> = [], sections: Vec<u64> = [] }
+
+fn IndexWriter.put(mut s: IndexWriter, fd: std.os.Fd, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+	s.held.push_bytes(d)
+	s.at += d.len()
+	let whole = s.held.len() / PIECE * PIECE
+	if whole == 0 { return }
+	std.sys.Fs.write_all(fd, s.held.view_of()[0..whole])?
+	let rest = s.held.view_of()[whole..s.held.len()].to_vec()
+	s.held = move rest
+}
+
+/// Begins the next section, in the order of the fields of `Index`: at the next page, or at `least` if that is further. The
+/// bytes before it are filled with `x`. Returns where it begins.
+fn IndexWriter.section(mut s: IndexWriter, fd: std.os.Fd, least: u64, x: u8) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+	let page = (s.at + PAGE - 1) / PAGE * PAGE
+	s.put(fd, Vec.filled<u8>(std.num.max(page, least) - s.at, x))?
+	s.sections.push(s.at)
+	s.at
+}
+
+/// Writes the bytes that are held back.
+fn IndexWriter.flush(mut s: IndexWriter, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+	std.sys.Fs.write_all(fd, s.held)?
+	s.held.clear()
+}
+
+fn words(xs: [u64]) -> Vec<u8> {
+	let out: Vec<u8> = Vec.with_capacity<u8>(8 * xs.len())
+	for x in xs { out.push_u64_le(x) }
+	out
+}
+
+fn half_words(xs: [u32]) -> Vec<u8> {
+	let out: Vec<u8> = Vec.with_capacity<u8>(4 * xs.len())
+	for x in xs { out.push_u32_le(x) }
+	out
+}
+
+/// The genome in pieces of `CHUNK` bases.
+fn spans_of(g: Genome) -> Vec<Span> {
+	let out: Vec<Span> = []
+	for s in g.seqs {
+		let at: u64 = 0
+		while at < s.len {
+			let hi = std.num.min(at + CHUNK, s.len)
+			out.push(Span { from: s.start, to: s.start + s.len, lo: s.start + at, hi: s.start + hi })
+			at = hi
+		}
+	}
+	out
+}
+
+/// One pass over the genome: the seeds of the parts that belong to it.
+fn find_seeds(jobs: [Span], codes: [u8], pass: u64, threads: u64) -> Vec<Scatter> needs { std.tasks.Tasks } {
+	std.tasks.for_n_bounded(jobs.len(), threads) { i => scatter_seeds(codes, jobs[i], pass) }
+}
+
+/// Checksums of the pieces of an index from the end of its header to `to`.
+fn sum_pieces(path: str, to: u64, threads: u64) -> Vec<u32>
+	needs { std.tasks.Tasks, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, InputError } {
+	let raw = std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+	defer std.sys.Fs.close_quiet(std.os.from_raw(raw))
+	let n = (to - HEADER + PIECE - 1) / PIECE
+	let sums = std.tasks.for_n_bounded(n, threads) { i =>
+		let from = HEADER + i * PIECE
+		let stop = std.num.min(from + PIECE, to)
+		let d: Vec<u8> = []
+		if read_range(raw, from, stop, mut d) { std.hash.crc32(d.view_of()[0..stop - from]).to_u64() } else { NONE }
+	}
+	let out: Vec<u32> = []
+	for x in sums {
+		if x == NONE { fail wrong("cannot read $path") }
+		out.push(x.to_u32())
+	}
+	out
+}
+
+/// Slots in use per hundred buckets of ten slots.
+const USED_PER_HUNDRED: u64 = 790
+
+/// Parts whose keys are counted to size the table.
+const COUNTED: u64 = 32
+
+/// Slots that the seeds will take, one for each key, going by the first parts.
+fn slots_needed(found: [Scatter], threads: u64) -> u64 needs { std.tasks.Tasks } {
+	let counts = std.tasks.for_n_bounded(COUNTED, threads) { part =>
+		let es = entries_of(found, part)
+		let used: u64 = 0
+		let i: u64 = 0
+		while i < es.len() {
+			used += 1
+			i = run_end(es, i)
+		}
+		used
+	}
+	let sum: u64 = 0
+	for x in counts { sum += x }
+	sum * (1u64 << PART_BITS) / COUNTED
+}
+
+/// The number of buckets for `slots` slots: whole groups in every part.
+fn buckets_needed(slots: u64) -> u64 {
+	let step = GROUP << PART_BITS
+	(slots * 100 / USED_PER_HUNDRED / step + 1) * step
+}
+
+/// Writes the names and places of the sequences.
+fn IndexWriter.put_sequences(mut s: IndexWriter, fd: std.os.Fd, seqs: [Seq]) needs { std.sys.Fs } fails { std.sys.IoError } {
+	let table: Vec<u8> = []
+	let names: Vec<u8> = []
+	for q in seqs {
+		table.push_bytes(words([q.start, q.len, names.len(), q.name.len()]))
+		names.push_bytes(q.name)
+	}
+	let _ = s.section(fd, HEADER, 0)?
+	s.put(fd, table)?
+	let _ = s.section(fd, 0, 0)?
+	s.put(fd, names)?
+}
+
+/// Writes the bases up to `total` as bit planes, and where they are ambiguous, by base and coarsely.
+fn IndexWriter.put_bases(mut s: IndexWriter, fd: std.os.Fd, codes: [u8], total: u64, threads: u64)
+	needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+	let chunks = (total + CHUNK - 1) / CHUNK
+	let _ = s.section(fd, 0, 0)?
+	let planes = std.tasks.for_n_bounded(chunks, threads) { i => base_planes(codes, i * CHUNK, std.num.min((i + 1) * CHUNK, total)) }
+	for v in planes { s.put(fd, v)? }
+	let _ = s.section(fd, s.at + READ_PAST, 0)?
+	let masks = std.tasks.for_n_bounded(chunks, threads) { i => unknown_bits(codes, i * CHUNK, std.num.min((i + 1) * CHUNK, total)) }
+	for v in masks { s.put(fd, v)? }
+	s.put(fd, Vec.filled<u8>(READ_PAST, 255))?
+	let _ = s.section(fd, 0, 0)?
+	s.put(fd, coarse_bits(masks))?
+}
+
+/// What of the table is kept in memory until its buckets are written: the lists of places, with the number of their
+/// words before every part.
+struct Lists {
+	occ: Vec<Vec<u32>> = [], occ_base: Vec<u64> = [], occ_len: u64 = 0,
+	keys: u64 = 0, lost: u64 = 0,
+}
+
+/// Makes the table and writes its buckets. `first` holds the seeds of the first pass.
+fn IndexWriter.put_buckets(
+	mut s: IndexWriter, fd: std.os.Fd, codes: [u8], jobs: [Span], move first: Vec<Scatter>, count: u64, threads: u64,
+) -> Lists needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+	let _ = s.section(fd, s.at + READ_PAST, 255)?
+	let out = Lists {}
+	let found = move first
+	let share = (1u64 << PART_BITS) / PASSES
+	for pass in 0..PASSES {
+		if pass > 0 { found = find_seeds(jobs, codes, pass, threads) }
+		let parts = std.tasks.for_n_bounded(share, threads) { i => gather_part(found, pass * share + i, count) }
+		found = []
+		for p in move parts {
+			s.put(fd, p.buckets)?
+			out.occ_base.push(out.occ_len)
+			out.occ_len += p.occ.len()
+			out.keys += p.keys
+			out.lost += p.lost
+			out.occ.push(move p.occ)
+		}
+	}
+	out
+}
+
+/// Writes the lists of places.
+fn IndexWriter.put_lists(mut s: IndexWriter, fd: std.os.Fd, x: Lists) needs { std.sys.Fs } fails { std.sys.IoError } {
+	let _ = s.section(fd, 0, 0)?
+	s.put(fd, words(x.occ_base))?
+	let _ = s.section(fd, 0, 0)?
+	for v in x.occ { s.put(fd, half_words(v))? }
+}
+
+/// Writes the index of a genome to `fd`, which is open on the file `path`. The checksum of the head is still missing.
+fn write_index(g: Genome, threads: u64, path: str, fd: std.os.Fd)
+	needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, InputError } {
+	let total = (g.codes.len() + COARSE - 1) / COARSE * COARSE
+	let codes = g.codes.view_of()
+	let jobs = spans_of(g)
+	let found = find_seeds(jobs, codes, 0, threads)
+	let n: u64 = 0
+	for s in found { n += s.all }
+	if n == 0 { fail wrong("the reference has no stretch of known bases that is long enough for a seed") }
+	let slots = slots_needed(found, threads)
+	let count = buckets_needed(slots)
+
+	let s = IndexWriter {}
+	s.put_sequences(fd, g.seqs)?
+	s.put_bases(fd, codes, total, threads)?
+	let lists = s.put_buckets(fd, codes, jobs, move found, count, threads)?
+	s.put_lists(fd, lists)?
+	let sums_at = s.section(fd, s.at + READ_PAST, 0)?
+	s.flush(fd)?
+	s.put(fd, half_words(sum_pieces(path, sums_at, threads)?))?
+	let _end = s.section(fd, 0, 0)?
+	s.flush(fd)?
+	let head = words([MAGIC, FORMAT, g.seqs.len(), total, count])
+	head.push_bytes(words(s.sections))
+	let _ = std.sys.Fs.write_at(fd, 0, head)?
+	let without = if lists.lost > 0 { "; ${lists.lost} found no room" } else { "" }
+	std.sys.Stdio.eprintln("Built a table of ${lists.keys} seeds in $slots slots of $count buckets$without.")
+}
+
+/// Bytes that building an index takes beside the bases, as measured on hg38: 4.9 GB.
+fn memory_to_build(bases: u64) -> u64 { bases * 16 / 10 }
+
+/// Bases of chrY that are looked for in the first `PAR_ROOM` bases of chrX, and where they begin in chrY: assemblies of the human
+/// genome have the larger region that both share there.
+const PAR_PIECE: u64 = 200
+const PAR_AT: u64 = 1000000
+const PAR_ROOM: u64 = 3000000
+
+/// Whether chrX and chrY of a human genome both hold the region that they share, which leaves its reads two places.
+fn has_both_pars(g: Genome) -> bool {
+	let (x, y) = (NONE, NONE)
+	for i in 0..g.seqs.len() {
+		let name = text_of(g.seqs[i].name)
+		if name == "chrX" || name == "X" { x = i }
+		if name == "chrY" || name == "Y" { y = i }
+	}
+	if x == NONE || y == NONE || g.seqs[y].len < PAR_AT + PAR_PIECE { return false }
+	let piece = g.codes.view_of()[g.seqs[y].start + PAR_AT..g.seqs[y].start + PAR_AT + PAR_PIECE]
+	for c in piece { if c > 3 { return false } }
+	let from = g.seqs[x].start
+	let to = from + std.num.min(g.seqs[x].len, PAR_ROOM)
+	let at = from
+	while at + PAR_PIECE <= to {
+		let same: u64 = 0
+		while same < PAR_PIECE && g.codes[at + same] == piece[same] { same += 1 }
+		if same == PAR_PIECE { return true }
+		at += 1
+	}
+	false
+}
+
+/// Names what in a reference takes reads their only place: second copies of regions that other sequences hold.
+fn note_copies(g: Genome) needs { std.sys.Stdio } {
+	let alts: u64 = 0
+	for s in g.seqs {
+		let name = text_of(s.name)
+		if name.ends_with("_alt") || name.starts_with("HLA-") { alts += 1 }
+	}
+	if alts > 0 {
+		std.sys.Stdio.eprintln(one_line("Note: $alts sequences are ALT or HLA sequences, further versions of regions such as the MHC.
+			Reads from these regions then fit several places, and nearly all are lost. Use a reference without them, for hg38 the
+			no_alt_analysis_set."))
+	}
+	if has_both_pars(g) {
+		std.sys.Stdio.eprintln(one_line("Note: chrX and chrY both hold the regions that they share (PAR), so that reads from there are lost.
+			Use a reference where those of chrY are masked with N, for hg38 the no_alt_analysis_set."))
+	}
+}
+
+/// Builds the index that the options ask for. The file gets its name when it is complete, so that runs which still use an
+/// older one of that name are not disturbed.
+fn build_index(o: Options)
+	needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, InputError } {
+	let begun = std.perf.now_ns()
+	if !takes_any_order(follow(o.output)) { fail wrong("${o.output} is not a regular file, which an index has to be") }
+	let outs = Outputs.new()
+	let fd = std.os.from_raw(outs.open(o.output)?.raw)
+	defer std.sys.Fs.close_quiet(move fd)
+	errdefer outs.abandon()
+	let part = outs.parts[0].0.clone()
+	let g = read_genome(o.reference, o.threads)?
+	let bases: u64 = 0
+	for s in g.seqs { bases += s.len }
+	std.sys.Stdio.eprintln("Read ${g.seqs.len()} sequences with $bases bases.")
+	note_copies(g)
+	warn_of_memory(memory_to_build(bases), "building this index still takes", "it may be stopped for want of it")
+	write_index(g, o.threads, part, fd)?
+	seal(part, fd)?
+	outs.publish()?
+	let megabytes = std.sys.Fs.size(fd)? / 1000000
+	let seconds = (std.perf.now_ns() - begun) / 1000000000
+	std.sys.Stdio.eprintln("Wrote ${o.output}, an index of $megabytes MB, in $seconds s.")
+}
+
+/// Puts the checksum of the head into it.
+fn seal(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+	let m = std.os.mmap_ro(path)?
+	defer std.ReadMap.close(move m)?
+	let _ = std.sys.Fs.write_at(fd, SEAL, words([seal_of(m.view_of())]))?
+}

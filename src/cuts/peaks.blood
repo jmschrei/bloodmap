@@ -1,0 +1,279 @@
+/// Peak calling.
+///
+/// A cut counts for `extend` bases around it, and a base is significant when so many cuts are unlikely (Poisson) given
+/// the larger of the genome's mean and the mean of the `local` bases around it.
+/// This is `macs3 callpeak --nomodel --shift -E/2 --extsize E --keep-dup all -p P` on the cuts.
+namespace bloodmap
+
+const LN_10: f64 = 2.302585092994046
+
+/// ln(2 pi) / 2.
+const HALF_LN_2PI: f64 = 0.9189385332046727
+
+/// ln(n!): from the product for small n, otherwise from Stirling's series.
+fn ln_factorial(n: u64) -> f64 {
+	if n < 16 {
+		let p: f64 = 1.0
+		for i in 2..n + 1 { p = p * i.to_f64() }
+		return std.f64.ln(p)
+	}
+	let x = n.to_f64() + 1.0
+	(x - 0.5) * std.f64.ln(x) - x + HALF_LN_2PI + 1.0 / (12.0 * x) - 1.0 / (360.0 * x * x * x) + 1.0 / (1260.0 * x * x * x * x * x)
+}
+
+/// -log10 of the chance of more than `depth` cuts where `mean` are expected, as MACS3 scores a base; 0 where that is
+/// likely. The sum of the series stops at terms that no longer change it.
+fn tail_score(depth: u64, mean: f64) -> f64 {
+	if mean >= depth.to_f64() + 1.0 { return 0.0 }
+	let sum: f64 = 1.0
+	let x: f64 = 1.0
+	let k = depth.to_f64() + 2.0
+	loop {
+		x = x * mean / k
+		sum = sum + x
+		k = k + 1.0
+		if x < sum * 0.0000000000001 { break }
+	}
+	(ln_factorial(depth + 1) + mean - (depth + 1).to_f64() * std.f64.ln(mean) - std.f64.ln(sum)) / LN_10
+}
+
+/// The largest mean for which `depth` cuts score at least `cutoff`, by Newton's method from `start` on. As the mean grows,
+/// the natural logarithm of the tail falls by the chance of exactly `depth` cuts over that of more.
+fn largest_mean(depth: u64, cutoff: f64, start: f64, genome_mean: f64) -> f64 {
+	let x = start
+	let most = depth.to_f64() + 0.9
+	for _i in 0..30u64 {
+		if x >= most { x = most }
+		let score = tail_score(depth, x)
+		let slope = std.f64.exp(depth.to_f64() * std.f64.ln(x) - x - ln_factorial(depth) + score * LN_10)
+		let d = (score - cutoff) * LN_10 / slope
+		x = std.f64.max(x + d, genome_mean / 2.0)
+		if d < 0.000001 * x && d > 0.0 - 0.000001 * x { break }
+	}
+	x
+}
+
+/// Depths whose local limit is kept in a table; the few bases with more cuts are scored one by one.
+const TABLE_DEPTHS: u64 = 1024
+
+/// The test for significant bases in one library. The depth of a base is the number of cuts that count for it.
+struct PeakTest {
+	/// Bases a cut counts for, half the local window, the largest gap within a peak, and the shortest peak.
+	extend: u64, half_local: u64, gap: u64, shortest: u64,
+	/// The -log10 p-value that a base must exceed.
+	cutoff: f64,
+	/// Expected depth per cut in the local window, and from the genome's mean.
+	per_local_cut: f64, genome_mean: f64,
+	/// Up to this many local cuts the genome's mean is the larger one.
+	local_floor: u64,
+	/// The least depth that can be significant; NONE where there are no cuts.
+	least_depth: u64 = 1,
+	/// For each depth the most local cuts with which it is significant.
+	most_local: Vec<u64> = [],
+}
+
+/// The test for a library with `cuts` cuts on a genome of `genome` mappable bases. The limits grow smoothly with the
+/// depth, so the search for each starts from the step between the two before.
+fn PeakTest.new(cuts: u64, genome: u64, extend: u64, local: u64, gap: u64, shortest: u64, pvalue: f64) -> PeakTest {
+	let half_local = local / 2
+	let genome_mean = cuts.to_f64() * extend.to_f64() / genome.to_f64()
+	let per_local_cut = extend.to_f64() / (2 * half_local).to_f64()
+	let t = PeakTest {
+		extend, half_local, gap, shortest, cutoff: 0.0 - std.f64.log10(pvalue), per_local_cut, genome_mean,
+		local_floor: (genome_mean / per_local_cut).to_u64(),
+	}
+	if cuts == 0 { t.least_depth = NONE; return t }
+	while tail_score(t.least_depth, genome_mean) <= t.cutoff { t.least_depth += 1 }
+	let last = genome_mean
+	let step: f64 = 0.0
+	for depth in 0..TABLE_DEPTHS {
+		if depth < t.least_depth { t.most_local.push(0); continue }
+		let x = largest_mean(depth, t.cutoff, std.f64.max(last + step, genome_mean), genome_mean)
+		step = if depth == t.least_depth { 0.0 } else { x - last }
+		last = x
+		let most = (x / per_local_cut).to_u64() + 1
+		while most > t.local_floor && t.score(depth, most) <= t.cutoff { most -= 1 }
+		t.most_local.push(most)
+	}
+	t
+}
+
+/// The expected depth where the local window holds `local` cuts.
+@inline
+fn PeakTest.expected(t: PeakTest, local: u64) -> f64 {
+	if local > t.local_floor { std.f64.max(local.to_f64() * t.per_local_cut, t.genome_mean) } else { t.genome_mean }
+}
+
+fn PeakTest.score(t: PeakTest, depth: u64, local: u64) -> f64 { tail_score(depth, t.expected(local)) }
+
+/// Whether a base of at least `least_depth` is significant.
+@inline
+fn PeakTest.passes(t: PeakTest, depth: u64, local: u64) -> bool {
+	if depth < TABLE_DEPTHS { local <= t.most_local[depth] || local <= t.local_floor } else { t.score(depth, local) > t.cutoff }
+}
+
+/// Significant bases with gaps of at most `PeakTest.gap`, a peak if they are long enough. Its deepest pieces are the items
+/// `[first_summit, end_summit)` of a list of `HillSummit`.
+@derive(Copy)
+struct Hill { start: u64, end: u64, depth: u64, first_summit: u64, end_summit: u64 }
+
+/// The middle of a piece, and the cuts in its local window.
+@derive(Copy)
+struct HillSummit { mid: u64, local: u64 }
+
+/// A peak with the depth and the local cuts at its summit; both are 0 for a peak from a file.
+struct Peak { start: u64, end: u64, summit: u64, depth: u64 = 0, local: u64 = 0 }
+
+/// Significant bases of one depth and one number of local cuts.
+@derive(Copy)
+struct HillPiece { from: u64, to: u64, depth: u64, local: u64 }
+
+/// Adds a piece to the last hill, or starts another if it lies more than `gap` behind.
+@inline
+@overflow(wrap)
+fn SpanResult.add(mut f: SpanResult, from: u64, to: u64, depth: u64, local: u64, gap: u64) {
+	if f.keep_pieces { f.pieces.push(HillPiece { from, to, depth, local }) }
+	let n = f.hills.len()
+	let summit = HillSummit { mid: (from + to) / 2, local }
+	if n > 0 && from - f.hills[n - 1].end <= gap {
+		let h = f.hills[n - 1]
+		h.end = to
+		if depth >= h.depth {
+			if depth > h.depth { f.summits.truncate(h.first_summit) }
+			f.summits.push(summit)
+			h.depth = depth
+			h.end_summit = f.summits.len()
+		}
+		f.hills[n - 1] = h
+		return
+	}
+	let at = f.summits.len()
+	f.summits.push(summit)
+	f.hills.push(Hill { start: from, end: to, depth, first_summit: at, end_summit: at + 1 })
+}
+
+/// Finds the hills in `[from, to)`. `windows` has the first bases that the cuts in and around it count for.
+///
+/// The cuts that count for the base at hand are `windows[ended..begun]`, those in its local window
+/// `windows[local_ended..local_begun]`. Stretches of one depth that can be significant are divided where the local
+/// number changes; numbers up to the floor are all the same.
+@overflow(wrap)
+fn find_hills(windows: [u64], t: PeakTest, from: u64, to: u64, mut f: SpanResult) {
+	let n = windows.len()
+	let extend = t.extend
+	let (begun, ended, local_begun, local_ended) = (0u64, 0u64, 0u64, 0u64)
+	let ahead = t.half_local - extend / 2
+	let behind = t.half_local + extend / 2
+	let x = from
+	while begun < n && windows[begun] <= x { begun += 1 }
+	while ended < n && windows[ended] + extend <= x { ended += 1 }
+	while x < to {
+		let next = to
+		if begun < n && windows[begun] < next { next = windows[begun] }
+		if ended < n && windows[ended] + extend < next { next = windows[ended] + extend }
+		let depth = begun - ended
+		if depth >= t.least_depth {
+			let y = x
+			while local_begun < n && windows[local_begun] <= y + ahead { local_begun += 1 }
+			while local_ended < n && windows[local_ended] + behind <= y { local_ended += 1 }
+			let piece = y
+			let local = std.num.max(local_begun - local_ended, t.local_floor)
+			loop {
+				let stop = next
+				if local_begun < n && windows[local_begun] - ahead < stop { stop = windows[local_begun] - ahead }
+				if local_ended < n && windows[local_ended] + behind < stop { stop = windows[local_ended] + behind }
+				y = stop
+				while local_begun < n && windows[local_begun] <= y + ahead { local_begun += 1 }
+				while local_ended < n && windows[local_ended] + behind <= y { local_ended += 1 }
+				let new_local = std.num.max(local_begun - local_ended, t.local_floor)
+				if y < next && new_local == local { continue }
+				if t.passes(depth, local) { f.add(piece, y, depth, local, t.gap) }
+				if y >= next { break }
+				piece = y
+				local = new_local
+			}
+		}
+		x = next
+		while begun < n && windows[begun] <= x { begun += 1 }
+		while ended < n && windows[ended] + extend <= x { ended += 1 }
+	}
+}
+
+/// Keeps the --max-peaks peaks with the best scores.
+fn choose_peaks(o: Options, t: PeakTest, move peaks: Vec<Peak>) -> Vec<Peak> {
+	if o.peak_most == 0 || peaks.len() <= o.peak_most { return peaks }
+	let good: Vec<bool> = Vec.filled<bool>(peaks.len(), true)
+	let rank: Vec<(f64, u64)> = []
+	for i in 0..peaks.len() { rank.push((0.0 - t.score(peaks[i].depth, peaks[i].local), i)) }
+	rank.sort_by({ a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { Ordering.Less } else { Ordering.Greater } })
+	for i in o.peak_most..rank.len() { good[rank[i].1] = false }
+	let out: Vec<Peak> = []
+	for i in 0..peaks.len() { if good[i] { out.push(peaks[i].clone()) } }
+	out
+}
+
+/// Joins hills that threads found on both sides of a border, and drops short ones. The summit is the middle one of the
+/// deepest pieces. Sequences lie further apart than the largest gap, so no peak spans two.
+@overflow(wrap)
+fn PeakTest.join_hills(t: PeakTest, hills: [Hill], summits: [HillSummit]) -> Vec<Peak> {
+	let out: Vec<Peak> = []
+	let best: Vec<HillSummit> = []
+	let i: u64 = 0
+	while i < hills.len() {
+		let h = hills[i]
+		best.clear()
+		for k in h.first_summit..h.end_summit { best.push(summits[k]) }
+		i += 1
+		while i < hills.len() && hills[i].start - h.end <= t.gap {
+			let g = hills[i]
+			h.end = g.end
+			if g.depth > h.depth { best.clear(); h.depth = g.depth }
+			if g.depth == h.depth { for k in g.first_summit..g.end_summit { best.push(summits[k]) } }
+			i += 1
+		}
+		if h.end - h.start < t.shortest { continue }
+		let summit = best[(best.len() + 1) / 2 - 1]
+		out.push(Peak { start: h.start, end: h.end, summit: summit.mid, depth: h.depth, local: summit.local })
+	}
+	out
+}
+
+/// A peak as it is written: its name, -log10 p at the summit, and the fold change there.
+struct ScoredPeak { peak: Peak, name: str, score: f64, fold: f64 }
+
+/// The scores of peaks, and their names by number.
+fn PeakTest.scored(t: PeakTest, peaks: [Peak]) -> Vec<ScoredPeak> {
+	let out: Vec<ScoredPeak> = []
+	for p in peaks {
+		let fold = (p.depth.to_f64() + 1.0) / (t.expected(p.local) + 1.0)
+		out.push(ScoredPeak { peak: p.clone(), name: "peak_${out.len() + 1}", score: t.score(p.depth, p.local), fold })
+	}
+	out
+}
+
+/// Each peak once, at the highest of the summits that it has lines for.
+fn highest_summits(lines: [ScoredPeak]) -> Vec<ScoredPeak> {
+	let out: Vec<ScoredPeak> = []
+	for x in lines {
+		let n = out.len()
+		if n == 0 || out[n - 1].peak.start != x.peak.start { out.push(x.clone()) }
+		else if x.peak.depth > out[n - 1].peak.depth { out[n - 1] = x.clone() }
+	}
+	out
+}
+
+/// Writes narrowPeak lines: strength is the fold change, then -log10 p; there is no q-value.
+fn write_peaks(
+	mut outs: Outputs, path: str, peaks: [ScoredPeak], lay: Layout,
+) needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let out: Vec<u8> = []
+	for x in peaks {
+		let p = x.peak
+		let (seq, base) = lay.under(p.start)
+		let color = std.num.min((10.0 * x.score).to_u64(), 1000)
+		out.push_bytes(lay.names[seq])
+		out.push_bytes(std.bytes.of_str("\t${p.start - base}\t${p.end - base}\t${x.name}\t$color\t.\t"))
+		out.push_bytes(std.bytes.of_str("${decimal(x.fold, 5)}\t${decimal(x.score, 5)}\t-1\t${p.summit - p.start}\n"))
+	}
+	outs.save(path, out)?
+}

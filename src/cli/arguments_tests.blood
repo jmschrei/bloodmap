@@ -1,0 +1,178 @@
+/// Tests of splitting the command line and reading values.
+namespace bloodmap
+
+/// The message of a failed call, or an empty string.
+fn cli_said<T>(move r: Result<T, InputError>) -> str {
+	match move r { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+/// Whether a name matches a pattern.
+fn cli_matches(pattern: str, name: str) -> bool { matches(std.bytes.of_str(pattern), 0, std.bytes.of_str(name), 0) }
+
+/// The files that a list stands for, joined by spaces.
+fn cli_expand(list: str) -> str needs { std.sys.Env, std.os.Libc, std.sys.Fs } fails { InputError } {
+	let out: Vec<str> = []
+	expand_files(list, mut out)?
+	std.text.join(out, " ")
+}
+
+test "a value follows its option, or an equals sign, or a letter" {
+	assert split_arguments(["--index", "a", "--index=b", "-x", "c", "-xd"])?
+		== [("index", "a"), ("index", "b"), ("index", "c"), ("index", "d")]
+	assert split_arguments([])?.len() == 0
+}
+
+test "only the first equals sign cuts, and a value can be empty or look like an option" {
+	assert split_arguments(["--regions=a=b", "--mito=", "--output", "-", "-o", "--qc"])?
+		== [("regions", "a=b"), ("mito", ""), ("output", "-"), ("output", "--qc")]
+}
+
+test "switches of one letter can be joined, the last with a value" {
+	assert split_arguments(["-hv", "-vt8", "-vt", "9"])?
+		== [("help", ""), ("version", ""), ("version", ""), ("num-threads", "8"), ("version", ""), ("num-threads", "9")]
+}
+
+test "arguments that cannot be split" {
+	for (a, says) in [
+		(["--index"], "option --index needs a value"),
+		(["-x"], "option -x needs a value"),
+		(["--force=1"], "option --force takes no value"),
+		(["--force="], "option --force takes no value"),
+		(["--indexes"], "unknown option --indexes; see --help"),
+		(["--x"], "unknown option --x; see --help"),
+		(["--nothing=1"], "unknown option --nothing; see --help"),
+		(["-hz"], "unknown option -z; see --help"),
+		(["-é"], "unknown option -é; see --help"),
+		(["-h日"], "unknown option -日; see --help"),
+		(["a.fq"], "unexpected argument a.fq; see --help"),
+		(["-"], "unexpected argument -; see --help"),
+		(["--"], "unknown option --; see --help"),
+		([""], "unexpected argument ; see --help"),
+	] {
+		assert cli_said(try split_arguments(a)) == says
+	}
+}
+
+test "a number lies between its limits, which belong to it" {
+	assert number("x", "5", 5, 7)? == 5
+	assert number("x", "7", 5, 7)? == 7
+	assert cli_said(try number("x", "4", 5, 7)) == "--x must lie between 5 and 7"
+	assert cli_said(try number("x", "8", 5, 7)) == "--x must lie between 5 and 7"
+	for v in ["", "-1", "1.5", "1e3", "5x", " 5", "99999999999999999999"] {
+		assert cli_said(try number("x", v, 0, 9)) == "--x needs a whole number, not '$v'"
+	}
+}
+
+test "a fraction lies between its limits, which belong to it" {
+	assert fraction("x", "0.5", "0", "1")? == 0.5
+	assert fraction("x", "0", "0", "1")? == 0.0
+	assert fraction("x", "1e-5", "1e-300", "0.1")? == 0.00001
+	assert fraction("x", "0.1", "1e-300", "0.1")? == 0.1
+	assert cli_said(try fraction("x", "-0.1", "0", "1")) == "--x must lie between 0 and 1"
+	assert cli_said(try fraction("x", "1.1", "0", "1")) == "--x must lie between 0 and 1"
+	assert cli_said(try fraction("x", "half", "0", "1")) == "--x needs a number, not 'half'"
+	assert cli_said(try fraction("x", "nan", "0", "1")).len() > 0
+}
+
+test "an adapter has 8 bases or more, all of them capitals" {
+	assert adapter_bases("ACGTACGT")? == "ACGTACGT"
+	let longest = ""
+	for _i in 0..LONGEST_ADAPTER { longest.push("A") }
+	assert adapter_bases(longest)? == longest
+	let limits = "--adapter needs 8 to $LONGEST_ADAPTER bases, auto or none"
+	assert cli_said(try adapter_bases("ACGTACG")) == limits
+	assert cli_said(try adapter_bases("${longest}A")) == limits
+	assert cli_said(try adapter_bases("ACGTACGN")) == "--adapter needs bases (A, C, G, T), auto or none, not 'ACGTACGN'"
+	assert cli_said(try adapter_bases("acgtacgt")).contains("not 'acgtacgt'")
+}
+
+test "genome sizes by the names of MACS3, and as numbers" {
+	assert genome_bases("hs")? == 2913022398
+	assert genome_bases("mm")? == 2652783500
+	assert genome_bases("ce")? == 100286401
+	assert genome_bases("dm")? == 142573017
+	assert genome_bases("2.7e9")? == 2700000000
+	assert genome_bases("1000")? == 1000
+	assert genome_bases("1e11")? == 100000000000
+	assert cli_said(try genome_bases("999")) == "--genome-size must lie between 1e3 and 1e11"
+	assert cli_said(try genome_bases("1.1e11")) == "--genome-size must lie between 1e3 and 1e11"
+	assert cli_said(try genome_bases("human")) == "--genome-size needs a number, or hs, mm, ce or dm, not 'human'"
+}
+
+test "a pattern without signs matches only itself" {
+	assert cli_matches("a.fq", "a.fq") && cli_matches("", "")
+	assert !cli_matches("a.fq", "a.f") && !cli_matches("a.f", "a.fq") && !cli_matches("a.fq", "abfq") && !cli_matches("", "a")
+}
+
+test "a star matches any text, also none, and a question mark one byte" {
+	for (p, x) in [("*", ""), ("*", "abc"), ("a*", "a"), ("*c", "abcc"), ("a*b*c", "a1b2b3c"), ("a**", "a"), ("?", "x"), ("a?c", "abc")] {
+		assert cli_matches(p, x)
+	}
+	for (p, x) in [("a*", "ba"), ("*c", "cb"), ("a*b*c", "acb"), ("?", ""), ("?", "xy"), ("a?c", "ac"), ("*?", "")] {
+		assert !cli_matches(p, x)
+	}
+}
+
+test "brackets match one of their letters" {
+	for (p, x) in [
+		("[ab]", "a"), ("[ab]", "b"), ("[a-c]", "a"), ("[a-c]", "b"), ("[a-c]", "c"), ("x[0-2a-c]y", "xby"), ("x[0-2a-c]y", "x1y"),
+		("[!ab]", "c"), ("[^ab]", "c"), ("[!a-c]", "d"), ("[]a]", "]"), ("[]a]", "a"), ("[!]a]", "b"), ("[a-]", "-"), ("[a-]", "a"),
+		("[a!]", "!"), ("[*]", "*"), ("[a]*", "abc"),
+	] {
+		assert cli_matches(p, x)
+	}
+	for (p, x) in [
+		("[ab]", "c"), ("[ab]", ""), ("[ab]", "ab"), ("[a-c]", "d"), ("[a-c]", "-"), ("[b-c]", "a"), ("[!ab]", "a"), ("[^ab]", "b"),
+		("[!a-c]", "b"), ("[!]a]", "]"), ("[a-]", "b"), ("[*]", "a"), ("[!a]", ""),
+	] {
+		assert !cli_matches(p, x)
+	}
+}
+
+test "a bracket that is never closed stands for itself" {
+	assert cli_matches("[ab", "[ab") && !cli_matches("[ab", "a") && cli_matches("[", "[") && cli_matches("a[a-c", "a[a-c")
+	assert cli_matches("[a-", "[a-") && !cli_matches("[a-", "a")
+}
+
+test "which texts are patterns" {
+	assert is_pattern("*") && is_pattern("a?") && is_pattern("a[b]")
+	assert !is_pattern("a.fq") && !is_pattern("")
+}
+
+test "a list of files is cut at its commas, unless a file is called so" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		assert cli_expand("a.fq,,b.fq,")? == "a.fq b.fq"
+		assert cli_expand("-")? == "/dev/stdin"
+		std.sys.Fs.write("a,b", [])?
+		std.sys.Fs.write("x*[1].fq", [])?
+		assert cli_expand("a,b")? == "a,b"
+		assert cli_expand("c,x*[1].fq")? == "c x*[1].fq"
+	}
+}
+
+test "a tilde is the home folder at the start of a path" {
+	provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+		assert cli_expand("~/x")? == "~/x"
+		std.sys.Env.Test.set("HOME", "/home/me")
+		assert cli_expand("~/x,~,~you/x,a~/x")? == "/home/me/x /home/me ~you/x a~/x"
+	}
+}
+
+test "patterns stand for the files there are, sorted, without hidden ones" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		for folder in ["d1", "d2", "e"] { std.sys.Fs.make_dir_all("$at/$folder")? }
+		for x in ["b.fq", "a.fq", ".c.fq", "d.txt", "d1/x.fq", "d2/x.fq", "d2/y.fq", "e/x.fq"] { std.sys.Fs.write("$at/$x", [])? }
+		assert cli_expand("$at/*.fq")? == "$at/a.fq $at/b.fq"
+		assert cli_expand("$at/.*.fq")? == "$at/.c.fq"
+		assert cli_expand("$at/b.fq,$at/a*")? == "$at/b.fq $at/a.fq"
+		assert cli_expand("$at/d?/x.fq")? == "$at/d1/x.fq $at/d2/x.fq"
+		assert cli_expand("$at/d?/y.fq")? == "$at/d2/y.fq"
+		assert cli_expand("$at//d[12]/*")? == "$at/d1/x.fq $at/d2/x.fq $at/d2/y.fq"
+		assert cli_said(try cli_expand("$at/a.fq,$at/*.bam")) == "no file matches $at/*.bam"
+		assert cli_said(try cli_expand("$at/none*/x")) == "no file matches $at/none*/x"
+		assert cli_said(try cli_expand("$at/a.fq/*")) == "no file matches $at/a.fq/*"
+	}
+}

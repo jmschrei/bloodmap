@@ -1,0 +1,127 @@
+/// Search for a read inside a short window of the reference: pieces of it are matched at every position at once, one
+/// bit per position, and the read is compared where a piece matches.
+namespace bloodmap
+
+/// Bases of a piece, and how many pieces are spread over the read. Few false starts survive this many bases, and
+/// comparing the read there is cheaper than matching more bases everywhere.
+const PIECE_LEN: u64 = 7
+const PIECE_COUNT: u64 = 4
+
+/// Most starts that are compared for one piece.
+const MOST_STARTS: u64 = 48
+
+/// A start with fewer errors than this ends the search after the piece that found it.
+const GOOD_START: u64 = 6
+
+/// Words of 64 positions that a window holds.
+const WINDOW_WORDS: u64 = 40
+
+/// Bases of the reference in a cache line.
+const BASES_PER_LINE: u64 = 256
+
+/// Buffers of `find_in_window`: the planes of the reference there, and the starts that still match. `second` is the fewest
+/// mismatches found at another locus than that of the start returned.
+struct SearchWindow { a: Vec<u64>, b: Vec<u64>, starts: Vec<u64>, second: u64 = NONE }
+
+fn SearchWindow.new() -> SearchWindow {
+	SearchWindow {
+		a: Vec.filled<u64>(WINDOW_WORDS, 0), b: Vec.filled<u64>(WINDOW_WORDS, 0), starts: Vec.filled<u64>(WINDOW_WORDS, 0),
+	}
+}
+
+/// Fills `a` and `b`, which are equally long, with the planes of the reference from base `at` on.
+@overflow(wrap)
+fn load_window(d: [u8], ix: Index, at: u64, mut a: [u64], mut b: [u64]) {
+	let n = a.len()
+	if b.len() != n { return }
+	let s = at & 63
+	let base = reference_word(ix, at)
+	let raw = d[base..base + 16 * n + 16]
+	for w in 0..n {
+		a[w] = (std.bytes.load_u64_le(raw, 16 * w) >> s) | ((std.bytes.load_u64_le(raw, 16 * w + 16) << 1) << (63 - s))
+		b[w] = (std.bytes.load_u64_le(raw, 16 * w + 8) >> s) | ((std.bytes.load_u64_le(raw, 16 * w + 24) << 1) << (63 - s))
+	}
+}
+
+/// Clears the starts whose base `j` further on is not `code`. The planes need a word more than `starts`, and `j` < 64.
+@overflow(wrap)
+fn keep_matching(a: [u64], b: [u64], j: u64, code: u8, mut starts: [u64]) {
+	let n = starts.len()
+	if a.len() != n + 1 || b.len() != n + 1 { return }
+	let fa: u64 = if (code & 1) == 1 { 0 } else { NONE }
+	let fb: u64 = if (code & 2) == 2 { 0 } else { NONE }
+	let up = 63 - j
+	for w in 0..n {
+		let x = (a[w] >> j) | ((a[w + 1] << 1) << up)
+		let y = (b[w] >> j) | ((b[w + 1] << 1) << up)
+		starts[w] = starts[w] & (x ^ fa) & (y ^ fb)
+	}
+}
+
+/// The start in `[lo, lo + count)`, rounded up to whole words, where a piece of the read matches and the whole read has
+/// the fewest mismatches, or NONE if no piece matches. The window is loaded once and shifted for every base compared.
+@overflow(wrap)
+fn find_in_window(d: [u8], ix: Index, read: ReadPlanes, lo: u64, count: u64, mut window: SearchWindow) -> u64 {
+	let words = std.num.min((count + 63) >> 6, WINDOW_WORDS - 6)
+	let wide = words + 5
+	load_window(d, ix, lo & ~63, mut window.a.slice_mut(0, wide), mut window.b.slice_mut(0, wide))
+	let shift = lo & 63
+	let best = NONE
+	let at = NONE
+	window.second = NONE
+	for piece in 0..PIECE_COUNT {
+		let off = piece * (read.len - PIECE_LEN) / (PIECE_COUNT - 1)
+		if (bits_at(read.n, off) & ((1u64 << PIECE_LEN.to_u32()) - 1)) != 0 { continue }
+		let pa = bits_at(read.a, off)
+		let pb = bits_at(read.b, off)
+		for w in 0..words { window.starts[w] = NONE }
+		for j in 0..PIECE_LEN {
+			let code = (((pa >> j) & 1) | (((pb >> j) & 1) << 1)).to_u8()
+			let step = shift + off + j
+			let q = step >> 6
+			let end = q + words + 1
+			if end > wide { return NONE }
+			let (a, b) = (window.a.view_of()[q..end], window.b.view_of()[q..end])
+			keep_matching(a, b, step & 63, code, mut window.starts.slice_mut(0, words))
+		}
+		let tried: u64 = 0
+		for w in 0..words {
+			let bits = window.starts[w]
+			while bits != 0 && tried < MOST_STARTS {
+				let p = lo + (w << 6) + bits.trailing_zeros()
+				bits = bits & (bits - 1)
+				tried += 1
+				let errors = count_bits(differing(d, ix, read, 0, p, read.len))
+				let elsewhere = at != NONE && (p > at + SAME_LOCUS || at > p + SAME_LOCUS)
+				if errors < best {
+					if elsewhere { window.second = best }
+					best = errors
+					at = p
+				} else if elsewhere && errors < window.second { window.second = errors }
+			}
+		}
+		if best < GOOD_START { break }
+	}
+	at
+}
+
+/// Queues the reference where the partner of a mate at `place` may lie: the `reach` bases on the side its strand faces.
+@inline(always)
+@overflow(wrap)
+fn queue_window(ix: Index, place: u64, reach: u64, mut addresses: Vec<u64>) {
+	let lo = if (place & 1) == 0 { place >> 1 } else { (place >> 1) - reach }
+	let off: u64 = 0
+	while off < reach {
+		addresses.push(reference_word(ix, lo + off))
+		off += BASES_PER_LINE
+	}
+}
+
+/// The first of `reach` starts for the partner, of `len` bases, of a mate at `place`: for a forward mate the partner's
+/// last base makes a fragment of `min_len` or more, for a reverse one its first base does.
+@inline(always)
+@overflow(wrap)
+fn partner_window(place: u64, len: u64, min_len: u64, reach: u64) -> u64 {
+	let own = place >> 1
+	if (place & 1) == 0 { own + min_len - len } else { own + 2 - min_len - reach }
+}

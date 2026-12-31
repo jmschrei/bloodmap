@@ -1,0 +1,99 @@
+/// Tests of the parts of reads to use.
+namespace bloodmap
+
+/// Ranges of a line, on the minus strand or not.
+fn cli_piece(from: [i64], to: [i64], minus: bool) -> Piece { Piece { from: from.to_vec(), to: to.to_vec(), minus } }
+
+/// What a piece cuts out of a text that stands between other bases.
+fn cli_cut(s: Piece, line: str, bases: bool) -> str {
+	let out: Vec<u8> = [1, 2, 3]
+	s.cut(std.bytes.of_str("GG${line}TT"), 2, line.len(), bases, mut out)
+	text_of(out)
+}
+
+test "only a whole line on the plus strand is used as it is" {
+	assert Piece.whole().plain()
+	for s in [cli_piece([1], [-1], false), cli_piece([0], [5], false), cli_piece([0], [-1], true), cli_piece([0, 0], [-1, -1], false)] {
+		assert !s.plain()
+	}
+}
+
+test "a format names the reads and the bases from 0 on, both ends included" {
+	let o = Options.new()
+	o.read_format("r1:2:5,r2:0:-1:-,bc:0:7,bc:9:9:+")?
+	assert o.span1.from == [2] && o.span1.to == [5] && !o.span1.minus
+	assert o.span2.from == [0] && o.span2.to == [-1] && o.span2.minus
+	assert o.span_bc.from == [0, 9] && o.span_bc.to == [7, 9] && !o.span_bc.minus
+	o.read_format("r1:1:2,r1:4:5,r2:0:0,r2:6:-1")?
+	assert o.span1.from == [1, 4] && o.span1.to == [2, 5] && o.span2.from == [0, 6] && o.span2.to == [0, -1]
+	o.read_format("bc:4:4:-")?
+	assert o.span_bc.from == [4] && o.span_bc.minus && o.span1.from == [1, 4]
+}
+
+test "formats that cannot be read" {
+	let o = Options.new()
+	for v in ["", "r3:0:1", "r1", "r1:0", "r1:0:1:+:2", "bc:0:15,"] {
+		let last = if v == "bc:0:15," { "" } else { v }
+		assert cli_said(try o.read_format(v)) == "cannot read the format '$last'; it should look like bc:0:15 or r1:0:-1:-"
+	}
+	for v in ["r1:-1:5", "r1:0:-2", "r1:5:4", "r1:5:0", "r1:a:5", "r1:0:b", "r1::"] {
+		assert cli_said(try o.read_format(v)) == "the range in '$v' is not valid"
+	}
+	for v in ["r1:0:5:", "r1:0:5:x", "r1:0:5:--"] { assert cli_said(try o.read_format(v)) == "the strand in '$v' must be + or -" }
+	for v in ["bc:0:7:-,bc:8:15:+", "bc:0:7:+,r1:0:9:-,bc:8:15:-"] {
+		assert cli_said(try o.read_format(v)) == "the parts of bc in '$v' must have the same strand"
+	}
+	for v in ["bc:0:7:-,bc:8:15:-", "bc:0:7:-,bc:8:15", "bc:0:7,bc:8:15:-"] {
+		o.read_format(v)?
+		assert o.span_bc.minus
+	}
+}
+
+test "each kit has its barcodes in one place" {
+	for (kit, from, to, len) in [
+		("10x-atac", [0i64].to_vec(), [15i64].to_vec(), 16u64), ("10x-multiome", [-16i64].to_vec(), [-1i64].to_vec(), 16),
+		("share-seq", [15i64, 53, 91].to_vec(), [22i64, 60, 98].to_vec(), 24),
+	] {
+		let o = Options.new()
+		o.cells.push("b.fq")
+		o.kit = kit.clone()
+		o.find_barcodes()?
+		assert o.span_bc.from == from && o.span_bc.to == to && !o.span_bc.minus && o.kit_len == len
+	}
+}
+
+test "a kit needs barcodes, has to be known, and leaves no room for a format" {
+	let o = Options.new()
+	o.kit = "10x"
+	assert cli_said(try o.find_barcodes()) == "--chemistry needs barcode files (-b)"
+	o.cells.push("b.fq")
+	assert cli_said(try o.find_barcodes())
+		== "--chemistry knows 10x-atac, 10x-multiome and share-seq, not '10x'; --read-format can describe others"
+	o.read_format("bc:0:15")?
+	assert cli_said(try o.find_barcodes())
+		== "--chemistry and the part for barcodes in --read-format both say where the barcodes are; give one"
+}
+
+test "ranges are cut out and joined in their order" {
+	assert cli_cut(Piece.whole(), "ACGTN", true) == "ACGTN"
+	assert cli_cut(cli_piece([1], [3], false), "ACGTN", true) == "CGT"
+	assert cli_cut(cli_piece([3, 0], [-1, 0], false), "ACGTN", true) == "TNA"
+	assert cli_cut(cli_piece([-2], [-1], false), "ACGTN", true) == "TN"
+	assert cli_cut(cli_piece([-4], [2], false), "ACGTN", true) == "CG"
+}
+
+test "ranges end with the line" {
+	assert cli_cut(cli_piece([3], [9], false), "ACGTN", true) == "TN"
+	assert cli_cut(cli_piece([4], [4], false), "ACGTN", true) == "N"
+	assert cli_cut(cli_piece([5], [9], false), "ACGTN", true) == ""
+	assert cli_cut(cli_piece([7], [-1], false), "ACGTN", true) == ""
+	assert cli_cut(cli_piece([-9], [-1], false), "ACGTN", true) == "ACGTN"
+	assert cli_cut(Piece.whole(), "", true) == ""
+}
+
+test "on the minus strand bases are reversed and complemented, and qualities only reversed" {
+	let s = cli_piece([0], [-1], true)
+	assert cli_cut(s, "AACGTN", true) == "NACGTT" && cli_cut(s, "acgtg", true) == "CACGT" && cli_cut(s, "R", true) == "N"
+	assert cli_cut(s, "AACGTN", false) == "NTGCAA" && cli_cut(s, "", true) == ""
+	assert cli_cut(cli_piece([0, 3], [1, 4], true), "ACGTT", true) == "AAGT"
+}

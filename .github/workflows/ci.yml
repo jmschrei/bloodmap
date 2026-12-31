@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.23
+  BLOOD_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+  BLOOD_TOOLCHAIN: local
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood, Clang and musl
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang-18 musl-tools
+          file=blood-$BLOOD_VERSION-linux-x86_64.tar.gz
+          curl -fsSLO https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file
+          echo "$BLOOD_SHA256  $file" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf $file -C "$RUNNER_TEMP/blood"
+          rm $file
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
+      - run: blood test
+      - run: python3 release.py
+      - run: python3 tests/run.py dist/bloodmap
+      - name: Compare the tag with the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: test "v$(dist/bloodmap --version)" = "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: |
+            dist/bloodmap-*
+            dist/SHA256SUMS
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+      - name: Draft a release with the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "bloodmap ${GITHUB_REF_NAME#v}" bloodmap-* SHA256SUMS

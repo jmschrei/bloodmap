@@ -1,0 +1,372 @@
+/// Tests of the numbers, axes and tables of the report.
+namespace bloodmap
+
+fn cells_axis(from: f64, to: f64, log: bool) -> Axis { Axis { from, to, log, label: "x" } }
+
+test "a place on an axis is its share of the way, and stays on the axis" {
+	let a = cells_axis(-100.0, 300.0, false)
+	assert a.share(-100.0) == 0.0 && a.share(300.0) == 1.0 && a.share(0.0) == 0.25
+	assert a.share(-101.0) == 0.0 && a.share(301.0) == 1.0
+	let b = cells_axis(10.0, 1000.0, true)
+	assert b.share(10.0) == 0.0 && cells_near(b.share(100.0), 0.5, 0.000000001) && cells_near(b.share(1000.0), 1.0, 0.000000001)
+	assert b.share(0.0) == 0.0 && b.share(2000.0) == 1.0
+}
+
+test "a linear axis has four to ten numbers at steps of 1, 2 or 5" (seed: u64) {
+	let state = seed + 1100
+	for _i in 0..200u64 {
+		let from = if cells_draw(mut state, 2) == 0 { 0.0 } else { -2000.0 }
+		let long = std.f64.pow(10.0, cells_draw(mut state, 700).to_f64() / 100.0 - 1.0)
+		let ticks = cells_axis(from, from + long, false).ticks()
+		assert ticks.len() >= 4 && ticks.len() <= 10
+		assert ticks[0] == from
+		let step = ticks[1] - ticks[0]
+		let first = step / std.f64.pow(10.0, std.f64.floor(std.f64.log10(step * 1.0001)))
+		assert cells_near(first, 1.0, 0.0001) || cells_near(first, 2.0, 0.0001) || cells_near(first, 5.0, 0.0001)
+		for k in 1..ticks.len() { assert cells_near((ticks[k] - from) / step, k.to_f64(), 0.0001) }
+		let last = ticks[ticks.len() - 1]
+		assert last <= from + long + step * 0.01 && last + step > from + long
+	}
+}
+
+test "an axis that ends at a step has a number there" {
+	assert cells_axis(0.0, 5.0, false).ticks() == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+	assert cells_axis(0.0, 1000.0, false).ticks() == [0.0, 200.0, 400.0, 600.0, 800.0, 1000.0]
+	assert cells_axis(-2000.0, 2000.0, false).ticks().len() == 9
+	assert cells_axis(0.0, 0.0009, false).ticks().len() == 10
+}
+
+test "a logarithmic axis has numbers at powers of ten" {
+	assert cells_axis(10.0, 10000.0, true).ticks() == [10.0, 100.0, 1000.0, 10000.0]
+	assert cells_axis(1.0, 10.0, true).ticks() == [1.0, 10.0]
+}
+
+test "numbers have no needless zeros" {
+	for (x, want) in [
+		(0.0f64, "0"), (5.0, "5"), (0.5, "0.5"), (2.25, "2.25"), (0.0005, "0.0005"), (10.0, "10"), (100.0, "100"), (1000.0, "1,000"),
+		(1234567.0, "1,234,567"), (-2000.0, "-2,000"), (-0.5, "-0.5"), (0.30000000000000004, "0.3"), (0.9999999999, "1"),
+		(299.99999999, "300"), (10.05, "10.05"), (1.23456, "1.2346"),
+	] { assert short_number(x) == want }
+	for (x, want) in [(2.99996f64, "3"), (9.99992, "9.9999"), (9.99996, "10"), (0.00004, "0"), (0.00006, "0.0001")] {
+		assert short_number(x) == want
+	}
+}
+
+test "thousands have commas between them" {
+	for (x, want) in [(0u64, "0"), (999, "999"), (1000, "1,000"), (12345, "12,345"), (123456, "123,456"), (1234567, "1,234,567")] {
+		assert thousands(x) == want
+	}
+}
+
+test "signs of HTML are written out once" {
+	assert html_text("a<b>&\"c\"") == "a&lt;b&gt;&amp;&quot;c&quot;"
+	assert html_text("&lt;") == "&amp;lt;"
+	assert html_text("plain") == "plain"
+}
+
+fn cells_small_plot() -> Plot { Plot { x: Axis { from: 0.0, to: 4.0, label: "along" }, y: Axis { from: 0.0, to: 5.0, label: "up" } } }
+
+test "points lie between the ends of the axes" {
+	let p = cells_small_plot()
+	assert p.left(0.0) == "64.0" && p.left(4.0) == "452.0" && p.left(1.0) == "161.0"
+	assert p.top(0.0) == "252.0" && p.top(5.0) == "12.0" && p.top(1.0) == "204.0"
+	p.line([(0.0, 0.0), (1.0, 5.0)], "some")
+	assert p.body == "<polyline class=\"some\" points=\"64.0,252.0 161.0,12.0 \"/>\n"
+	p.line([], "none")
+	assert !p.body.contains("none")
+}
+
+test "a plot has its numbers at their places, the names of its axes, title and caption" {
+	let p = cells_small_plot()
+	p.body = "BODY"
+	let text = p.finish("Title", "Words", false)
+	assert text.starts_with("<figure><h2>Title</h2>\n<svg viewBox=\"0 0 480.0 300.0\" role=\"img\" aria-label=\"Title\">")
+	assert text.contains("<text class=\"end\" x=\"56.0\" y=\"204.0\" dy=\"4\">1</text>")
+	assert text.contains("<line class=\"grid\" x1=\"64.0\" x2=\"452.0\" y1=\"204.0\" y2=\"204.0\"/>")
+	assert text.contains("<text class=\"mid\" x=\"161.0\" y=\"270.0\">1</text>")
+	assert text.contains("<line class=\"axis\" x1=\"161.0\" x2=\"161.0\" y1=\"252.0\" y2=\"256.0\"/>")
+	assert text.contains("<line class=\"axis\" x1=\"64.0\" x2=\"452.0\" y1=\"252.0\" y2=\"252.0\"/>\nBODY")
+	assert text.contains("BODY<text class=\"mid\" x=\"258.0\" y=\"292.0\">along</text>")
+	assert text.contains("translate(14,132.0) rotate(-90)\">up</text>")
+	assert text.contains("<figcaption>Words</figcaption>") && !text.contains("data-axes")
+	assert p.finish("Title", "Words", true).contains(" aria-label=\"Title\" data-axes=\"0|4|false|0|5|false\" tabindex=\"0\">")
+}
+
+test "lengths are drawn as shares of all fragments up to 1000 bases" {
+	let t = QualityCounts.new()
+	assert draw_lengths(t, false) == ""
+	t.make_room()
+	assert draw_lengths(t, false) == ""
+	t.lens[2] = 10
+	t.lens[50] = 40
+	t.lens[3000] = 50
+	let text = draw_lengths(t, false)
+	let points = cells_plot_points(text, 0)
+	assert points.len() == 100
+	assert points[0] == 67.9 && points[1] == 252.0
+	assert points[2] == 71.8 && cells_near(points[3], 252.0 - 240.0 * 10.0 / 42.0, 0.051)
+	assert points[98] == 258.0 && cells_near(points[99], 252.0 - 240.0 / 1.05, 0.051)
+	assert text.contains("data-axes=\"0|100|false|0|42|false\"")
+	assert text.contains("Fragment lengths</h2>") && text.contains("Length of fragment (bases)") && text.contains("Share of fragments (%)")
+	t.lens[1000] = 1
+	t.lens[1001] = 1000
+	let long = draw_lengths(t, true)
+	assert cells_plot_points(long, 0).len() == 2000
+	assert long.contains("data-axes=\"0|1,000|false|")
+	assert long.contains("Lengths of the reads as they were mapped.") && text.contains("come from open DNA")
+	assert long.contains("Read lengths</h2>") && long.contains("Length of read (bases)") && long.contains("Share of reads (%)")
+}
+
+test "cuts around start sites are drawn over the mean of the outermost bins" {
+	let around: Vec<u64> = Vec.filled<u64>(4100, 0)
+	assert draw_start_sites(around) == ""
+	around[50] = 15
+	around[149] = 5
+	around[4049] = 10
+	around[3950] = 10
+	around[2050] = 6
+	around[2059] = 4
+	around[2060] = 1
+	around[49] = 1000
+	around[4050] = 1000
+	around[150] = 1
+	let text = draw_start_sites(around)
+	let points = cells_plot_points(text, 0)
+	assert points.len() == 800
+	assert text.contains("data-axes=\"-2,000|2,000|false|0|7.875|false\"")
+	assert points[0] == 64.5 && points[798] == 451.5
+	assert cells_near(points[1], 252.0 - 240.0 / 1.05, 0.051)
+	assert cells_near(points[401], 252.0 - 240.0 * 5.0 / 7.875, 0.051) && cells_near(points[403], 252.0 - 240.0 * 0.5 / 7.875, 0.051)
+	assert points[400] == 258.5
+	around[50] = 0
+	around[149] = 0
+	around[4049] = 0
+	assert cells_near(cells_plot_points(draw_start_sites(around), 0)[401], 252.0 - 240.0 / 1.05, 0.051)
+}
+
+test "the plot of start sites is as high as the background at least" {
+	let around: Vec<u64> = Vec.filled<u64>(4000, 0)
+	for i in 0..100u64 { around[i] = 1; around[3900 + i] = 1 }
+	assert draw_start_sites(around).contains("|0|1.05|false\"")
+}
+
+test "the next power of ten" {
+	assert ten_above(0) == 10.0 && ten_above(10) == 10.0 && ten_above(11) == 100.0 && ten_above(100) == 100.0 && ten_above(1001) == 10000.0
+}
+
+test "barcodes are drawn by rank, those that are cells in color" {
+	let text = draw_ranks([100, 500, 20, 1000], [false, true, false, true])
+	let (cells, others) = (cells_plot_points(text, 0), cells_plot_points(text, 1))
+	assert cells == [64.0, 12.0, 180.8, 48.1, 249.1, 132.0]
+	assert others == [249.1, 132.0, 297.6, 215.9, 297.6, 215.9]
+	assert text.split("<polyline").len() == 3
+	assert text.split("class=\"series\"").len() == 2 && text.split("class=\"series other\"").len() == 2
+	assert text.contains("data-axes=\"1|10|true|10|1,000|true\"")
+	assert draw_ranks([100], [true]) == ""
+	assert draw_ranks([], []) == ""
+	assert draw_ranks([30, 30], [false, true]).split("<polyline").len() == 3
+}
+
+test "of many barcodes sixty ranks per power of ten are drawn, in color where half of those between are cells" {
+	let (fragments, called): (Vec<u64>, Vec<bool>) = ([], [])
+	for i in 0..10000u64 { fragments.push(20000 - i); called.push(i < 200 || (if i < 5000 { i % 4 != 3 } else { i % 4 == 3 })) }
+	let text = draw_ranks(fragments, called)
+	let (cells, others) = (cells_plot_points(text, 0), cells_plot_points(text, 1))
+	let n = (cells.len() + others.len()) / 2
+	assert n > 150 && n < 245
+	for i in 1..cells.len() / 2 { assert cells[2 * i] >= cells[2 * i - 2] && cells[2 * i] < cells[2 * i - 2] + 30.0 }
+	assert others[others.len() - 2] == 452.0
+	let change = 64.0 + 388.0 * std.f64.log10(5000.0) / 4.0
+	assert cells_near(others[0], change, 3.3)
+}
+
+fn cells_place(near: u64, flanks: u64) -> CellPlaces { CellPlaces { cuts: ZoneCuts { near_tss: near, in_flanks: flanks } } }
+
+test "a barcode darkens the square of its fragments and enrichment" {
+	let text = draw_enrichment([100, 100, 10, 31], [cells_place(101, 200), cells_place(101, 200), cells_place(0, 0), cells_place(1010, 0)],
+		[true, false, false, false])
+	let squares = text.split("<rect ")
+	assert squares.len() == 4
+	let size = "width=\"5.8\" height=\"6.0\""
+	assert squares[1].starts_with("class=\"cell other\" x=\"64.0\" y=\"246.0\" $size opacity=\"0.25\"><title>0 cells, 1 other")
+	assert squares[2].starts_with("class=\"cell other\" x=\"249.3\" y=\"12.0\"")
+	assert squares[3].starts_with("class=\"cell\" x=\"446.2\" y=\"198.0\" $size opacity=\"0.48\"><title>1 cells, 1 other barcodes")
+	assert text.contains("up to 2.")
+	assert draw_enrichment([100], [cells_place(5, 5)], [false]) == ""
+}
+
+test "the axis of enrichment ends above 99 in 100 cells" {
+	let (fragments, places): (Vec<u64>, Vec<CellPlaces>) = ([], [])
+	for i in 0..200u64 { fragments.push(100); places.push(cells_place(101 * (i + 1), 200)) }
+	let text = draw_enrichment(fragments, places, Vec.filled<bool>(200, true))
+	assert text.contains("y=\"${decimal(252.0 - 240.0 * 200.0 / (198.0 * 1.3), 1)}\" dy=\"4\">200</text>")
+	let total: u64 = 0
+	for x in text.split("<title>") { if x.contains(" cells, ") { total += std.num.parse_u64(x.split(" ")[0]) ?? 0 } }
+	assert total == 200
+}
+
+test "an entry of a JSON object is found by its name" {
+	let j = JsonObject {}
+	j.put("a", "null")
+	j.put("bb", "[1, 2]")
+	j.put("b", "3.5")
+	let text = JsonObject.finish(move j, "c", "{\"b\": 7}")
+	assert json_entry(text, "a") == "" && json_entry(text, "bb") == "[1, 2]" && json_entry(text, "b") == "3.5"
+	assert json_entry(text, "c") == "{\"b\": 7}"
+	assert json_entry(text, "d") == ""
+}
+
+test "the table of figures has counts, shares and numbers, without those that are not known" {
+	let j = JsonObject {}
+	j.put("reads", "1234567")
+	j.put("duplicate_rate", "0.1234")
+	j.put("peaks", "null")
+	j.put("nrf", "0.9871")
+	j.put("pbc1", "0.8")
+	let text = JsonObject.finish(move j, "pbc2", "2.5")
+	let checks = EncodeChecks { known: false }
+	let lines = figures_table(text, checks).lines()
+	let num = "</td><td class=\"num\">"
+	assert lines.len() == 7
+	assert lines[0] == "<table><tr><th>Figure</th><th>Value</th></tr>"
+	assert lines[1] == "<tr><td>Reads${num}1,234,567</td></tr>"
+	assert lines[2] == "<tr><td>Duplicates${num}12.3%</td></tr>"
+	assert lines[3] == "<tr><td>Distinct fragments per copy (NRF)${num}0.99</td></tr>"
+	assert lines[4].ends_with("0.80</td></tr>") && lines[5].ends_with("2.50</td></tr>") && lines[6] == "</table>"
+	checks.known = true
+	checks.rows = [
+		EncodeCheck { name: "nrf", value: "0.9871", verdict: "pass" }, EncodeCheck { name: "pbc1", value: "0.8", verdict: "low" },
+		EncodeCheck { name: "pbc2", value: "2.5", verdict: "acceptable" }, EncodeCheck { name: "reads", value: "null", verdict: "low" },
+	]
+	let lines = figures_table(text, checks).lines()
+	assert lines[0].ends_with("<th>Value</th><th>ENCODE</th></tr>")
+	assert lines[1].ends_with("1,234,567</td><td></td></tr>")
+	assert lines[3].ends_with("0.99</td><td><span class=\"pass\">&#10003;</span> pass</td></tr>")
+	assert lines[4].ends_with("0.80</td><td><span class=\"low\">&#10007;</span> low</td></tr>")
+	assert lines[5].ends_with("2.50</td><td><span class=\"acceptable\">&#126;</span> acceptable</td></tr>")
+}
+
+test "every figure of the table is one of --qc" {
+	let (o, s, lay) = (Options.new(), cells_style(), cells_layout(["chr1"], [1000]))
+	let text = library_quality(o, s, lay, cells_library(), cells_summary(), cells_no_places(), 0, "{}", "").0
+	for (name, _title, _shown) in FIGURES { assert text.contains("\n\t\"$name\": ") }
+}
+
+test "the middle of numbers is the upper one of two" {
+	assert middle_of([]) == 0 && middle_of([7]) == 7 && middle_of([9, 1, 5]) == 5 && middle_of([9, 1, 5, 6]) == 6
+}
+
+test "the table of cells has a line for all and for each sample" {
+	let s = cells_style()
+	let cells = CellTracks.none()
+	cells.names = ["x_A", "y<_A", "x_B", "y<_B", "x_C"]
+	cells.fragments = [1000, 5000, 3000, 70, 2000]
+	let num = "</td><td class=\"num\">"
+	let called = [true, true, true, false, true]
+	let which: Vec<u64> = Vec.filled<u64>(5, NONE)
+	let lines = cells_table(s, cells, called, which).lines()
+	assert lines[0].starts_with("<table><tr><th>Barcodes</th><th>Cells</th>")
+	assert lines[1] == "<tr><td>All${num}4${num}3,000</td></tr>" && lines[2] == "</table>"
+	s.samples = ["x", "y<", "z"]
+	which = [0, 1, 0, 1, 0]
+	let lines = cells_table(s, cells, called, which).lines()
+	assert lines[0].starts_with("<table><tr><th>Sample</th>")
+	assert lines[2] == "<tr><td>x${num}3${num}2,000</td></tr>"
+	assert lines[3] == "<tr><td>y&lt;${num}1${num}5,000</td></tr>"
+	assert lines[4] == "<tr><td>z${num}0${num}0</td></tr>"
+	s.samples = ["x"]
+	which = [0, NONE, 0, NONE, 0]
+	assert cells_table(s, cells, called, which).starts_with("<table><tr><th>Sample</th>")
+}
+
+test "the table of samples has their fragments" {
+	let g = CellTracks.none()
+	g.names = ["a&b", "c"]
+	g.fragments = [1234, 5]
+	let num = "</td><td class=\"num\">"
+	assert samples_table(g).lines()[1] == "<tr><td>a&amp;b${num}1,234</td></tr>"
+	assert samples_table(g).lines()[2] == "<tr><td>c${num}5</td></tr>" && samples_table(g).lines()[3] == "</table>"
+}
+
+/// The page of a library with fragments of 100 bases and a cell.
+fn cells_page(o: Options, s: Style, qc: str, known: bool, more: Option<Saturation>) -> str {
+	let t = QualityCounts.new()
+	t.make_room()
+	t.lens[100] = 5
+	let places = CutPlaces.new(2, 2000, 0)
+	places.around_tss[0] = 1
+	places.cells[0] = cells_place(101, 200)
+	let cells = CellTracks.none()
+	cells.names = ["x_A", "x_B"]
+	cells.fragments = [100, 50]
+	let groups = CellTracks.none()
+	groups.names = ["x"]
+	groups.fragments = [777]
+	report_page(o, s, t, places, qc, EncodeChecks { known }, cells, [true, false], groups, more)
+}
+
+fn cells_titles(page: str) -> Vec<str> {
+	let out: Vec<str> = []
+	for x in page.split("<h2>") { if x.contains("</h2>") { out.push(x.split("</h2>")[0].clone()) } }
+	out
+}
+
+test "a page names its inputs and has the plots and tables that there are data for" {
+	let (o, s) = (Options.new(), cells_style())
+	o.command = MAP
+	o.reads1 = ["a<1>.fq", "b.fq"]
+	o.fragments = ["f.tsv"]
+	let bulk = cells_page(o, s, "{\n\t\"encode_genome\": \"hg38\"\n}\n", true, .None)
+	assert bulk.contains("<p>a&lt;1&gt;.fq, b.fq. bloodmap $VERSION. Verdicts are by ENCODE's limits for hg38.</p>")
+	assert cells_titles(bulk) == ["Fragment lengths"]
+	assert bulk.split("<table>").len() == 2
+	s.samples = ["x"]
+	s.marks.tss = [5]
+	o.command = PEAKS
+	let samples = cells_page(o, s, "", false, .None)
+	assert samples.contains("<p>f.tsv. bloodmap $VERSION.</p>")
+	assert cells_titles(samples) == ["Fragment lengths", "Transcription start sites"]
+	assert samples.contains("<td class=\"num\">777</td>")
+	o.barcoded = true
+	let whole = cells_page(o, s, "", false, .Some(cells_small_saturation()))
+	assert cells_titles(whole) == [
+		"Fragment lengths", "Transcription start sites", "Barcode ranks", "Cells by fragments and TSS enrichment", "Sequencing depth",
+		"Sequencing depth per cell",
+	]
+	assert whole.split("<table>").len() == 4 && !whole.contains("777")
+	s.marks.tss = []
+	assert cells_titles(cells_page(o, s, "", false, .None)) == ["Fragment lengths", "Barcode ranks"]
+}
+
+test "the curve of ranks reaches the next power of ten above the largest, and half cells are enough for the color" {
+	assert draw_ranks([1001, 999], [true, true]).contains("data-axes=\"1|10|true|10|10,000|true\"")
+	let (fragments, called): (Vec<u64>, Vec<bool>) = ([], [])
+	for i in 0..1000u64 { fragments.push(5000 - i); called.push(i < 500 || i % 5 < 2) }
+	let text = draw_ranks(fragments, called)
+	assert text.split("<polyline").len() == 3
+	assert cells_near(cells_plot_points(text, 1)[0], 64.0 + 388.0 * std.f64.log10(500.0) / 3.0, 3.3)
+}
+
+test "a stretch of ranks of which exactly half are cells is in color" {
+	let (fragments, called): (Vec<u64>, Vec<bool>) = ([], [])
+	for i in 0..132u64 { fragments.push(1000 - i); called.push(i == 130) }
+	assert draw_ranks(fragments, called).split("class=\"series\"").len() == 2
+}
+
+test "the first ranks have the color of cells if they are" {
+	let (fragments, called): (Vec<u64>, Vec<bool>) = ([], [])
+	for i in 0..2000u64 { fragments.push(5000 - i); called.push(i < 1000 || i % 10 < 4) }
+	let text = draw_ranks(fragments, called)
+	assert text.split("class=\"series\"").len() == 2 && text.split("class=\"series other\"").len() == 2
+	assert text.split("<polyline")[1].contains("class=\"series\"")
+}
+
+test "the height of the plot of enrichment is that of the cells in order, and its darkest square has the most barcodes" {
+	let places = [cells_place(1010, 200), cells_place(606, 200), cells_place(808, 200)]
+	let label = "y=\"${decimal(252.0 - 240.0 * 10.0 / (8.0 * 1.3), 1)}\" dy=\"4\">10</text>"
+	assert draw_enrichment([100, 100, 100], places, [true, true, true]).contains(label)
+	let (fragments, all, called): (Vec<u64>, Vec<CellPlaces>, Vec<bool>) = ([], [], [])
+	for i in 0..21u64 { fragments.push(if i == 0 { 1000 } else { 100 }); all.push(cells_place(101, 200)); called.push(i == 0) }
+	let text = draw_enrichment(fragments, all, called)
+	assert text.contains("opacity=\"1.00\"><title>0 cells, 20 other") && text.contains("up to 20.")
+}

@@ -1,0 +1,300 @@
+/// The mapping run: rounds in which the workers map the records that have arrived while they
+/// decode the text of the next round, then sorting and output by genome bin.
+namespace bloodmap
+
+/// One thread's buffers.
+struct Worker {
+	/// The first problem met, and the number of the job that met it; a worker that has one takes no more jobs.
+	problem: str = "", problem_at: u64 = NONE,
+	/// Decoded pieces of the input, and buffers to decode more.
+	made: Vec<DecodedPiece> = [], raw: Vec<u8> = [], roll: Vec<u8> = [],
+	scratch: std.compress.deflate.InflateScratch,
+	/// The mappers, of which a run uses one, and what became of the barcodes that it used.
+	paired: PairMapper, single: SingleMapper = SingleMapper {},
+	listed: u64 = 0, corrected: u64 = 0, unlisted: u64 = 0,
+	/// Fragments that wait to be sorted into bins, their barcodes, how many of them have been moved to the output's order of
+	/// sequences, and how many reads were mapped.
+	out: Vec<u64> = [], out_bc: Vec<u64> = [], moved: u64 = 0, stats: Stats = Stats {},
+	/// Fragments by bin, and buffers to sort them in.
+	store: Store, order: Vec<u64> = [], other: Vec<u64> = [], keys: Vec<u64> = [],
+	/// Formatted bins, empty ones for more, and the lines at hand.
+	pages: Vec<Page> = [], blank: Vec<Page> = [], lines: Vec<u8> = [],
+	/// The last barcode that was translated, and its name.
+	label_code: u64 = NONE, label: str = "",
+	/// The cuts for peaks and signal.
+	cuts: CutCollector,
+}
+
+fn Worker.new() -> Worker {
+	Worker {
+		scratch: std.compress.deflate.InflateScratch.new(),
+		paired: PairMapper.new(),
+		store: Store.new(), cuts: CutCollector.new(),
+	}
+}
+
+/// Takes the next of the jobs below `n`; none after a problem.
+@inline
+fn Worker.claim(k: Worker, next: std.sync.Atomic<u64>, n: u64, mut i: u64) -> bool {
+	i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+	i < n && k.problem.len() == 0
+}
+
+/// Decodes a range of a file, into text or, if the stream packs its reads, into packed reads.
+fn Worker.decode(mut k: Worker, j: Job, s: Stream, move g: DecodedPiece) needs { std.os.Libc } {
+	let bad = decode_range(j, s.packs, mut k.raw, mut k.scratch, mut k.roll, mut g)
+	if bad.len() > 0 { k.problem = "${s.names[j.file]}: $bad" }
+	k.made.push(move g)
+}
+
+/// Buffers for text and packed reads that are not in use. The one used last goes out first, as it may still be in a cache.
+struct Pool { free: Vec<Vec<u8>> = [], pads: Vec<PackedReads> = [] }
+
+/// A buffer that holds the text of a range of the input without growing, as a rule.
+fn Pool.take(mut p: Pool) -> Vec<u8> { p.free.pop() ?? Vec.with_capacity_u8(6 * JOB_BYTES) }
+
+/// An empty piece for a range of the input.
+fn Pool.piece(mut p: Pool, j: Job, packed: bool) -> DecodedPiece {
+	if !packed { return DecodedPiece.new(p.take(), j.stream, j.order) }
+	let g = DecodedPiece.new([], j.stream, j.order)
+	g.reads = p.pads.pop() ?? PackedReads {}
+	g
+}
+
+/// Takes back buffers; those that never held more than a few records are not worth keeping.
+fn Pool.give(mut p: Pool, move free: Vec<Vec<u8>>, move pads: Vec<PackedReads>) {
+	for t in move free { p.free.push(move t) }
+	for t in move pads { if t.recs.len() > 8 { t.clear(); p.pads.push(move t) } }
+}
+
+/// The problem of the earliest job that has one, or an empty string.
+fn first_problem(workers: [Worker]) -> str {
+	let best = 0
+	for i in 1..workers.len() { if workers[i].problem_at < workers[best].problem_at { best = i } }
+	workers[best].problem.clone()
+}
+
+fn check_workers(workers: [Worker]) fails { InputError } {
+	for i in 0..workers.len() {
+		if workers[i].problem.len() > 0 { fail InputError { message: workers[i].problem.clone() } }
+	}
+}
+
+/// The time since `from`, for the log.
+fn seconds(from: u64) -> str {
+	let ms = (std.perf.now_ns() - from) / 1000000
+	let frac = ms % 1000 / 10
+	"${ms / 1000}.${if frac < 10 { "0" } else { "" }}${frac}s"
+}
+
+/// The system call that says how a mapped file will be used.
+shareable extern service Memory { fn advise(mem: [u8], advice: i32) -> i32 fails { std.os.Errno } = "madvise" }
+
+/// Asks for pages of 2 MB, which make an index that comes from disk quicker to use.
+const MADV_HUGEPAGE: i32 = 14
+
+/// Bytes that a run needs beside the index, at least.
+const RUN_MEMORY: u64 = 500000000
+
+/// Reads from which on a small share of mapped ones is told.
+const ENOUGH_READS: u64 = 1000
+
+/// Says how many fragments were left out for --shift.
+fn note_moved_out(n: u64) needs { std.sys.Stdio } {
+	if n > 0 { std.sys.Stdio.eprintln("Note: $n fragments were left out, as --shift leaves nothing of them on their sequence.") }
+}
+
+/// Prints how many reads were mapped and what became of the barcodes. Returns the numbers of mapped reads and of pairs whose
+/// barcode cannot be used.
+fn report_reads(records: u64, workers: [Worker], gate: Gate) -> (u64, u64) needs { std.sys.Stdio } {
+	let stats = Stats {}
+	for i in 0..workers.len() { stats.add(workers[i].stats) }
+	std.sys.Stdio.eprintln("Number of reads: ${gate.mates() * records}.")
+	std.sys.Stdio.eprintln("Number of mapped reads: ${stats.mapped}.")
+	std.sys.Stdio.eprintln("Number of uniquely mapped reads: ${stats.unique}.")
+	let (listed, corrected, unlisted) = (0u64, 0u64, 0u64)
+	for i in 0..workers.len() {
+		listed += workers[i].listed
+		corrected += workers[i].corrected
+		unlisted += workers[i].unlisted
+	}
+	if gate.listed { std.sys.Stdio.eprintln("Number of barcodes in whitelist: $listed.\nNumber of corrected barcodes: $corrected.") }
+	else if gate.cells != NONE {
+		std.sys.Stdio.eprintln("Number of barcodes that are short, have an N or are of one base alone, left out: $unlisted.")
+	}
+	if records == 0 { std.sys.Stdio.eprintln("Note: the input holds no reads.") }
+	note_moved_out(stats.moved_out)
+	let reads = gate.mates() * records
+	if reads >= ENOUGH_READS && stats.mapped < reads / 5 {
+		let share = decimal(100.0 * stats.mapped.to_f64() / reads.to_f64(), 1)
+		let mates = if gate.paired { "are -1 and -2 the two mates in the same order, " } else { "" }
+		std.sys.Stdio.eprintln(one_line("Note: only $share% of the reads were mapped. Is the index of the right genome,
+			${mates}and does the library hold DNA of it?"))
+	}
+	(stats.mapped, unlisted)
+}
+
+/// Which parts of the input a run uses. `cells` is the stream of the barcodes. Takes the list of `known`.
+fn choose_gate(o: Options, mut known: Barcodes, cells: u64, move tail: AdapterPattern) -> Gate {
+	Gate {
+		span1: o.span1.clone(), span2: o.span2.clone(), span_bc: known.span.clone(),
+		plain1: o.span1.plain(), plain2: o.span2.plain(), plain_bc: known.span.plain(),
+		paired: !o.single, cells, bc_len: known.len, shift: o.shift,
+		listed: o.whitelist.len() > 0, lists: std.mem.take(mut known.lists),
+		errors: o.bc_errors, check_names: !o.force, tail: move tail,
+	}
+}
+
+/// Reads per fragment.
+fn Gate.mates(g: Gate) -> u64 { if g.paired { 2 } else { 1 } }
+
+/// How a run writes its fragments. Whether they are packed is decided once the length of the barcodes is known. Takes the
+/// names of `known`.
+fn choose_style(o: Options, mut known: Barcodes, lay: Layout, move marks: CutSettings) -> Style needs { std.sys.Stdio, std.sys.Fs } {
+	let cells = o.cells.len() > 0
+	let tabix = o.tabix_path()
+	if tabix.len() > 0 && !lay.fits_tabix() {
+		std.sys.Stdio.eprintln("Note: a sequence is longer than $TABIX_LONGEST bases, which a .tbi file cannot index, so none is written.")
+		tabix = ""
+	}
+	Style {
+		quality: o.quality, dedup: o.dedup,
+		cells, packed: false, even: false, counted: false, copies_known: o.dedup,
+		bc_len: known.len, names: std.mem.replace(mut known.names, Translation.none()),
+		gz: o.output.ends_with(".gz"), tabix, marks: move marks,
+	}
+}
+
+/// Takes the length of the barcodes from the first lane that has records, if there is one. It is that of the longest among the first
+/// ones, as single barcodes can be cut short.
+fn Gate.settle_barcode_length(mut g: Gate, o: Options, x: Rounds) fails { InputError } {
+	for l in 0..x.lanes.len() {
+		if x.lanes[l].to == 0 { continue }
+		g.bc_len = x.of(l)[g.cells].first_length(o.span_bc)
+		if g.bc_len != NONE { g.bc_len = x.of(l)[g.cells].longest(0, std.num.min(x.lanes[l].to, SAMPLED_READS), o.span_bc) }
+		return o.check_barcode_length(g.bc_len)?
+	}
+}
+
+/// Maps the reads of one part of a round.
+fn Worker.map_part(mut k: Worker, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, x: Rounds, p: Share, g: Gate) {
+	let lane = x.of(p.lane)
+	if lane[0].packs { k.map_packed(d, ix, r, lay, logs, lane, p.from, p.to, g) }
+	else { k.map_text(d, ix, r, lay, logs, lane, p.from, p.to, g) }
+	if k.problem.len() > 0 && x.lanes.len() > 1 { k.problem = "${lane[0].names[0]}: ${k.problem}" }
+}
+
+/// Sorts the fragments, writes them, and then all outputs made from them.
+fn write_all(
+	mut outs: Outputs, o: Options, mut s: Style, mut workers: Vec<Worker>, move borders: Borders, lay: Layout, src: ReadSummary,
+) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let begun = std.perf.now_ns()
+	let kept = write_fragments(mut outs, o.output, s, mut workers, move borders, lay)?
+	std.sys.Stdio.eprintln("${if o.output.len() > 0 { "Sorted and wrote" } else { "Sorted" }} $kept fragments in ${seconds(begun)}.")
+	if s.marks.on { finish_cuts(mut outs, o, mut s, mut workers, lay, src)? }
+	outs.publish()?
+}
+
+/// Maps the reads and writes everything that the options ask for.
+fn run(o: Options)
+	needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, Memory, std.tasks.Tasks }
+	fails { std.sys.IoError, std.os.Errno, InputError }
+{
+	let begun = std.perf.now_ns()
+	let map = std.os.mmap_ro(o.index)?
+	defer std.ReadMap.close(move map)?
+	let d = map.view_of()
+	let _ = Memory.advise(d, MADV_HUGEPAGE) catch { _ => 0 }
+	let ix = Index.read(d, o.index)?
+	o.check_files()?
+	o.note_pipes()
+	demand_memory(d.len(), o.force)?
+	ix.check_pieces(d, o.index, o.threads)?
+	warn_of_memory(d.len() + RUN_MEMORY, "mapping with this index takes", "this can make it very slow")
+	let lay = Layout.read(d, ix)
+	let logs = Logs.new()
+	let r = Rules { errors: o.errors, max_insert: o.max_insert, min_len: o.min_len }
+	let cells = o.cells.len() > 0
+	let ordered = o.order.len() > 0
+	let shown = if ordered { lay.arrange(o.order)? } else { lay.clone() }
+	let marks = CutSettings.load(o, shown)?
+	let workers: Vec<Worker> = []
+	for _i in 0..o.threads { workers.push(Worker.new()) }
+	let known = Barcodes.prepare(o, mut workers)?
+	let x = Rounds.open(o)?
+	let looks = look_at_reads(o)?
+	let gate = choose_gate(o, mut known, if cells { x.per - 1 } else { NONE }, choose_tail(o, looks))
+	x.choose_packing(o, gate.tail.on)
+	let style = choose_style(o, mut known, shown, move marks)
+	let borders = Borders { bounds: [], spans: [] }
+	let decoders: Vec<std.sync.Mutex<InOrderDecoder>> = []
+	for i in 0..x.streams.len() { if x.streams[i].serial { decoders.push(std.sync.Mutex.new(x.streams[i].reader())) } }
+	let pool = std.sync.Mutex.new(Pool {})
+	let problem = ""
+	while problem.len() == 0 && x.open_lanes() > 0 {
+		let wants: Vec<u64> = []
+		let jobs = x.plan(mut wants)
+		let parts = x.parts()
+		let total = jobs.len() + parts.len()
+		let next_decoder = std.sync.Atomic.new<u64>(0)
+		let next = std.sync.Atomic.new<u64>(0)
+		std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+			let i: u64 = 0
+			while ws[0].claim(next_decoder, decoders.len(), mut i) {
+				decoders[i].with({ mut s => ws[0].decode_in_order(mut s, wants[s.stream], pool) })
+				if ws[0].problem.len() > 0 { ws[0].problem_at = i }
+			}
+			while ws[0].claim(next, total, mut i) {
+				if i < jobs.len() {
+					let packed = x.streams[jobs[i].stream].packs
+					ws[0].decode(jobs[i], x.streams[jobs[i].stream], pool.with({ mut p => p.piece(jobs[i], packed) }))
+				} else { ws[0].map_part(d, ix, r, lay, logs, x, parts[i - jobs.len()], gate) }
+				if ws[0].problem.len() > 0 { ws[0].problem_at = decoders.len() + i }
+			}
+			if ordered { ws[0].reorder(lay, shown) }
+			if borders.spans.len() > 0 { ws[0].bin(borders, style) }
+		})
+		for i in 0..decoders.len() { decoders[i].with({ mut s => if s.done { x.streams[s.stream].ended = true } }) }
+		problem = first_problem(workers)
+		if problem.len() == 0 { problem = x.advance(mut workers, mut pool) }
+		if problem.len() > 0 { break }
+		if borders.spans.len() == 0 && parts.len() > 0 {
+			borders = Borders.new(choose_bounds(workers), lay.page.len())
+			style.packed = cells && gate.paired && gate.bc_len <= 16 && gate.shift.longest(r.max_insert) < 2048
+		}
+		let now = x.lanes[0]
+		if style.marks.on && now.from < SAMPLED_READS {
+			x.read_len = std.num.max(x.read_len, x.streams[0].longest(now.from, std.num.min(now.to, SAMPLED_READS), o.span1))
+		}
+		if cells && gate.bc_len == 0 { problem = try { gate.settle_barcode_length(o, x)?; "" } catch { InputError { message } => message } }
+		style.bc_len = gate.bc_len
+		style.marks.long = style.marks.cells && gate.bc_len > 16
+		style.even = style.marks.cells && !style.packed
+	}
+	let _p = std.sync.Mutex.into_inner(move pool)
+	for x in move decoders { let _d = std.sync.Mutex.into_inner(move x) }
+	if problem.len() > 0 { fail InputError { message: problem } }
+	x.close()?
+	std.sys.Stdio.eprintln("Mapped all reads in ${seconds(begun)}.")
+	let (mapped, unlisted) = report_reads(x.records(), workers, gate)
+	let reads = gate.mates() * x.records()
+	let src = ReadSummary { reads, mapped, bad_barcodes: gate.mates() * unlisted, read_len: x.read_len, looks: move looks }
+	finish_run(o, mut style, mut workers, move borders, shown, src, begun)?
+}
+
+/// Writes all outputs from the fragments that the workers hold. It ends the process: taking the buffers apart one by one would only cost
+/// time.
+fn finish_run(o: Options, mut s: Style, mut workers: Vec<Worker>, move borders: Borders, lay: Layout, src: ReadSummary, begun: u64)
+	needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError }
+{
+	let outs = Outputs.new()
+	try { write_all(mut outs, o, mut s, mut workers, move borders, lay, src)? } catch {
+		InputError { message } => { outs.abandon(); fail InputError { message } }
+	}
+	std.sys.Stdio.eprintln("Total time: ${seconds(begun)}.")
+	if outs.missing.len() > 0 {
+		let few = "no barcode has ${if o.cell_least > 0 { o.cell_least } else { USUAL_CELL }} fragments (--min-cell-fragments)"
+		fail wrong("$few, so there is nothing to write to ${outs.missing[0]}; the other outputs are complete")
+	}
+	std.os.exit(0)
+}

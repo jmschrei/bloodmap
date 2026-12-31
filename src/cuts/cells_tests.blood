@@ -1,0 +1,512 @@
+/// Tests of the choice of cells and of their tracks.
+namespace bloodmap
+
+/// How fragments of reads with barcodes of four bases are written.
+fn cells_style() -> Style {
+	Style {
+		quality: 30, dedup: true, cells: true, packed: false, even: true, counted: false, copies_known: true, bc_len: 4,
+		names: Translation.none(), gz: false, tabix: "", marks: cells_settings(),
+	}
+}
+
+/// The same with barcodes from files, and their codes.
+fn cells_seen_style(names: [str]) -> (Style, Vec<u64>) {
+	let s = cells_style()
+	for _i in 0..SEEN_PARTS { s.seen.push(SeenBarcodes.new()) }
+	let codes: Vec<u64> = []
+	for x in names {
+		let hash = mix_text(std.bytes.of_str(x))
+		let part = hash >> (64 - SEEN_BITS)
+		codes.push((s.seen[part].number(std.bytes.of_str(x), hash) << SEEN_BITS) | part)
+	}
+	(s, codes)
+}
+
+fn cells_counts_of(pairs: [(u64, u64)]) -> BarcodeCounts {
+	let c = BarcodeCounts.new(1024)
+	for (key, n) in pairs { c.add(key, n) }
+	c
+}
+
+/// Barcodes with these numbers of fragments, given as (how many barcodes, fragments of each).
+fn cells_barcodes_with(groups: [(u64, u64)]) -> BarcodeCounts {
+	let c = BarcodeCounts.new(1024)
+	for (n, fragments) in groups { for _i in 0..n { c.add(c.size, fragments) } }
+	c
+}
+
+test "the fragments of a barcode are summed over all threads" {
+	let workers: Vec<Worker> = [Worker.new(), Worker.new()]
+	workers[0].cuts.fragments.add(3, 10)
+	workers[0].cuts.fragments.add(0, 5)
+	workers[1].cuts.fragments.add(3, 7)
+	let c = count_fragments(workers)
+	assert c.size == 2
+	assert c.counts[c.find(3)] == 17
+	assert c.counts[c.find(0)] == 5
+	assert count_fragments([]).size == 0
+}
+
+test "a bin is taken with two neighbours on each side" {
+	assert around_bin([1, 10, 100, 1000, 10000, 100000, 1000000], 2) == 11111
+	assert around_bin([1, 10, 100, 1000, 10000, 100000, 1000000], 4) == 1111100
+}
+
+test "cells begin where barcodes are rarest below their hill" {
+	assert cells_barcodes_with([(1000, 20), (100, 5000)]).find_cells() == 3163
+	assert cells_barcodes_with([(1000, 20), (300, 100), (3, 1000), (100, 5000)]).find_cells() == 3163
+	assert cells_barcodes_with([(100, 5000)]).find_cells() == 3163
+}
+
+test "of hills the one with the most fragments, not barcodes, is that of the cells" {
+	assert cells_barcodes_with([(5000, 100), (100, 6000)]).find_cells() > 1000
+	assert cells_barcodes_with([(5000, 200), (100, 6000)]).find_cells() < 200
+}
+
+test "barcodes with fewer than ten fragments are no hill" {
+	assert cells_barcodes_with([(100000, 9), (10, 10)]).find_cells() == 0
+	assert cells_barcodes_with([]).find_cells() == 0
+	assert cells_barcodes_with([(100, 0)]).find_cells() == 0
+}
+
+/// Barcodes in each bin of the histogram from 1 fragment to 1000, 10 of them, but `n` in those from 100 to 178 fragments.
+fn cells_even_barcodes(n: u64) -> BarcodeCounts {
+	let c = BarcodeCounts.new(1024)
+	for b in 0..60u64 {
+		let fragments = std.f64.ceil(std.f64.pow(10.0, b.to_f64() / 20.0)).to_u64()
+		for _i in 0..if b >= 40 && b < 45 { n } else { 10 } { c.add(c.size, fragments) }
+	}
+	c
+}
+
+test "cells stand out if barcodes are at most half as frequent below them" {
+	assert cells_even_barcodes(10).find_cells() == 0
+	assert cells_even_barcodes(6).find_cells() == 0
+	let found = cells_even_barcodes(5).find_cells()
+	assert found >= 125 && found <= 126
+}
+
+test "the limit for cells is the one given, the one found, or the usual one" {
+	let o = Options.new()
+	let c = cells_barcodes_with([(1000, 20), (100, 5000), (1, 3163), (1, 3162)])
+	provide { std.sys.Stdio.Capture } {
+		o.cell_least = 7
+		assert o.cell_limit(c, "") == 7
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		o.cell_least = 0
+		assert o.cell_limit(cells_barcodes_with([(1000, 20), (100, 5000)]), " in x") == 3163
+		assert std.sys.Stdio.Capture.stderr_text()? == "Found 100 cells in x, the barcodes with at least 3163 fragments.\n"
+		std.sys.Stdio.Capture.clear_stderr()
+		assert o.cell_limit(cells_even_barcodes(10), " in x") == 1000
+		let said = std.sys.Stdio.Capture.stderr_text()?
+		assert said.starts_with("Note: cells in x do not stand out from the background, so barcodes with 1000 fragments are taken")
+	}
+}
+
+test "each sample has its own limit" {
+	let names: Vec<str> = []
+	for i in 0..100u64 { names.push("\0\0A$i"); names.push("\0\u{1}A$i") }
+	let (s, codes) = cells_seen_style(names)
+	s.samples = ["x", "y"]
+	let c = BarcodeCounts.new(1024)
+	for i in 0..codes.len() { c.add(codes[i], if i % 2 == 0 { 5000 } else { 50000 }) }
+	provide { std.sys.Stdio.Capture } {
+		assert Options.new().cell_limits(s, c) == [3163, 31623]
+		let said = std.sys.Stdio.Capture.stderr_text()?
+		assert said.contains("Found 100 cells in x,") && said.contains("Found 100 cells in y,")
+		assert Options.new().cell_limits(cells_style(), c) == [31623]
+	}
+}
+
+test "the first two letters of a barcode from a file are the number of its sample" {
+	let (s, codes) = cells_seen_style(["\0\u{3}ACGT", "\u{2}\u{5}ACGT", "\0\u{3}AAAA"])
+	assert s.sample_of(codes[0]) == 3
+	assert s.sample_of(codes[1]) == 261
+	assert s.sample_of(codes[2]) == 3
+}
+
+test "a barcode is written by its bases, its name in a file, its sample or its translation" {
+	let digits = Digits.new()
+	assert cells_style().barcode_text(27, digits) == Option.Some("ACGT")
+	let long = cells_style()
+	long.long_codes = [0, 228]
+	assert long.barcode_text(1, digits) == Option.Some("TGCA")
+	let (file, codes) = cells_seen_style(["\0\u{1}cell-1", "\0\0"])
+	assert file.barcode_text(codes[0], digits) == Option.Some("\0\u{1}cell-1")
+	file.samples = ["x", "y"]
+	assert file.barcode_text(codes[0], digits) == Option.Some("y_cell-1")
+	assert file.barcode_text(codes[1], digits) == Option.Some("x")
+	let other = cells_style()
+	other.names.len = 4
+	other.names.from.insert(27, "new")
+	assert other.barcode_text(27, digits) == Option.Some("new")
+	assert other.barcode_text(28, digits) == Option.None
+}
+
+test "barcodes from files are sorted by their names" {
+	let (s, codes) = cells_seen_style(["b", "c", "a", "ab"])
+	let x = codes.clone()
+	sort_by_name(s.seen, mut x)
+	assert x == [codes[2], codes[3], codes[0], codes[1]]
+}
+
+test "all barcodes with enough fragments get a track, in the order of their bases" {
+	let c = CellTracks.of(cells_style(), cells_counts_of([(228, 10), (27, 12), (5, 9), (0, 11)]), [10], false)?
+	assert c.names == ["AAAA", "ACGT", "TGCA"]
+	assert c.fragments == [11, 12, 10]
+	assert c.slots.size == 3
+	assert c.slots.counts[c.slots.find(228)] == 2 && c.slots.counts[c.slots.find(0)] == 0
+	assert c.heads[1] == "{\"name\": \"ACGT\", \"fragments\": 12"
+}
+
+test "barcodes of samples are held to the limit of their own sample" {
+	let (s, codes) = cells_seen_style(["\0\u{1}B", "\0\0B", "\0\u{1}A", "\0\0A"])
+	s.samples = ["x", "y"]
+	let c = CellTracks.of(s, cells_counts_of([(codes[0], 50), (codes[1], 50), (codes[2], 100), (codes[3], 49)]), [50, 60], false)?
+	assert c.names == ["x_B", "y_A"]
+}
+
+test "a barcode that the translation lacks is an error only without a list of cells" {
+	let s = cells_style()
+	s.names.len = 4
+	s.names.from.insert(27, "new")
+	let counts = cells_counts_of([(27, 5), (28, 6)])
+	let said = try { let _ = CellTracks.of(s, counts, [0], false)?; "" } catch { InputError { message } => message.clone() }
+	assert said == NO_TRANSLATION
+	s.marks.cell_list.names = ["new"]
+	s.marks.cell_list.groups = [NONE]
+	s.marks.cell_list.ranks.insert("new", 0)
+	assert CellTracks.of(s, counts, [0], false)?.fragments == [5]
+}
+
+/// A list of the cells ACGT and TGCA of group `g 1`, AAAA of group `h`, and CCCC without a group.
+fn cells_listed_style() -> Style {
+	let s = cells_style()
+	s.marks.cell_list.names = ["ACGT", "AAAA", "CCCC", "TGCA"]
+	s.marks.cell_list.groups = [0, 1, NONE, 0]
+	s.marks.cell_list.group_names = ["g 1", "h"]
+	for i in 0..4u64 { s.marks.cell_list.ranks.insert(s.marks.cell_list.names[i].clone(), i) }
+	s
+}
+
+test "listed barcodes have tracks in the order of the list, also those without fragments" {
+	let c = CellTracks.of(cells_listed_style(), cells_counts_of([(27, 12), (228, 3), (1, 50), (85, 4)]), [0], false)?
+	assert c.names == ["ACGT", "AAAA", "CCCC", "TGCA"]
+	assert c.fragments == [12, 0, 4, 3]
+	assert c.slots.size == 3
+	assert c.slots.counts[c.slots.find(228)] == 3
+	assert c.heads[0] == "{\"name\": \"ACGT\", \"cell_group\": \"g 1\", \"fragments\": 12"
+	assert c.heads[1] == "{\"name\": \"AAAA\", \"cell_group\": \"h\", \"fragments\": 0"
+	assert c.heads[2] == "{\"name\": \"CCCC\", \"fragments\": 4"
+}
+
+test "a group's track has the fragments of all its cells that were seen" {
+	let c = CellTracks.of(cells_listed_style(), cells_counts_of([(27, 12), (228, 3), (1, 50), (85, 4)]), [0], true)?
+	assert c.names == ["g 1", "h"]
+	assert c.fragments == [15, 0]
+	assert c.slots.size == 2
+	assert c.slots.counts[c.slots.find(228)] == 0
+	assert c.heads[0] == "{\"name\": \"g 1\", \"cells\": 2, \"fragments\": 15"
+	assert c.heads[1] == "{\"name\": \"h\", \"cells\": 0, \"fragments\": 0"
+}
+
+test "the track of a sample has all its barcodes" {
+	let (s, codes) = cells_seen_style(["\0\u{1}B", "\0\0B", "\0\u{1}A"])
+	s.samples = ["x", "y", "z"]
+	let c = CellTracks.by_sample(s, cells_counts_of([(codes[0], 50), (codes[1], 7), (codes[2], 100)]))
+	assert c.names == ["x", "y", "z"]
+	assert c.fragments == [7, 150, 0]
+	assert c.slots.size == 3
+	assert c.slots.counts[c.slots.find(codes[2])] == 1
+	assert c.heads[1] == "{\"name\": \"y\", \"fragments\": 150"
+}
+
+/// Tracks a, b and c of the barcodes 10, 11 and 12, and barcode 13, which is also of c.
+fn cells_three_tracks() -> CellTracks {
+	let c = CellTracks.none()
+	c.names = ["a", "b", "c"]
+	c.fragments = [1, 2, 3]
+	c.heads = ["{\"name\": \"a\"", "{\"name\": \"b\"", "{\"name\": \"c\""]
+	for i in 0..4u64 { c.slots.add(10 + i, std.num.min(i, 2)) }
+	c
+}
+
+test "tracks that are kept move up" {
+	let c = cells_three_tracks().only([false, true, true])
+	assert c.names == ["b", "c"] && c.fragments == [2, 3] && c.heads == ["{\"name\": \"b\"", "{\"name\": \"c\""]
+	assert c.slots.size == 3
+	assert c.slots.keys[c.slots.find(10)] == NONE
+	assert c.slots.counts[c.slots.find(11)] == 0
+	assert c.slots.counts[c.slots.find(12)] == 1 && c.slots.counts[c.slots.find(13)] == 1
+	assert cells_three_tracks().only([false, false, false]).slots.size == 0
+}
+
+test "a track is shared if one of its barcodes has a track in the other set" {
+	let cells = CellTracks.none()
+	cells.slots.add(13, 0)
+	cells.slots.add(10, 0)
+	cells.slots.add(99, 0)
+	assert cells_three_tracks().shared_with(cells) == [true, false, true]
+	assert cells_three_tracks().shared_with(CellTracks.none()) == [false, false, false]
+}
+
+test "counts of barcodes add up in their tracks" {
+	let out: Vec<u64> = [100, 0, 0]
+	cells_three_tracks().add_counts(cells_counts_of([(10, 1), (12, 2), (13, 4), (50, 8)]), mut out)
+	assert out == [101, 0, 6]
+}
+
+fn cells_tracks_of(n: u64) -> CellTracks {
+	let c = CellTracks.none()
+	c.heads = Vec.filled<str>(n, "")
+	c
+}
+
+test "tiles are halved until those of all tracks are small enough" {
+	let lay = cells_layout(["chr1"], [1000000])
+	assert cells_tracks_of(1).tile_bases(lay)? == 16384
+	assert cells_tracks_of(32767).tile_bases(lay)? == 16384
+	assert cells_tracks_of(32768).tile_bases(lay)? == 8192
+	assert cells_tracks_of(65535).tile_bases(lay)? == 8192
+	assert cells_tracks_of(65536).tile_bases(lay)? == 4096
+	assert cells_tracks_of(16777216).tile_bases(lay)? == 16
+	let said = try { let _ = cells_tracks_of(33554432).tile_bases(lay)?; "" } catch { InputError { message } => message.clone() }
+	assert said == "33554432 cells are too many for one file; raise --min-cell-fragments"
+}
+
+test "there is a limit to the tiles of all sequences together" {
+	let lay = cells_layout(["chr1"], [100])
+	lay.lens = [16 * 67108863, 1]
+	assert cells_tracks_of(16777216).tile_bases(lay)? == 16
+	lay.lens = [16 * 67108863 + 1, 1]
+	assert try { let _ = cells_tracks_of(16777216).tile_bases(lay)?; false } catch { InputError { .. } => true }
+}
+
+test "a cut is packed so that tile, track and base can be read again and sort in this order" {
+	let key = pack_cell_cut(67108863, 16777215, 16383)
+	assert key == NONE
+	let x = pack_cell_cut(5, 3, 16)
+	assert cell_cut_tile(x) == 5 && cell_cut_base(x) == 16
+	assert cell_cut_row(x) == cell_cut_row(pack_cell_cut(5, 3, 0)) && cell_cut_row(x) != cell_cut_row(pack_cell_cut(5, 4, 16))
+	assert pack_cell_cut(1, 0, 0) > pack_cell_cut(0, 16777215, 16383)
+	assert pack_cell_cut(0, 1, 0) > pack_cell_cut(0, 0, 16383)
+}
+
+/// Sorted fragments of ten barcodes on two sequences, some of them long, in bins of `1 << 20` bases.
+fn cells_random_bins(s: CutSettings, lay: Layout, mut state: u64, n: u64) -> (Vec<Cuts>, Vec<(u64, u64, u64)>) {
+	let all: Vec<(u64, u64, u64)> = []
+	for _i in 0..n {
+		let seq = cells_draw(mut state, lay.lens.len())
+		let len = 1 + cells_draw(mut state, if cells_draw(mut state, 10) == 0 { 60000 } else { 400 })
+		if s.single && cells_draw(mut state, 2) == 0 { len = 0 }
+		all.push((lay.starts[seq] + cells_draw(mut state, lay.lens[seq] - len), len, cells_draw(mut state, 10)))
+	}
+	all.sort_unstable()
+	let bins: Vec<Cuts> = []
+	let from: u64 = 0
+	for i in 0..n {
+		if i + 1 < n && all[i + 1].0 >> 20 == all[i].0 >> 20 { continue }
+		bins.push(cells_bin(s, all[i].0 >> 20, all.view_of()[from..i + 1]))
+		from = i + 1
+	}
+	(bins, all)
+}
+
+/// Every cut of fragments with its barcode, on the axis of cuts.
+fn cells_slow_cuts(s: CutSettings, all: [(u64, u64, u64)]) -> Vec<(u64, u64)> {
+	let out: Vec<(u64, u64)> = []
+	for (place, len, code) in all {
+		if !s.single || len == 0 { out.push((place + ORIGIN, code)) }
+		if !s.single || len > 0 { out.push((place + ORIGIN + len - 1, code)) }
+	}
+	out
+}
+
+test "each span has the cuts that lie in it, by tile, track and base" (seed: u64) {
+	let state = seed + 400
+	let lay = cells_layout(["chr1", "chr2"], [5000000, 700000])
+	let s = cells_settings()
+	s.single = seed % 4 == 3
+	let (bins, all) = cells_random_bins(s, lay, mut state, 400)
+	let slots = cells_counts_of([(1, 6), (4, 0), (5, 2), (9, 6)])
+	let tile = 16384u64 >> seed.to_u32()
+	let m = CutCollector.new()
+	let found: u64 = 0
+	for r in genome_spans(lay, tile) {
+		let want: Vec<u64> = []
+		for (at, code) in cells_slow_cuts(s, all) {
+			let slot = slots.find(code)
+			if at < r.from || at >= r.to || slots.keys[slot] == NONE { continue }
+			want.push((((at - r.base) / tile) << 38) + (slots.counts[slot] << 14) + (at - r.base) % tile)
+		}
+		want.sort_u64()
+		let keys = m.sorted_cell_cuts(bins, s, slots, r, tile, [])
+		assert keys == want
+		found += keys.len()
+	}
+	assert found > 100
+}
+
+/// `n` peaks of up to 3000 bases that do not overlap, some of which touch.
+fn cells_random_peaks(lay: Layout, mut state: u64, n: u64) -> Vec<Peak> {
+	let out: Vec<Peak> = []
+	for seq in 0..lay.lens.len() {
+		let at = lay.starts[seq] + ORIGIN
+		for _i in 0..n {
+			let start = at + cells_draw(mut state, 2) * cells_draw(mut state, 3000)
+			let end = start + 1 + cells_draw(mut state, 3000)
+			if end > lay.starts[seq] + ORIGIN + lay.lens[seq] { break }
+			out.push(Peak { start, end, summit: start + cells_draw(mut state, end - start) })
+			at = end
+		}
+	}
+	out
+}
+
+test "a cut in a peak counts at its summit, and others do not count" (seed: u64) {
+	let state = seed + 500
+	let lay = cells_layout(["chr1", "chr2"], [2500000, 700000])
+	let s = cells_settings()
+	let (bins, all) = cells_random_bins(s, lay, mut state, 600)
+	let peaks = cells_random_peaks(lay, mut state, 700)
+	let slots = cells_counts_of([(1, 6), (4, 0), (5, 2), (9, 6)])
+	let m = CutCollector.new()
+	let found: u64 = 0
+	let spans = peak_spans(lay, 4096, peaks)
+	assert spans.len() > 2
+	for r in spans {
+		let want: Vec<u64> = []
+		for (at, code) in cells_slow_cuts(s, all) {
+			let slot = slots.find(code)
+			if slots.keys[slot] == NONE { continue }
+			for p in peaks.view_of()[r.first_peak..r.end_peak] {
+				if at < p.start || at >= p.end { continue }
+				want.push((((p.summit - r.base) / 4096) << 38) + (slots.counts[slot] << 14) + (p.summit - r.base) % 4096)
+			}
+		}
+		want.sort_u64()
+		let keys = m.sorted_cell_cuts(bins, s, slots, r, 4096, peaks)
+		assert keys == want
+		found += keys.len()
+	}
+	assert found > 50
+}
+
+test "bins without fragments or away from a span add nothing" {
+	let s = cells_settings()
+	let r = GenomeSpan { from: ORIGIN + 70000, to: ORIGIN + 71000, base: ORIGIN + 70000, first_tile: 0 }
+	let slots = cells_counts_of([(1, 0)])
+	let out: Vec<u64> = []
+	for fragments in [[(68000u64, 100u64, 1u64)], [(71000, 100, 1)], [(69900, 100, 1)]] {
+		cells_bin(s, 0, fragments).collect(s, slots, r, 16384, [], mut out)
+	}
+	cells_bin(s, 0, []).collect(s, slots, r, 16384, [], mut out)
+	assert out.len() == 0
+	cells_bin(s, 0, [(69900, 101, 1)]).collect(s, slots, r, 16384, [], mut out)
+	cells_bin(s, 0, [(70999, 100, 1)]).collect(s, slots, r, 16384, [], mut out)
+	assert out == [0, 999]
+}
+
+test "a barcode exactly at the limit is counted as a cell in the log" {
+	provide { std.sys.Stdio.Capture } {
+		assert Options.new().cell_limit(cells_even_barcodes(5), "") == 126
+		assert std.sys.Stdio.Capture.stderr_text()? == "Found 165 cells, the barcodes with at least 126 fragments.\n"
+	}
+}
+
+test "the limit for cells is never below ten fragments" {
+	let c = BarcodeCounts.new(1024)
+	for b in 18..60u64 {
+		let fragments = std.f64.ceil(std.f64.pow(10.0, b.to_f64() / 20.0)).to_u64()
+		for _i in 0..b { c.add(c.size, fragments) }
+	}
+	assert c.find_cells() == 10
+}
+
+test "a single long barcode, sample or translated base is enough" {
+	let digits = Digits.new()
+	let long = cells_style()
+	long.long_codes = [27]
+	assert long.barcode_text(0, digits) == Option.Some("ACGT")
+	let (file, codes) = cells_seen_style(["\0\0A"])
+	file.samples = ["x"]
+	assert file.barcode_text(codes[0], digits) == Option.Some("x_A")
+	let other = cells_style()
+	other.bc_len = 1
+	other.names.len = 1
+	other.names.from.insert(2, "new")
+	assert other.barcode_text(2, digits) == Option.Some("new")
+}
+
+test "a span has the cuts from its first base up to the one before its end" {
+	let s = cells_settings()
+	let r = GenomeSpan { from: ORIGIN + 70000, to: ORIGIN + 71000, base: ORIGIN + 70000, first_tile: 0 }
+	let out: Vec<u64> = []
+	let c = cells_bin(s, 0, [
+		(69800, 200, 1), (69800, 201, 1), (69999, 5000, 1), (70000, 5000, 1), (70800, 200, 1), (70800, 201, 1),
+		(70999, 5000, 1), (71000, 5000, 1),
+	])
+	c.collect(s, cells_counts_of([(1, 0)]), r, 16384, [], mut out)
+	out.sort_u64()
+	assert out == [0, 0, 800, 800, 999, 999]
+}
+
+test "without a track no file is written, and it is noted as missing" {
+	let lay = cells_layout(["chr1"], [1000])
+	let outs = Outputs.new()
+	let workers: Vec<Worker> = [Worker.new()]
+	provide { std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, std.sys.Stdio.Capture } {
+		write_cells(mut outs, "x.fw", cells_settings(), mut workers, lay, [], [], CellTracks.none(), "cell")?
+		assert outs.missing == ["x.fw"] && outs.parts.len() == 0
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+	}
+}
+
+test "a bin with a single cut is counted" {
+	let s = cells_settings()
+	s.single = true
+	let r = GenomeSpan { from: ORIGIN + 70000, to: ORIGIN + 71000, base: ORIGIN + 70000, first_tile: 0 }
+	let out: Vec<u64> = []
+	cells_bin(s, 0, [(70100, 0, 1)]).collect(s, cells_counts_of([(1, 0)]), r, 16384, [], mut out)
+	assert out == [100]
+}
+
+test "a cut just behind a peak is not in it" {
+	let s = cells_settings()
+	let base = ORIGIN + 70000
+	let peaks = [Peak { start: base, end: base + 50, summit: base + 7 }, Peak { start: base + 60, end: base + 80, summit: base + 70 }]
+	let r = GenomeSpan { from: base, to: base + 80, base, first_tile: 0, first_peak: 0, end_peak: 2 }
+	let out: Vec<u64> = []
+	let c = cells_bin(s, 0, [(69900, 150, 1), (69900, 151, 1), (70049, 5000, 1), (70050, 5000, 1), (70060, 5000, 1)])
+	c.collect(s, cells_counts_of([(1, 0)]), r, 16384, peaks, mut out)
+	assert out == [7, 7, 70]
+}
+
+test "a file of cells says what its values are" {
+	let lay = cells_layout(["chr1"], [100000])
+	let s = cells_settings()
+	let base = lay.starts[0]
+	let bins = [cells_bin(s, 0, [(base + 100, 50, 10), (base + 300, 50, 11)])]
+	let peaks = [Peak { start: base + ORIGIN + 100, end: base + ORIGIN + 200, summit: base + ORIGIN + 120 }]
+	let workers = cells_workers(2)
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("cells")?
+		defer std.r#test.TempDir.close_quiet(move t)
+		for (what, content, log) in [
+			("", "\"cuts per cell and peak, at the summit of the peak\", \"peaks\": 1, \"shift\": [4, -4]", "Counted 1 peaks in 3 cells"),
+			("group", "\"cuts per group and base\", \"shift\": [4, -4]", "Wrote the signal of 3 groups in "),
+		] {
+			let path = t.join("x$what.fw")?
+			let outs = Outputs.new()
+			provide { std.sys.Stdio.Capture } {
+				let shown: [Peak] = if what == "" { peaks } else { [] }
+				write_cells(mut outs, path, s, mut workers, lay, bins, shown, cells_three_tracks(), what)?
+				assert std.sys.Stdio.Capture.stderr_text()?.starts_with(log)
+			}
+			outs.publish()?
+			assert cells_text(std.sys.Fs.read(path)?).contains("\"content\": $content")
+		}
+	}
+}
+
+fn cells_text(d: [u8]) -> str { std.text.from_utf8_lossy(d) }

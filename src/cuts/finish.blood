@@ -1,0 +1,221 @@
+/// What follows once the fragments are written: signal, peaks, tracks of cells and quality figures from their cuts.
+namespace bloodmap
+
+/// What the run knows about the reads: how many there are, how many were mapped, and how many were left out for their
+/// barcode; NONE if the fragments are from a file. `read_len` is the length of the longest of the first ones, 0 if it is not known, and
+/// `looks` describes those of each file.
+struct ReadSummary { reads: u64, mapped: u64, bad_barcodes: u64, read_len: u64, looks: Vec<ReadSample> }
+
+/// Percent of a genome's bases in which reads can be placed, where --genome-size is not given. For hg38 without its
+/// alternative sequences this is MACS3's number within 0.1%.
+const MAPPABLE_PERCENT: u64 = 94
+
+/// The window of the local background of a peak, and the shortest peak, as in MACS3 with fragments of 150 bases.
+const LOCAL_WINDOW: u64 = 10000
+const SHORTEST_PEAK: u64 = 150
+
+/// The mappable bases of the genome.
+fn mappable_bases(o: Options, lay: Layout) -> u64 {
+	if o.genome_size > 0 { return o.genome_size }
+	let sum: u64 = 0
+	for n in lay.lens { sum += n }
+	sum * MAPPABLE_PERCENT / 100
+}
+
+/// Takes the bins of all threads and puts them into the order of the genome.
+fn take_bins(mut workers: Vec<Worker>) -> Vec<Cuts> {
+	let bins: Vec<Cuts> = []
+	for i in 0..workers.len() { for c in move std.mem.take(mut workers[i].cuts.done) { bins.push(move c) } }
+	bins.sort_by_key({ c => c.bin })
+	bins
+}
+
+/// The JSON of the shift, for the attributes of files.
+fn shift_json(s: CutSettings) -> str { "\"shift\": [${signed(s.shift.start)}, ${signed(s.shift.end)}]" }
+
+/// Finds the hills of a span if they are `wanted`, and encodes its signal if there is a file for it. Cuts up to `margin` around it matter.
+@overflow(wrap)
+fn CutCollector.scan_span(
+	mut m: CutCollector, o: Options, wanted: bool, t: PeakTest, bins: [Cuts], c: GenomeSpan, margin: u64, s: CutSettings, lay: Layout,
+	mut f: SpanResult, mut stats: Vec<TrackStats>,
+) {
+	m.gather(bins, c.from - margin, c.to + margin)
+	if m.starts.len() + m.ends.len() == 0 && o.bigwig.len() == 0 { return }
+	let (seq, begin) = lay.under(c.from)
+	let calling = wanted && seq != s.mito
+	if calling {
+		m.widen(o.peak_extend)
+		find_hills(m.windows, t, c.from, c.to, mut f)
+	}
+	if o.bigwig.len() > 0 || !o.stranded { m.widen(1) }
+	if o.bigwig.len() > 0 { m.put_all_runs(c, seq, begin, mut f.runs) }
+	if o.signal.len() == 0 { return }
+	if o.stranded { m.split_strands() }
+	m.put_signal(c.from, c.to, c.first_tile, mut f.tiles, mut stats)
+}
+
+/// Finds the hills of the genome if peaks are `wanted`, and writes the files of the signal that --signal names, in one pass over the
+/// cuts. Returns the peaks.
+fn scan_genome(
+	mut outs: Outputs, o: Options, wanted: bool, s: CutSettings, t: PeakTest, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts],
+) -> Vec<Peak> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let drawing = o.signal.len() > 0
+	if !o.drawing() && !wanted { return [] }
+	let file = if drawing { Figwig.open(mut outs, o.signal)? } else { Figwig.none() }
+	let bigwig = if o.bigwig.len() > 0 { BigWig.open(mut outs, o.bigwig, lay)? } else { BigWig.none() }
+	let tracks: u64 = if o.stranded { 2 } else { 1 }
+	let spans = genome_spans(lay, TILE_BASES)
+	let queue = std.sync.Mutex.new(SpanQueue.new(move file, move bigwig, tracks))
+	let next = std.sync.Atomic.new<u64>(0)
+	let margin = t.half_local + o.peak_extend + 1
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let mine = Vec.filled<TrackStats>(tracks, TrackStats {})
+		let i: u64 = 0
+		while ws[0].claim(next, spans.len(), mut i) {
+			let f = SpanResult { span: i }
+			ws[0].cuts.scan_span(o, wanted, t, bins, spans[i], margin, s, lay, mut f, mut mine)
+			let ready = queue.with({ mut q => q.add(move f) })
+			ws[0].write_ready(ready)
+		}
+		queue.with({ mut q => q.join(mine) })
+	})
+	let q = std.sync.Mutex.into_inner(move queue)
+	check_workers(workers)?
+	if drawing {
+		let more = "\"extend\": 1, ${shift_json(s)}"
+		let heads: Vec<str> = if o.stranded {
+			["{\"name\": \"cuts.+\", \"strand\": \"+\", $more", "{\"name\": \"cuts.-\", \"strand\": \"-\", $more"]
+		} else { ["{\"name\": \"cuts\", $more"] }
+		q.finish(lay, TILE_BASES, "", heads)?
+	}
+	if o.bigwig.len() > 0 { q.bigwig.finish(mut workers, lay)? }
+	if wanted { t.join_hills(q.hills, q.summits) } else { [] }
+}
+
+/// The number of cuts that count for peaks: those that are not on chrM.
+fn peak_cuts(workers: [Worker], bins: [Cuts]) -> u64 {
+	let cuts: u64 = 0
+	for c in bins { cuts += c.n }
+	for w in workers { cuts -= w.cuts.mito_cuts }
+	cuts
+}
+
+/// The test for peaks among so many cuts.
+fn PeakTest.of(o: Options, cuts: u64, lay: Layout) -> PeakTest {
+	PeakTest.new(cuts, mappable_bases(o, lay), o.peak_extend, LOCAL_WINDOW, o.peak_gap, SHORTEST_PEAK, o.peak_p)
+}
+
+/// Applies --call-summits and --max-peaks to called peaks. Returns the lines to write, with --call-summits one for each summit.
+fn pick_lines(
+	o: Options, t: PeakTest, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], move peaks: Vec<Peak>,
+) -> Vec<Peak> needs { std.tasks.Tasks } fails { InputError } {
+	let lines = move peaks
+	if o.summits { lines = split_peaks(t, mut workers, lay, bins, lines) }
+	check_workers(workers)?
+	choose_peaks(o, t, move lines)
+}
+
+/// Picks the peaks and writes --call-peaks. Returns the peaks to count in: with
+/// --call-summits a peak has several lines in the file, but cuts are counted once, at the highest summit.
+fn finish_peaks(
+	mut outs: Outputs, o: Options, t: PeakTest, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], move peaks: Vec<Peak>,
+) -> Vec<Peak> needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let lines = t.scored(pick_lines(o, t, mut workers, lay, bins, move peaks)?)
+	if o.peaks.len() > 0 { write_peaks(mut outs, o.peaks, lines, lay)? }
+	if o.summits { std.sys.Stdio.eprintln("Wrote ${lines.len()} summits.") }
+	let out: Vec<Peak> = []
+	for x in highest_summits(lines) { out.push(x.peak.clone()) }
+	out
+}
+
+/// The tracks of all cells, from the fragments of each barcode in `counts`, with a check that a list of barcodes fits the reads.
+fn find_cells(
+	o: Options, s: Style, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], counts: BarcodeCounts,
+) -> CellTracks needs { std.sys.Stdio, std.tasks.Tasks } fails { InputError } {
+	if !o.barcoded || !s.marks.cells { return CellTracks.none() }
+	let listed = s.marks.cell_list.names.len() > 0
+	let limits: Vec<u64> = if listed { [0] } else { o.cell_limits(s, counts) }
+	let cells = CellTracks.of(s, counts, limits, false)?
+	if o.cell_rise > 0.0 && !listed { cells = drop_poor_cells(o, s.marks, mut workers, lay, bins, cells) }
+	if s.marks.cell_list.names.len() > 0 {
+		let seen: u64 = 0
+		for x in cells.fragments { if x > 0 { seen += 1 } }
+		if seen == 0 { fail wrong("none of the barcodes in ${o.cell_groups} has a fragment") }
+		std.sys.Stdio.eprintln("Found $seen of the ${cells.fragments.len()} barcodes in ${o.cell_groups}.")
+	}
+	cells
+}
+
+/// The JSON object with the settings that the quality figures depend on.
+fn settings_json(o: Options, s: CutSettings, lay: Layout, read_len: u64, genome: u64) -> str {
+	let mito = if s.mito == NONE { "null" } else { json_text(lay.names[s.mito]) }
+	let grouped = if o.group_peaks.len() > 0 { ", \"peaks_per_group\": true" }
+		else if o.replicated { ", \"replicated_peaks\": true" } else { "" }
+	let source = if o.calling() {
+		"\"peak_pvalue\": ${o.peak_p}, \"peak_extend\": ${o.peak_extend}, \"genome_size\": $genome$grouped"
+	} else { "\"peaks\": ${json_text(std.bytes.of_str(o.given))}" }
+	"{${shift_json(s)}, \"read_length\": ${json_if(read_len > 0, "$read_len")}, \"mitochondrial_sequence\": $mito, $source}"
+}
+
+/// Calls peaks on the cuts and writes what was asked for. Cuts on chrM count in the signal but not for peaks.
+fn finish_cuts(
+	mut outs: Outputs, o: Options, mut s: Style, mut workers: Vec<Worker>, lay: Layout, src: ReadSummary,
+) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let begun = std.perf.now_ns()
+	if s.marks.long { s.long_codes = number_barcodes(mut workers) }
+	let calling = o.calling() && o.group_peaks.len() == 0 && !o.replicated
+	let bins = take_bins(mut workers)
+	let cuts: u64 = 0
+	for c in bins { cuts += c.n }
+	let limits = PeakTest.of(o, if calling { peak_cuts(workers, bins) } else { 0 }, lay)
+	let peaks = scan_genome(mut outs, o, calling, s.marks, limits, mut workers, lay, bins)?
+	std.sys.Stdio.eprintln("Kept $cuts cuts.")
+	if o.drawing() && !calling { std.sys.Stdio.eprintln("Wrote the signal in ${seconds(begun)}.") }
+	let counts = if s.marks.cells { count_fragments(workers) } else { BarcodeCounts.new(1024) }
+	let cells = find_cells(o, s, mut workers, lay, bins, counts)?
+	if o.cell_signal.len() > 0 {
+		write_cells(mut outs, o.cell_signal, s.marks, mut workers, lay, bins, [], cells, "cell")?
+	}
+	let by_list = s.marks.cell_list.group_names.len() > 0
+	let what = if by_list { "group" } else { "sample" }
+	let groups = if !o.per_group() && !o.replicated { CellTracks.none() }
+		else if by_list { CellTracks.of(s, counts, [0], true)? } else { CellTracks.by_sample(s, counts) }
+	if o.group_signal.len() > 0 { write_cells(mut outs, o.group_signal, s.marks, mut workers, lay, bins, [], groups, what)? }
+	if o.group_peaks.len() > 0 { peaks = call_groups(mut outs, o, s.marks, mut workers, lay, bins, groups, what)? }
+	let agreed = ""
+	if o.replicated {
+		let (kept, text) = compare_replicates(mut outs, o, s.marks, mut workers, lay, bins, groups)?
+		peaks = move kept
+		agreed = text
+	}
+	if calling {
+		peaks = finish_peaks(mut outs, o, limits, mut workers, lay, bins, move peaks)?
+		let limit = if limits.least_depth == NONE { ": there are no cuts to call them on" } else {
+			"; at least ${limits.least_depth} cuts within ${o.peak_extend} bases"
+		}
+		std.sys.Stdio.eprintln("Called ${peaks.len()} peaks in ${seconds(begun)}$limit.")
+	}
+	if s.marks.given_peaks.len() > 0 { peaks = s.marks.given_peaks.clone() }
+	if o.matrix.len() > 0 { write_cells(mut outs, o.matrix, s.marks, mut workers, lay, bins, peaks, cells, "")? }
+	if o.matrix_folder.len() > 0 {
+		let (features, names) = peak_features(peaks, lay)
+		let plan = CountPlan.of(lay, features)
+		write_matrix(mut outs, o.matrix_folder, s.marks, mut workers, lay, bins, plan, bgzf_on(names, o.threads), cells, "peaks")?
+	}
+	if o.tile_matrix.len() > 0 {
+		let plan = CountPlan.of_tiles(lay, o.tile_size, s.marks.mito)
+		write_matrix(mut outs, o.tile_matrix, s.marks, mut workers, lay, bins, plan, tile_names(plan, lay, o.threads), cells, "tiles")?
+	}
+	if o.group_counts.len() > 0 {
+		write_group_counts(mut outs, o.group_counts, s.marks, mut workers, lay, bins, peaks, groups, what)?
+	}
+	if o.gene_matrix.len() > 0 {
+		let (features, names) = gene_features(s.marks, lay)
+		let plan = CountPlan.of(lay, features)
+		write_matrix(mut outs, o.gene_matrix, s.marks, mut workers, lay, bins, plan, bgzf_on(names, o.threads), cells, "genes")?
+	}
+	if s.marks.quality {
+		let settings = settings_json(o, s.marks, lay, src.read_len, mappable_bases(o, lay))
+		write_quality(mut outs, o, s, mut workers, lay, bins, peaks, cells, counts, groups, src, settings, agreed)?
+	}
+}

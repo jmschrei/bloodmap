@@ -1,0 +1,51 @@
+/// Numbers and JSON as text.
+namespace bloodmap
+
+/// A JSON string. Control characters are left out.
+fn json_text(s: [u8]) -> str {
+	let out: Vec<u8> = ['"']
+	for c in s {
+		if c == '"' || c == '\\' { out.push('\\') }
+		if c >= ' ' { out.push(c) }
+	}
+	out.push('"')
+	try { std.text.from_utf8(out)? } catch { _ => "\"?\"" }
+}
+
+/// A number that wraps where it is negative, as text.
+fn signed(x: u64) -> str { "${x.to_i64()}" }
+
+/// A positive number, rounded to so many decimals.
+fn decimal(x: f64, decimals: u64) -> str {
+	let one: u64 = 1
+	for _i in 0..decimals { one *= 10 }
+	let v = (x * one.to_f64() + 0.5).to_u64()
+	let rest = "${v % one}"
+	let out = "${v / one}."
+	for _i in rest.len()..decimals { out.push("0") }
+	out.push(rest)
+	out
+}
+
+/// `a / b` with four decimals, or `none` where there is nothing to divide by.
+fn ratio(a: f64, b: f64, none: str) -> str { if b > 0.0 { decimal(a / b, 4) } else { none.clone() } }
+
+/// A JSON string of a text without quotes and backslashes.
+fn quoted(x: str) -> str { "\"$x\"" }
+
+/// A JSON value, or null if it is not known.
+fn json_if(known: bool, value: str) -> str { if known { value.clone() } else { "null" } }
+
+/// A JSON object that is being written, with one entry per line.
+struct JsonObject { text: str = "{\n" }
+
+fn JsonObject.put(mut j: JsonObject, name: str, value: str) { j.text.push("\t\"$name\": $value,\n") }
+
+fn JsonObject.put_count(mut j: JsonObject, name: str, value: u64) { j.put(name, "$value") }
+
+/// Writes the last entry, which no comma follows, and returns the text.
+fn JsonObject.finish(move j: JsonObject, name: str, value: str) -> str {
+	let text = move j.text
+	text.push("\t\"$name\": $value\n}\n")
+	text
+}

@@ -1,0 +1,443 @@
+/// Tests of streams of records.
+namespace bloodmap
+
+/// A stream that got a text in pieces that end at `cuts`, as the last part of a file, or what is wrong with it.
+fn reads_accept(mut s: Stream, text: [u8], cuts: [u64]) -> str {
+	let made: Vec<DecodedPiece> = []
+	let from: u64 = 0
+	for to in cuts {
+		let g = DecodedPiece.new(text[from..to].to_vec(), 0, s.order)
+		s.order += 1
+		g.from = from
+		g.to = to
+		g.own = to - from
+		g.end_of_file = to == text.len()
+		g.count_lines()
+		made.push(move g)
+		from = to
+	}
+	made.reverse()
+	s.receive(move made)
+}
+
+fn reads_stream() -> Stream { Stream { id: 0, names: ["x"] } }
+
+/// A record's name, bases and qualities.
+fn reads_shown(s: Stream, seg: u64, x: Record) -> str {
+	let t = s.segs[seg].text.view_of()
+	"${text_of(name_of(t, x))} ${text_of(t[x.seq..x.seq + x.len])} ${text_of(t[x.qual..x.qual + x.len])}"
+}
+
+/// The same for record `i` of `reads_fastq`.
+fn reads_wanted(bases: [Vec<u8>], i: u64) -> str {
+	let qual: Vec<u8> = []
+	for j in 0..bases[i].len() { qual.push(std.bytes.of_str("@+I")[(i + j) % 3]) }
+	"r$i ${text_of(bases[i])} ${text_of(qual)}"
+}
+
+test "records are found and read in pieces that cut lines and records" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for end in ["\n", "\r\n"] {
+		for (count, most) in [(1u64, 9u64), (63, 3), (64, 1), (65, 1), (130, 2), (260, 5), (40, 900)] {
+			let bases = reads_bases(mut r, count)
+			let text = reads_fastq(bases, end)
+			let s = reads_stream()
+			assert reads_accept(mut s, text, reads_cuts(mut r, text.len(), most)) == ""
+			assert s.records() == count && s.text_bytes == text.len()
+			let c = s.find(0)
+			for i in 0..count {
+				let f = s.find(i)
+				assert f.seg == c.seg && f.at == c.at
+				let x = next_record(s.segs, mut c)
+				assert x.good && reads_shown(s, f.seg, x) == reads_wanted(bases, i)
+			}
+		}
+	}
+}
+
+test "a record that ends a round is read when the next one brings its rest" {
+	let bases: Vec<Vec<u8>> = [b"ACGTACGTAC".to_vec(), b"GGCC".to_vec(), b"TTTTT".to_vec()]
+	let text = reads_fastq(bases, "\n")
+	for one in 1..text.len() - 1 {
+		let s = reads_stream()
+		for (from, to) in [(0u64, one), (one, one + 1), (one + 1, text.len())] {
+			let g = DecodedPiece.new(text.view_of()[from..to].to_vec(), 0, 0)
+			g.own = to - from
+			g.from = from
+			g.to = to
+			g.end_of_file = to == text.len()
+			g.count_lines()
+			assert s.receive([move g]) == ""
+		}
+		assert s.records() == 3
+		let c = s.find(0)
+		for i in 0..3u64 {
+			let seg = c.seg
+			assert reads_shown(s, seg, next_record(s.segs, mut c)) == reads_wanted(bases, i)
+		}
+	}
+}
+
+test "every file ends with a whole line, and blank lines behind its last record are dropped" {
+	let s = reads_stream()
+	let bases: Vec<Vec<u8>> = [b"ACGT".to_vec()]
+	for tail in ["", "\n", "\n\n", "\n\n\n", "\n\n\n\n"] {
+		let text = reads_fastq(bases, "\n")
+		let _ = text.pop()?
+		text.push_bytes(std.bytes.of_str(tail))
+		assert reads_accept(mut s, text, [text.len()]) == ""
+		if tail.len() == 0 { assert reads_accept(mut s, text, [text.len() - 1, text.len()]) == "" }
+	}
+	assert s.records() == 6 && s.lines == 24
+	let c = s.find(0)
+	for _i in 0..6u64 {
+		let seg = c.seg
+		assert reads_shown(s, seg, next_record(s.segs, mut c)) == "r0 ACGT @+I@"
+	}
+}
+
+test "empty reads keep their lines, and blank lines may come alone" {
+	let s = reads_stream()
+	assert reads_accept(mut s, b"@a\n\n+\n\n", [7]) == ""
+	assert reads_accept(mut s, b"@b\n\n+\n\n\n", [8]) == ""
+	assert s.records() == 2
+	let text = b"@c\nAC\n+\nII\n\n"
+	assert reads_accept(mut s, text, [text.len() - 2, text.len()]) == ""
+	assert s.records() == 3
+	assert reads_accept(mut s, b"@d\r\n\r\n+\r\n\r\n", [11]) == ""
+	let c = s.find(3)
+	let x = next_record(s.segs, mut c)
+	assert x.good && x.len == 0
+}
+
+test "marks stay right where the end of a file adds or drops a line" {
+	for count in [63u64, 64, 65, 128] {
+		let bases: Vec<Vec<u8>> = []
+		for _i in 0..count { bases.push(b"AC".to_vec()) }
+		for tail in ["", "\n", "\n\n", "\n\n\n\n"] {
+			let text = reads_fastq(bases, "\n")
+			let _ = text.pop()?
+			text.push_bytes(std.bytes.of_str(tail))
+			let s = reads_stream()
+			assert reads_accept(mut s, text, [text.len()]) == ""
+			assert reads_accept(mut s, b"@z\nG\n+\nI\n", [9]) == ""
+			assert s.segs[0].lines == 4 * count && s.segs[0].marks.len() == count / 64
+			let c = s.find(count)
+			assert c.seg == 1 && c.at == 0
+			c = s.find(count - 1)
+			assert reads_shown(s, 0, next_record(s.segs, mut c)) == reads_wanted(bases, count - 1)
+		}
+	}
+}
+
+test "a file that ends within a record is refused" {
+	let text = b"@a\nACGT\n+\nIIII\n@b\nACGT\n+"
+	for n in 16..text.len() + 1 {
+		let s = reads_stream()
+		assert reads_accept(mut s, text[0..n], [n]) == "an input file ends in the middle of a record"
+	}
+}
+
+test "a gap between pieces is a damaged block" {
+	let s = reads_stream()
+	let g = DecodedPiece.new([], 0, 0)
+	g.own = 5
+	g.to = 100
+	assert s.check_seam(g) == "" && s.next_from == 100
+	g.own = 1
+	g.from = 101
+	g.to = 200
+	assert s.check_seam(g) == "damaged BGZF block near byte 100 of an input file"
+	g.own = 0
+	assert s.check_seam(g) == "" && s.next_from == 200
+	g.to = 101
+	assert s.check_seam(g) == "" && s.next_from == 200
+	g.own = 5
+	g.from = 200
+	g.to = 300
+	g.end_of_file = true
+	assert s.check_seam(g) == "" && s.next_from == 0
+	g.from = 7
+	assert s.check_seam(g) == ""
+	let t = Stream { id: 0, names: [], serial: true, next_from: 9 }
+	g.end_of_file = false
+	assert t.check_seam(g) == ""
+	let u = Stream { id: 0, names: ["x"], next_from: 9 }
+	g.text = Vec.filled<u8>(5, 'x')
+	assert u.receive([move g]).starts_with("damaged BGZF block near byte 9")
+	assert u.records() == 0
+}
+
+test "pieces are given back once all of their records are done, but for the line end before the next one" {
+	let bases: Vec<Vec<u8>> = [b"AC".to_vec(), b"AC".to_vec(), b"AC".to_vec()]
+	let text = reads_fastq(bases, "\n")
+	let len = text.len() / 3
+	let s = reads_stream()
+	s.fds.push(9)
+	assert reads_accept(mut s, text, [len, 2 * len, 3 * len]) == ""
+	let spare: Vec<Vec<u8>> = []
+	s.release(1, mut spare)
+	assert spare.len() == 0
+	s.release(2, mut spare)
+	assert spare.len() == 1 && s.segs.len() == 2 && s.find(2).seg == 1
+	s.release(3, mut spare)
+	assert spare.len() == 2 && s.segs.len() == 1
+	s.ended = true
+	s.release(2, mut spare)
+	assert s.segs.len() == 1
+	s.release(3, mut spare)
+	assert spare.len() == 3 && s.segs.len() == 0
+}
+
+test "a stream ends with its last file unless it is decoded in order" {
+	let text = b"@a\nA\n+\nI\n"
+	let s = reads_stream()
+	assert reads_accept(mut s, text, [9]) == "" && s.ended
+	let t = Stream { id: 0, names: ["x"], serial: true }
+	assert reads_accept(mut t, text, [9]) == "" && !t.ended
+	let u = Stream { id: 0, names: ["x"], fds: [5] }
+	assert reads_accept(mut u, text, [9]) == "" && !u.ended
+}
+
+test "malformed records are told from good ones" {
+	for (text, good) in [
+		("@a\nAC\n+\nII\n", true), ("@a\n\n+\n\n", true), ("@a\nAC\n+a\nII\n", true), ("@a\n\n+a\n\n", true),
+		("@a\nA\n+a\nI\n", true), ("a\nAC\n+\nII\n", false),
+		("@a\nAC\n-\nII\n", false), ("@a\nAC\n+\nIII\n", false), ("@a\nACGTACGT\n+\nII\n", false),
+	] {
+		let s = reads_stream()
+		let d = std.bytes.of_str(text)
+		let g = DecodedPiece.new(d.clone(), 0, 0)
+		g.own = d.len()
+		s.segs.push(move g)
+		s.segs[0].text.resize_u8(d.len() + SPARE_BYTES, 0)
+		let c = Cursor { seg: 0, at: 0 }
+		assert next_record(s.segs, mut c).good == good
+	}
+	for text in ["@a", "@a\n", "@a\nAC", "@a\nAC\n", "@a\nAC\n+", "@a\nAC\n+\n", "@a\nAC\n+\nII"] {
+		let s = reads_stream()
+		s.segs.push(DecodedPiece.new(std.bytes.of_str(text), 0, 0))
+		let c = Cursor { seg: 0, at: 0 }
+		assert !next_record(s.segs, mut c).good
+	}
+}
+
+test "a name ends before its comment" {
+	assert name_length(b"@ab c", 1, 5) == 2 && name_length(b"@ab\tc", 1, 5) == 2 && name_length(b"@ab", 1, 3) == 2
+	assert name_length(b"@a!~b", 1, 5) == 4
+	assert name_length(b"@abcd", 1, 3) == 2 && name_length(b"@ a", 1, 3) == 0
+	assert name_length(Vec.filled<u8>(70000, 'x'), 0, 70000) == 65535
+	assert text_of(name_of(b"@read 1\r\nAC", Record { name: 1, name_end: 8, good: true })) == "read"
+}
+
+test "the first and the longest read, whole or in part" {
+	let bases: Vec<Vec<u8>> = [b"ACGTA".to_vec(), b"ACG".to_vec(), b"ACGTACGT".to_vec(), b"ACGTACG".to_vec()]
+	let text = reads_fastq(bases, "\n")
+	let part = Piece { from: [2], to: [5], minus: false }
+	for packs in [false, true] {
+		let s = reads_stream()
+		s.packs = packs
+		let cuts: Vec<u64> = [30, text.len()]
+		let bad = if packs { reads_send(mut s, text, cuts, 100) } else { reads_accept(mut s, text, cuts) }
+		assert bad == ""
+		assert s.first_length(Piece.whole()) == 5
+		assert s.longest(0, 4, Piece.whole()) == 8 && s.longest(0, 2, Piece.whole()) == 5 && s.longest(1, 2, Piece.whole()) == 3
+		assert s.longest(3, 4, Piece.whole()) == 7 && s.longest(2, 2, Piece.whole()) == 0 && s.longest(3, 2, Piece.whole()) == 0
+		if !packs { assert s.first_length(part) == 3 && s.longest(0, 4, part) == 4 && s.longest(1, 2, part) == 1 }
+	}
+	let s = reads_stream()
+	assert reads_accept(mut s, b"@a\nACG\n+\nIII\n@b\nACGT\n-\nIIII\n@c\nACGTA\n+\nIIIII\n", [45]) == ""
+	assert s.longest(0, 3, Piece.whole()) == 3
+	assert reads_accept(mut s, b"@a\nACG\n+\nIII\n", [13]) == ""
+	let t = reads_stream()
+	assert reads_accept(mut t, b"@a\nACG\n-\nIII\n", [13]) == "" && t.first_length(Piece.whole()) == NONE
+}
+
+test "names of one fragment are the same but for the number of the read" {
+	for (a, b, same) in [
+		("r1", "r1", true), ("r1", "r2", false), ("a/1", "a/2", true), ("a.1", "a.2", true), ("a_1", "a_3", true),
+		("a:4", "a:1", true), ("a:1", "a:4", true),
+		("a/1", "b/2", false), ("a/0", "a/1", false), ("a/1", "a/5", false), ("a/5", "a/1", false), ("a/1", "a/0", false),
+		("a-1", "a-2", false), ("a/1", "a/11", false), ("ab/1", "a/1", false), ("/1", "/2", false), ("", "", true), ("", "a", false),
+		("ab", "ac", false), ("a1", "a2", false), ("a/a", "a/b", false),
+	] { assert same_fragment(std.bytes.of_str(a), std.bytes.of_str(b)) == same }
+}
+
+test "names are compared read by read and file by file" {
+	let a = Stream { id: 0, names: ["1a", "1b"], heads: [["x/1", "y/1"], ["z/1"]] }
+	let b = Stream { id: 1, names: ["2a", "2b"], heads: [["x/2", "y/2", "w"], ["z/2"]] }
+	assert reads_refusal(try a.match_names(b)) == ""
+	b.heads[1][0] = "v/2"
+	assert reads_refusal(try a.match_names(b))
+		== names_differ(1, "z/1", "v/2", "1b and 2b")
+	assert names_differ(1, "z/1", "v/2", "1b and 2b").starts_with("read 1 has the name z/1 in one file and v/2 in the other (1b and 2b); ")
+	b.heads[0][1] = "u"
+	assert reads_refusal(try a.match_names(b)).starts_with("read 2 has the name y/1 in one file and u in the other (1a and 2a)")
+	b.heads = []
+	assert reads_refusal(try a.match_names(b)) == ""
+}
+
+test "names of the first 100 reads" {
+	let text = ""
+	for i in 0..120u64 { text.push("@r$i x\nA\n+\nI\n") }
+	let names = first_names(std.bytes.of_str(text))
+	assert names.len() == 100 && names[0] == "r0" && names[99] == "r99"
+	assert first_names(b"@a\r\nAC\r\n+\r\nII\r\n@bc d\nA\n+\nI\n@cut off") == ["a", "bc"]
+	assert first_names(b">a\nAC\n").len() == 0 && first_names(b"").len() == 0
+	assert first_names(b"@a\nAC") == ["a"] && first_names(b"@a\n") == ["a"] && first_names(b"@a").len() == 0
+}
+
+test "four-line records are told from other forms as far as a text goes" {
+	let good = b"@a\nAC\n+\nII\n@b\n\n+b\n\n@c\r\nA\r\n+\r\nI\r\n"
+	for n in 0..good.len() + 1 { assert four_line(good[0..n]) }
+	for text in [
+		">a\nAC\n", "\n@a\nAC\n+\nII\n", "@a\nAC\nGT\n+\nIIII\n", "@a\nAC\n+\nIII\n", "@a\nAC\n+\nI\nI\n@b\n", "@a\nAC\n+\nII\nb\n",
+		"@a\nAC\n+\nII\n@b\nAC\nG",
+	] { assert !four_line(std.bytes.of_str(text)) }
+}
+
+test "what a file is if it holds no reads" {
+	for (head, says) in [
+		(b"BZh91AY".to_vec(), "bzip2"), (b"\x28\xB5\x2F\xFDxx".to_vec(), "zstd"), (b"\xFD7zXZ\x00".to_vec(), "with xz"),
+		(b"CRAM\x03".to_vec(), "a BAM or CRAM file"), (b"BAM\x01x".to_vec(), "a BAM or CRAM file"), (b"@HD\t".to_vec(), "a SAM file"),
+		(b"chr1\t5\n".to_vec(), "neither FASTQ nor FASTA"), (b"\n \nACGT".to_vec(), "neither FASTQ nor FASTA"), (b"!".to_vec(), "neither"),
+	] {
+		assert not_reads(head, head).contains(says)
+	}
+	for text in ["@r1 x\nA", ">r1\nA", "\n\r\n @r", "\u{FEFF}@r1", "  \n", "@HD", "@HDX"] {
+		assert not_reads(std.bytes.of_str(text), std.bytes.of_str(text)) == ""
+	}
+	assert not_reads([31, 139], b"BAM\x01").contains("samtools") && not_reads([31, 139], []) == "" && not_reads(b"BZ", b"@") == ""
+	assert not_reads([], b"@r1\tCB:Z:AC\nAC") == ""
+	assert not_reads(b"", b"\n@SQ\tSN:x").contains("a SAM file") && not_reads(b">HD\tx", b">HD\tx") == ""
+}
+
+test "a byte order mark is three bytes" {
+	assert mark_length(b"\xEF\xBB\xBF") == 3 && mark_length(b"\xEF\xBB\xBF@a") == 3
+	assert mark_length(b"\xEF\xBB") == 0 && mark_length(b"") == 0 && mark_length(b"\xEF\xBB\xBE") == 0
+	assert mark_length(b"\xEE\xBB\xBF") == 0 && mark_length(b"\xEF\xBA\xBF") == 0
+	assert begins(b"abc", b"abc") && begins(b"abc", b"") && !begins(b"ab", b"abc") && !begins(b"abd", b"abc")
+}
+
+test "the first text of a file that goes on" {
+	let r = std.rand.seeded(1)
+	let text = reads_letters(mut r, 300000, "ACGT\n")
+	let gz = std.compress.gzip.compress(text)
+	assert first_text(text.view_of()[0..100]) == text.view_of()[0..100].to_vec()
+	let got = first_text(gz.view_of()[0..20000])
+	assert got.len() > 1000 && got == text.view_of()[0..got.len()].to_vec()
+	assert first_text(std.compress.gzip.compress(b"@a\nA\n")) == b"@a\nA\n".to_vec()
+	assert first_text([31, 139]).len() == 0
+}
+
+test "jobs cover the files in order, and none follow" {
+	let sizes: Vec<u64> = [2 * JOB_BYTES + 5, JOB_BYTES, 3]
+	let s = Stream { id: 7, names: ["a", "b", "c"], fds: [11, 12, 13], sizes, bgzf: [false, true, false] }
+	let jobs: Vec<Job> = []
+	s.plan(1, mut jobs)
+	assert jobs.len() == 1 && s.bytes == JOB_BYTES
+	s.plan(JOB_BYTES + 1, mut jobs)
+	assert jobs.len() == 3 && s.file == 1 && s.at == 0
+	s.plan(0, mut jobs)
+	assert jobs.len() == 3
+	s.plan(NONE, mut jobs)
+	s.plan(NONE, mut jobs)
+	let want: [(u64, u64, u64); 5] = [
+		(0, 0, JOB_BYTES), (0, JOB_BYTES, 2 * JOB_BYTES), (0, 2 * JOB_BYTES, 2 * JOB_BYTES + 5), (1, 0, JOB_BYTES), (2, 0, 3),
+	]
+	assert jobs.len() == 5 && s.bytes == 3 * JOB_BYTES + 8
+	for i in 0..5u64 {
+		let j = jobs[i]
+		assert (j.file, j.from, j.to) == want[i] && j.order == i && j.stream == 7
+		assert j.fd == s.fds[j.file] && j.size == s.sizes[j.file] && j.bgzf == (j.file == 1)
+	}
+	let t = Stream { id: 0, names: ["a"], fds: [11], sizes: [5], bgzf: [false], serial: true }
+	jobs.clear()
+	t.plan(9, mut jobs)
+	assert jobs.len() == 0
+}
+
+test "how the files of a stream are to be decoded" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let text = b"@r1 x\nACGT\n+\nIIII\n"
+		let uncut = bgzf(text)
+		let forms: Vec<Vec<u8>> = [
+			text.to_vec(), uncut.clone(), uncut.view_of()[0..uncut.len() - 28].to_vec(), std.compress.gzip.compress(text),
+			b">r1\nAC\n".to_vec(), [], press_end(),
+		]
+		let names: Vec<str> = []
+		for i in 0..7u64 {
+			names.push(dir.join("$i")?)
+			std.sys.Fs.write(names[i], forms[i])?
+		}
+		let s = Stream.open(4, names)?
+		assert s.id == 4 && s.names == names && s.serial && !s.pipe && !s.ended
+		for i in 0..7u64 { assert s.sizes[i] == forms[i].len() }
+		assert s.bgzf == [false, true, true, false, false, false, true]
+		assert s.in_order == [false, false, false, true, true, true, false]
+		assert s.cut == [names[2].clone()]
+		assert s.heads[0] == ["r1"] && s.heads[1] == ["r1"] && s.heads[3] == ["r1"] && s.heads[4].len() == 0
+		assert s.label() == "${names[0]} or a file after it"
+		let part = s.part(9, 1, 4)
+		assert part.id == 9 && part.names == names.view_of()[1..4].to_vec() && part.fds == s.fds.view_of()[1..4].to_vec()
+		assert part.sizes == s.sizes.view_of()[1..4].to_vec() && part.bgzf == [true, true, false]
+		assert part.in_order == [false, false, true] && part.serial
+		assert !s.part(9, 0, 3).serial && s.part(9, 0, 1).label() == names[0]
+		s.close()
+		assert s.fds.len() == 0
+		let plain = Stream.open(0, [names[0].clone()])?
+		assert !plain.serial
+		let raw = plain.fds[0]
+		plain.close()
+		let buf: Vec<u8> = []
+		assert !read_range(raw, 0, 1, mut buf)
+		assert Stream.open(0, [])?.ended
+	}
+}
+
+test "a file that cannot be opened as reads" {
+	provide { std.sys.Host, std.os.Libc } {
+		let dir = std.r#test.TempDir.new()?
+		defer dir.close_quiet()
+		let odd = dir.join("odd")?
+		std.sys.Fs.write(odd, b"ACGT\n".to_vec())?
+		assert reads_refusal(try Stream.open(0, [dir.join("none")?])) == "cannot open ${dir.join("none")?}: it does not exist"
+		assert reads_refusal(try Stream.open(0, [dir.path().clone()])) == "${dir.path()} is a folder"
+		assert reads_refusal(try Stream.open(0, [odd.clone()])) == "$odd: neither FASTQ nor FASTA"
+	}
+	assert reason(.Denied) == ": permission denied" && reason(.Other { code: 24 }).contains("ulimit -n") && reason(.Other { code: 5 }) == ""
+}
+
+test "a pipe is no file" {
+	provide { std.sys.Host, std.os.Libc } {
+		let s = Stream.open(0, ["/dev/null"])?
+		assert s.pipe && s.serial && s.sizes == [0]
+		s.close()
+	}
+}
+
+/// What is left of the last piece of a file, `before` lines of which came earlier, and the lines of the file.
+fn reads_ended(text: str, before: u64, whole: bool) -> (str, u64) {
+	let g = DecodedPiece.new([], 0, 0)
+	g.text.push_bytes(std.bytes.of_str(text))
+	g.own = g.text.len()
+	for x in g.text { if x == '\n' { g.lines += 1 } }
+	let lines = before + g.lines
+	g.end_file(mut lines, whole)
+	assert lines == before + g.lines && g.own == g.text.len()
+	(text_of(g.text), lines)
+}
+
+test "blank lines behind the last record are dropped, but not the lines of an empty one" {
+	let r = "@a\nA\n+\nI\n"
+	for blank in ["", "\n", "\n\n", "\n\n\n", "\n\n\n\n", "\n\n\n\n\n", "\n\n\n\n\n\n\n\n\n"] {
+		assert reads_ended("$r$blank", 0, true) == (r.clone(), 4u64)
+		assert reads_ended(blank, 4, true) == ("", 4u64)
+	}
+	assert reads_ended("@a\n\n+\n\n", 0, true) == ("@a\n\n+\n\n", 4u64)
+	assert reads_ended("@a\n\n+\n\n\n", 0, true) == ("@a\n\n+\n\n", 4u64)
+	assert reads_ended("\n", 7, false) == ("\n", 8u64)
+	assert reads_ended("@a\nA\n+\nI", 0, true) == (r.clone(), 4u64)
+}

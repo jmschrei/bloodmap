@@ -1,0 +1,170 @@
+/// Splitting the command line, and reading numbers and names of files.
+namespace bloodmap
+
+fn wrong(m: str) -> InputError { InputError { message: m.clone() } }
+
+/// The next argument, as the value of `option`.
+fn value_after(a: [str], mut i: u64, option: str) -> str fails { InputError } {
+	if i >= a.len() { fail wrong("option $option needs a value") }
+	i += 1
+	a[i - 1].clone()
+}
+
+/// Splits the arguments into (long name, value) pairs: `--name value`, `--name=value`,
+/// `-t 8`, `-t8`, and bundled one-letter switches.
+fn split_arguments(a: [str]) -> Vec<(str, str)> fails { InputError } {
+	let out: Vec<(str, str)> = []
+	let i: u64 = 0
+	while i < a.len() {
+		let x = a[i].clone()
+		i += 1
+		if x.starts_with("--") && x.len() > 2 {
+			let body = x[2..x.len()].clone()
+			let eq = std.text.find(body, "=") ?? body.len()
+			let name = body[0..eq].clone()
+			let c = choice_named(name)
+			if c == NONE { fail wrong("unknown option --$name; see --help") }
+			let valued = CHOICES[c].value.len() > 0
+			if eq < body.len() && !valued { fail wrong("option --$name takes no value") }
+			let v = if eq < body.len() { body[eq + 1..body.len()].clone() } else if valued { value_after(a, mut i, "--$name")? } else { "" }
+			out.push((name, v))
+		} else if x.starts_with("-") && x.len() > 1 {
+			let j: u64 = 1
+			while j < x.len() {
+				let from = j
+				j += 1
+				while j < x.len() && !x.is_char_boundary(j) { j += 1 }
+				let letter = x[from..j].clone()
+				let c = choice_lettered(letter)
+				if c == NONE { fail wrong("unknown option -$letter; see --help") }
+				let v = ""
+				if CHOICES[c].value.len() > 0 {
+					v = if j < x.len() { x[j..x.len()].clone() } else { value_after(a, mut i, "-$letter")? }
+					j = x.len()
+				}
+				out.push((CHOICES[c].name.clone(), v))
+			}
+		} else { fail wrong("unexpected argument $x; see --help") }
+	}
+	out
+}
+
+fn number(name: str, v: str, low: u64, high: u64) -> u64 fails { InputError } {
+	let x = try { std.text.parse_u64(v)? } catch { _ => fail wrong("--$name needs a whole number, not '$v'") }
+	if x < low || x > high { fail wrong("--$name must lie between $low and $high") }
+	x
+}
+
+/// A number that may have a fraction, between two limits as they are written.
+fn fraction(name: str, v: str, low: str, high: str) -> f64 fails { InputError } {
+	let x = try { std.num.parse_f64(v)? } catch { _ => fail wrong("--$name needs a number, not '$v'") }
+	let (least, most) = (std.num.parse_f64(low) ?? 0.0, std.num.parse_f64(high) ?? 0.0)
+	if !(x >= least && x <= most) { fail wrong("--$name must lie between $low and $high") }
+	x
+}
+
+/// An adapter's bases as given.
+fn adapter_bases(v: str) -> str fails { InputError } {
+	if v.len() < 8 || v.len() > LONGEST_ADAPTER { fail wrong("--adapter needs 8 to $LONGEST_ADAPTER bases, auto or none") }
+	for c in std.bytes.of_str(v) {
+		if c != 65 && c != 67 && c != 71 && c != 84 { fail wrong("--adapter needs bases (A, C, G, T), auto or none, not '$v'") }
+	}
+	v.clone()
+}
+
+/// Bases of the genome that reads can come from: a number, or a name that MACS3 knows, with its numbers.
+fn genome_bases(v: str) -> u64 fails { InputError } {
+	if v == "hs" { return 2913022398 }
+	if v == "mm" { return 2652783500 }
+	if v == "ce" { return 100286401 }
+	if v == "dm" { return 142573017 }
+	let x = try { std.num.parse_f64(v)? } catch { _ => fail wrong("--genome-size needs a number, or hs, mm, ce or dm, not '$v'") }
+	if !(x >= 1000.0 && x <= 100000000000.0) { fail wrong("--genome-size must lie between 1e3 and 1e11") }
+	x.to_u64()
+}
+
+/// True when `name` matches a shell pattern with `*`, `?` and `[...]`.
+fn matches(p: [u8], i0: u64, name: [u8], j0: u64) -> bool {
+	let i = i0
+	let j = j0
+	while i < p.len() {
+		if p[i] == 42 {
+			for k in j..name.len() + 1 { if matches(p, i + 1, name, k) { return true } }
+			return false
+		}
+		if j >= name.len() { return false }
+		if p[i] == 91 {
+			let e = i + 1
+			let flip = e < p.len() && (p[e] == 33 || p[e] == 94)
+			if flip { e += 1 }
+			let first = e
+			let hit = false
+			while e < p.len() && (p[e] != 93 || e == first) {
+				if e + 2 < p.len() && p[e + 1] == 45 && p[e + 2] != 93 {
+					if name[j] >= p[e] && name[j] <= p[e + 2] { hit = true }
+					e += 3
+				} else {
+					if name[j] == p[e] { hit = true }
+					e += 1
+				}
+			}
+			if e < p.len() {
+				if hit == flip { return false }
+				i = e + 1
+				j += 1
+				continue
+			}
+		}
+		if p[i] != 63 && p[i] != name[j] { return false }
+		i += 1
+		j += 1
+	}
+	j == name.len()
+}
+
+fn is_pattern(s: str) -> bool { s.contains("*") || s.contains("?") || s.contains("[") }
+
+/// Adds the files of a comma-separated list, expanding `~` and shell patterns in sorted order.
+fn expand_files(list: str, mut out: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Fs } fails { InputError } {
+	if list == "-" { out.push("/dev/stdin"); return }
+	if std.sys.Fs.exists(list) ?? false { out.push(list.clone()); return }
+	for item in list.split(",") {
+		if item.len() == 0 { continue }
+		let path = item.clone()
+		if path == "~" || path.starts_with("~/") {
+			let home = std.sys.Env.var_non_empty("HOME") ?? "~"
+			path = "$home${path[1..path.len()]}"
+		}
+		if !is_pattern(path) || (std.sys.Fs.exists(path) ?? false) {
+			out.push(move path)
+			continue
+		}
+		let found: Vec<str> = [if path.starts_with("/") { "/" } else { "" }]
+		for part in path.split("/") {
+			if part.len() == 0 { continue }
+			let next: Vec<str> = []
+			for base in found {
+				if !is_pattern(part) {
+					next.push("$base$part")
+					continue
+				}
+				let names = try { std.os.list_dir(if base.len() == 0 { "." } else { base })? } catch { _ => continue }
+				let hits: Vec<str> = []
+				for e in names {
+					if e.name.starts_with(".") && !part.starts_with(".") { continue }
+					if matches(std.bytes.of_str(part), 0, std.bytes.of_str(e.name), 0) { hits.push("$base${e.name}") }
+				}
+				hits.sort()
+				for h in move hits { next.push(move h) }
+			}
+			found = []
+			for x in move next { found.push("$x/") }
+		}
+		let any = false
+		for f in found {
+			let file = f[0..f.len() - 1].clone()
+			if std.sys.Fs.exists(file) ?? false { out.push(move file); any = true }
+		}
+		if !any { fail wrong("no file matches $item") }
+	}
+}

@@ -1,0 +1,54 @@
+/// Tests of `bloodmap skill`.
+namespace bloodmap
+
+/// Why a request is refused; empty if it is not.
+fn skill_refusal(a: [str]) -> str { try { SkillRequest.parse(a)?; "" } catch { InputError { message } => message } }
+
+test "a request for the skill" {
+	let none = SkillRequest.parse([])?
+	assert !none.help && !none.install && none.topic == "" && none.folder == ""
+	assert SkillRequest.parse(["shift"])?.topic == "shift"
+	assert SkillRequest.parse(["-h"])?.help && SkillRequest.parse(["x", "--install", "--help"])?.help
+	let q = SkillRequest.parse(["--install", "--to", "a/b/"])?
+	assert q.install && q.folder == "a/b"
+	assert SkillRequest.parse(["--agent", "claude-code", "--install"])?.agent == 0
+}
+
+test "requests for the skill that make no sense" {
+	assert skill_refusal(["a", "b"]) == "bloodmap skill prints one topic at a time"
+	assert skill_refusal(["a", "--install"]) == "bloodmap skill prints a topic or installs the skill, not both"
+	assert skill_refusal(["--to", "x"]) == "--agent and --to need --install"
+	assert skill_refusal(["--agent", "claude-code"]) == "--agent and --to need --install"
+	assert skill_refusal(["--install", "--to"]) == "option --to needs a value"
+	assert skill_refusal(["--install", "--agent", "claude-code", "--to", "x"]) == "--agent and --to both say where the skill goes; give one"
+	assert skill_refusal(["--install", "--agent", "x"]) == "--agent knows claude-code, not 'x'; --to FOLDER installs for any other"
+	assert skill_refusal(["-x"]) == "unknown option -x; see bloodmap skill --help"
+}
+
+test "topics of the skill" {
+	assert topic_of("references/single-cell.md") == "single-cell" && topic_of("SKILL.md") == "SKILL"
+	assert skill_topics().starts_with("encode, errors, ") && !skill_topics().contains("SKILL")
+	assert skill_text("")?.starts_with("---\nname: bloodmap\n") && skill_text("shift")?.starts_with("# `--shift A,B`\n")
+	let said = try { skill_text("x")? } catch { InputError { message } => message }
+	assert said.starts_with("the skill has no topic 'x'; there are encode, ")
+}
+
+test "the skill is installed, replaced, and never put over something else" {
+	provide { std.sys.Host } {
+		let t = std.r#test.TempDir.with_prefix("skill")?
+		defer t.close_quiet()
+		let at = t.path()
+		assert install_skill("$at/new/skills")? == "$at/new/skills/bloodmap" && skill_is_current("$at/new/skills/bloodmap")
+		std.sys.write_text("$at/new/skills/bloodmap/references/shift.md", "old")?
+		assert !skill_is_current("$at/new/skills/bloodmap")
+		install_skill("$at/new/skills")?
+		assert skill_is_current("$at/new/skills/bloodmap") && !skill_is_current("$at/none")
+		std.sys.Fs.make_dir_all("$at/other/bloodmap")?
+		let said = try { install_skill("$at/other")? } catch { InputError { message } => message }
+		assert said == "$at/other/bloodmap exists and is not this skill; move it away first"
+		std.sys.Fs.create_dir("$at/linked")?
+		std.sys.Fs.symlink("$at/new/skills/bloodmap", "$at/linked/bloodmap")?
+		let link = try { install_skill("$at/linked")? } catch { InputError { message } => message }
+		assert link == "$at/linked/bloodmap is a link, which is left as it is"
+	}
+}

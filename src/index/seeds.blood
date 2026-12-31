@@ -1,0 +1,273 @@
+/// The seeds of an index and its table. There is one seed per window of 32 bases, a k-mer of 24 chosen by a hash that both strands
+/// share and that needs only 32-bit steps on bit planes.
+namespace bloodmap
+
+const SEED_K: u64 = 24
+
+/// K-mers in a window.
+const SEED_WINDOW: u64 = 9
+
+/// Bases that a seed is chosen from.
+const SEED_SPAN: u64 = SEED_K + SEED_WINDOW - 1
+
+/// K-mers with more places than this are kept without them.
+const MOST_PLACES: u64 = 256
+
+/// Slots of a bucket: tags of two bytes, the word at `BUCKET_META`, and values of four bytes from `BUCKET_VALUES` on.
+const BUCKET_SLOTS: u64 = 10
+
+const BUCKET_VALUES: u64 = 24
+
+/// Buckets of a group. Keys that find their bucket full go to another one of its group.
+const GROUP: u64 = 16
+
+/// The low `SEED_K` bits.
+const SEED_MASK: u32 = (4294967295u32 >> (32 - SEED_K).to_u32())
+
+/// The order of a k-mer in its window, the same for both strands. The arguments are its low and high code bits and those of
+/// its reverse complement. The caller replaces the lowest four bits by the k-mer's number.
+@inline(always)
+@overflow(wrap)
+fn order_of(fa: u32, fb: u32, ra: u32, rb: u32) -> u32 {
+	let x = (fa * 2654435769) ^ (fb * 3266489917)
+	let y = (ra * 2654435769) ^ (rb * 3266489917)
+	x = (x ^ (x >> 15)) * 2246822519
+	y = (y ^ (y >> 15)) * 2246822519
+	x + y
+}
+
+/// The table key of a k-mer, given like in `order_of`. Sets `minus` to 1 if its reverse complement is the smaller form.
+@inline(always)
+@overflow(wrap)
+fn key_of(fa: u32, fb: u32, ra: u32, rb: u32, mut minus: u64) -> u64 {
+	let x = fa.to_u64() | (fb.to_u64() << SEED_K.to_u32())
+	let y = ra.to_u64() | (rb.to_u64() << SEED_K.to_u32())
+	minus = if y < x { 1 } else { 0 }
+	(if y < x { y } else { x }) * MIX_A
+}
+
+/// The key of the seed of the 32 bases in the low halves of planes `a` and `b`. Sets `at` to its first base << 1 | strand.
+@inline(always)
+@overflow(wrap)
+fn pick_seed(a: u64, b: u64, mut at: u64) -> u64 {
+	let a1 = (a & 4294967295).to_u32()
+	let b1 = (b & 4294967295).to_u32()
+	let back = ~((a & 4294967295) | (b << 32)).reverse_bits()
+	let a2 = (back >> 32).to_u32()
+	let b2 = (back & 4294967295).to_u32()
+	let last = (SEED_WINDOW - 1).to_u32()
+	let all = SEED_MASK
+	let order: [u32; 16] = [4294967295; 16]
+	for i in 0..SEED_WINDOW.to_u32() {
+		let x = order_of((a1 >> i) & all, (b1 >> i) & all, (a2 >> (last - i)) & all, (b2 >> (last - i)) & all)
+		order[i.to_u64()] = x & ~15u32 | i
+	}
+	let best = order[0]
+	for i in 1..SEED_WINDOW { best = if order[i] < best { order[i] } else { best } }
+	let i = best & 15
+	let minus: u64 = 0
+	let key = key_of((a1 >> i) & all, (b1 >> i) & all, (a2 >> (last - i)) & all, (b2 >> (last - i)) & all, mut minus)
+	at = (i.to_u64() << 1) | minus
+	key
+}
+
+/// The key of the k-mer in the low bits of planes `a` and `b`. Sets `at` to its strand.
+@inline
+@overflow(wrap)
+fn seed_at(a: u64, b: u64, mut at: u64) -> u64 {
+	let (a1, b1) = ((a & SEED_MASK.to_u64()).to_u32(), (b & SEED_MASK.to_u64()).to_u32())
+	let away = (32 - SEED_K).to_u32()
+	let minus: u64 = 0
+	let key = key_of(a1, b1, (~a1).reverse_bits() >> away, (~b1).reverse_bits() >> away, mut minus)
+	at = minus
+	key
+}
+
+/// The bits that the word of a bucket has to spare.
+const SPARE_BITS: [u32; 7] = [10, 11, 22, 23, 28, 29, 30]
+
+/// The bit that a key sets in every full bucket it had to pass. The search for a key ends at a full bucket without its bit;
+/// for most keys that are not in the table this is the first one, which saves a second access to memory.
+@inline(always)
+@overflow(wrap)
+fn mark_of(key: u64) -> u32 { 1u32 << SPARE_BITS[(((key >> 24) & 255) * 7) >> 8] }
+
+/// The slots of a bucket that hold a key's tag, a bit for each.
+@inline(always)
+@overflow(wrap)
+fn matching_slots(d: [u8], base: u64, meta: u32, key: u64) -> u32 {
+	let tag = std.simd.u16x16.splat(((key >> 8) & 65535).to_u16())
+	(std.simd.u16x16.load(d, base) == tag).bitmask() & ((1u32 << (slots_used(meta).to_u32())) - 1)
+}
+
+/// Looks up a key and returns what is called a resolved seed: 0 if the key is absent, 1 | strand << 2 |
+/// position << 3 for one place, and 2 | min(count, `MOST_COUNTED`) << 3 | byte offset of the list << 13 for several. Positions are
+/// those of a k-mer's first base.
+/// As tags do not hold the whole key, the seed can be that of another k-mer, which shows when the read is compared there.
+@inline(always)
+@overflow(wrap)
+fn look_up_seed(d: [u8], ix: Index, key: u64) -> u64 {
+	let first = key.mul_hi(ix.bucket_count)
+	let b = first
+	for turn in 1..GROUP + 1 {
+		let base = ix.buckets + (b << 6)
+		let meta = std.bytes.load_u32_le(d, base + BUCKET_META)
+		let m = matching_slots(d, base, meta, key)
+		if m != 0 {
+			let slot = m.trailing_zeros()
+			let value = std.bytes.load_u32_le(d, base + BUCKET_VALUES + 4 * slot.to_u64()).to_u64()
+			if ((meta >> (slot + META_SEVERAL)) & 1) == 0 { return one_place(value, meta >> slot) }
+			return several_places(d, ix, key >> (64 - PART_BITS), value)
+		}
+		if (meta >> META_FULL) == 0 || (meta & mark_of(key)) == 0 { return 0 }
+		b = first ^ turn
+	}
+	0
+}
+
+/// The resolved seed for one place, whose strand is the lowest bit of `strand`.
+@inline(always)
+@overflow(wrap)
+fn one_place(value: u64, strand: u32) -> u64 { 1 | ((strand & 1).to_u64() << 2) | (value << 3) }
+
+/// The resolved seed for a list of part `part` of the table, which `value` names.
+@inline(always)
+@overflow(wrap)
+fn several_places(d: [u8], ix: Index, part: u64, value: u64) -> u64 {
+	let list = ix.occ + 4 * (std.bytes.load_u64_le(d, ix.occ_base + 8 * part) + (value & LIST_START))
+	2 | ((value >> LIST_COUNT) << 3) | (list << 13)
+}
+
+/// Where a list's positions begin; the strand bits of its `count` entries lie before them.
+@inline(always)
+@overflow(wrap)
+fn list_places(list: u64, count: u64) -> u64 { list + 4 + 4 * ((count + 31) >> 5) }
+
+/// The strand of entry `j` of a list.
+@inline(always)
+@overflow(wrap)
+fn list_strand(d: [u8], list: u64, j: u64) -> u64 {
+	((std.bytes.load_u32_le(d, list + 4 + ((j >> 5) << 2)) >> (j & 31).to_u32()) & 1).to_u64()
+}
+
+/// The number of places of a resolved seed that has several. `MOST_COUNTED` stands for more than `MOST_PLACES`, which have no list.
+@inline(always)
+fn listed_places(v: u64) -> u64 { (v >> 3) & MOST_COUNTED }
+
+/// Seeds of the bases `[job.lo, job.hi)` of a sequence, by table part: the k-mers with the least order in any window that
+/// holds them. All windows that hold a k-mer of the job are looked at, as far as they lie in its sequence, so `order` has
+/// `SEED_WINDOW - 1` places before the first k-mer. An order of 0 marks a k-mer with an ambiguous base, and in `low`, which has the least
+/// order of a window's k-mers from each place, a window with one.
+@overflow(wrap)
+fn scatter_seeds(codes: [u8], job: Span, pass: u64) -> Scatter {
+	let w = SEED_WINDOW
+	let span = SEED_SPAN
+	let from = if job.lo >= job.from + span { job.lo - span } else { job.from }
+	let to = std.num.min(job.hi + 64, job.to)
+	let n = if to - from >= span { to - from - (SEED_K - 1) } else { 0 }
+	let fa: Vec<u32> = Vec.filled<u32>(n, 0)
+	let fb: Vec<u32> = Vec.filled<u32>(n, 0)
+	let ra: Vec<u32> = Vec.filled<u32>(n, 0)
+	let rb: Vec<u32> = Vec.filled<u32>(n, 0)
+	let bad: Vec<bool> = Vec.filled<bool>(n, false)
+	let (a, b, c, e) = (0u32, 0u32, 0u32, 0u32)
+	let run: u64 = 0
+	for p in from..to {
+		let x = codes[p].to_u32()
+		run = if x > 3 { 0 } else { run + 1 }
+		x = x & 3
+		a = (a >> 1) | ((x & 1) << (SEED_K - 1).to_u32())
+		b = (b >> 1) | ((x >> 1) << (SEED_K - 1).to_u32())
+		c = ((c << 1) | (~x & 1)) & SEED_MASK
+		e = ((e << 1) | (~(x >> 1) & 1)) & SEED_MASK
+		if p >= from + SEED_K - 1 {
+			let i = p - from - (SEED_K - 1)
+			if i < n { fa[i] = a; fb[i] = b; ra[i] = c; rb[i] = e; bad[i] = run < SEED_K }
+		}
+	}
+	let order: Vec<u32> = Vec.filled<u32>(n + 32, 0)
+	for i in 0..n { order[i + w - 1] = order_of(fa[i], fb[i], ra[i], rb[i]) & ~15u32 }
+	for i in 0..n { if bad[i] { order[i + w - 1] = 0 } }
+	let low: Vec<u32> = Vec.filled<u32>(n + 32, 0)
+	if n >= w {
+		for i in w - 1..n {
+			let m = order[i]
+			for j in 1..w { let y = order[i + j]; m = if y < m { y } else { m } }
+			low[i] = m
+		}
+	}
+	let found: Vec<Entry> = []
+	for i in 0..n {
+		let p = from + i
+		if p < job.lo || p >= job.hi || bad[i] { continue }
+		let own = order[i + w - 1]
+		let top: u32 = 0
+		for j in 0..w { let y = low[i + w - 1 - j]; top = if y > top { y } else { top } }
+		if own != top || own == 0 { continue }
+		let minus: u64 = 0
+		let key = key_of(fa[i], fb[i], ra[i], rb[i], mut minus)
+		found.push(Entry { key, hit: (p << 1) | minus })
+	}
+	Scatter.of(found, pass)
+}
+
+/// Adds a key to the bucket at `base`, which must have room.
+@overflow(wrap)
+fn fill_slot(mut buckets: Vec<u8>, base: u64, key: u64, value: u32, flag: u32) {
+	let meta = std.bytes.load_u32_le(buckets, base + BUCKET_META)
+	let used = slots_used(meta)
+	buckets.put_u16_le(base + 2 * used, ((key >> 8) & 65535).to_u16())
+	buckets.put_u32_le(base + BUCKET_VALUES + 4 * used, value)
+	buckets.put_u32_le(base + BUCKET_META, with_slot(meta, flag))
+}
+
+/// Where the first bucket with a free slot begins, in the group of bucket `home`, or NONE. Marks those before it as
+/// passed by the key.
+@overflow(wrap)
+fn find_room(mut buckets: Vec<u8>, home: u64, mark: u32) -> u64 {
+	for turn in 0..GROUP {
+		let base = (home ^ turn) * BUCKET
+		let meta = std.bytes.load_u32_le(buckets, base + BUCKET_META)
+		if slots_used(meta) < BUCKET_SLOTS { return base }
+		buckets.put_u32_le(base + BUCKET_META, meta | (1u32 << META_FULL) | mark)
+	}
+	NONE
+}
+
+/// One part of the table: `total` is the number of buckets of all parts. Keys whose own bucket is full wait until all others
+/// have their slot, so that they do not push those out of theirs, and few have to go far.
+@overflow(wrap)
+fn gather_part(all: [Scatter], part: u64, total: u64) -> Part {
+	let es = entries_of(all, part)
+	let count = total >> PART_BITS
+	let buckets: Vec<u8> = Vec.filled<u8>(count * BUCKET, 0)
+	let occ: Vec<u32> = []
+	let keys: u64 = 0
+	let lost: u64 = 0
+	let waiting: Vec<(u64, u32, u32)> = []
+	let i: u64 = 0
+	while i < es.len() {
+		let key = es[i].key
+		let j = run_end(es, i)
+		let (value, flag) = seed_value(mut occ, es, i, j)
+		let base = (key.mul_hi(total) - part * count) * BUCKET
+		let used = slots_used(std.bytes.load_u32_le(buckets, base + BUCKET_META))
+		if used < BUCKET_SLOTS { fill_slot(mut buckets, base, key, value, flag) } else { waiting.push((key, value, flag)) }
+		keys += 1
+		i = j
+	}
+	for (key, value, flag) in waiting {
+		let base = find_room(mut buckets, key.mul_hi(total) - part * count, mark_of(key))
+		if base == NONE { lost += 1 } else { fill_slot(mut buckets, base, key, value, flag) }
+	}
+	Part { buckets, occ, keys, lost }
+}
+
+/// Loads the first bucket of each key, so that the cache misses overlap.
+@inline
+@overflow(wrap)
+fn prefetch_buckets(d: [u8], ix: Index, keys: [u64]) {
+	let sum: u64 = 0
+	for key in keys { sum = sum ^ std.bytes.load_u64_le(d, ix.buckets + (key.mul_hi(ix.bucket_count) << 6)) }
+	let _loaded = std.u64.black_box(sum)
+}

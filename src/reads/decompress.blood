@@ -1,0 +1,410 @@
+/// Read files as decompressed text. BGZF and plain files are cut into ranges that any worker
+/// can decode on its own; other gzip files and pipes are decoded in order by one worker each.
+/// Records are addressed by line number, so the pieces need not start at a record.
+namespace bloodmap
+
+/// One decoded piece of a stream, either as text or as packed reads.
+struct DecodedPiece {
+	/// The stream, the place of the piece in it, the bytes of the file it was made from, and whether the file ends with it.
+	stream: u64, order: u64, from: u64 = 0, to: u64 = 0, end_of_file: bool = false,
+	/// The first `own` bytes of the text are the piece's. Up to four lines of the text that follows come after them, whose
+	/// number is `tail`, so that a record that starts in the piece can always be read from it.
+	text: Vec<u8>, own: u64 = 0, tail: u64 = 0,
+	/// The number of its lines, and of those before it in the stream, and where every `LINES_PER_MARK`th line ends.
+	lines: u64 = 0, first: u64 = 0, marks: Vec<u32> = [],
+	reads: PackedReads,
+}
+
+fn DecodedPiece.new(move text: Vec<u8>, stream: u64, order: u64) -> DecodedPiece {
+	DecodedPiece { stream, order, text, reads: PackedReads {} }
+}
+
+/// A range of a plain or BGZF file to decode.
+@derive(Copy)
+struct Job { stream: u64, file: u64, order: u64, fd: i32, from: u64, to: u64, size: u64, bgzf: bool }
+
+const LINES_PER_MARK: u64 = 256
+
+/// Zeros after the text of a piece, so that whole vectors can be read at its end.
+const SPARE_BYTES: u64 = 64
+
+/// Bytes of a file one job covers.
+const JOB_BYTES: u64 = 1048576
+
+/// The most bytes that a BGZF block holds, both as text and compressed, and the length of its header.
+const BGZF_BLOCK: u64 = 65536
+
+const BGZF_HEADER: u64 = 18
+
+/// The length of a BGZF block without text, the shortest there is.
+const BGZF_SHORTEST: u64 = 28
+
+/// Whether a file that starts with `d` is a gzip file.
+fn is_gzip(d: [u8]) -> bool { d.len() >= 2 && d[0] == 31 && d[1] == 139 }
+
+/// True when a standard BGZF block header starts at `at`: a gzip member with one extra field, BC, of two bytes.
+@inline
+@overflow(wrap)
+fn bgzf_at(d: [u8], at: u64) -> bool {
+	if at + BGZF_HEADER > d.len() { return false }
+	d[at] == 31 && d[at + 1] == 139 && d[at + 2] == 8 && d[at + 3] == 4 && d[at + 10] == 6 && d[at + 11] == 0
+		&& d[at + 12] == 'B' && d[at + 13] == 'C' && d[at + 14] == 2 && d[at + 15] == 0
+}
+
+/// Bytes of the BGZF block at `at`, whose header must be sound.
+@inline
+fn bgzf_size(d: [u8], at: u64) -> u64 { d[at + 16].to_u64() + (d[at + 17].to_u64() << 8) + 1 }
+
+/// Counts the lines of `text[0..own]` and sets `lines` and `marks`.
+@overflow(wrap)
+fn DecodedPiece.count_lines(mut s: DecodedPiece) {
+	s.marks.clear()
+	let nl = std.simd.u8x32.splat('\n')
+	let lines: u64 = 0
+	let goal = LINES_PER_MARK
+	let n = s.own
+	let at: u64 = 0
+	while at + 32 <= n {
+		let m = (std.simd.u8x32.load(s.text, at) == nl).bitmask()
+		let c = m.popcount().to_u64()
+		if lines + c >= goal {
+			let skip = goal - lines - 1
+			let b = m
+			for _i in 0..skip { b = b & (b - 1) }
+			s.marks.push((at + b.trailing_zeros().to_u64() + 1).to_u32())
+			goal += LINES_PER_MARK
+		}
+		lines += c
+		at += 32
+	}
+	while at < n {
+		if s.text[at] == '\n' {
+			lines += 1
+			if lines == goal {
+				s.marks.push((at + 1).to_u32())
+				goal += LINES_PER_MARK
+			}
+		}
+		at += 1
+	}
+	s.lines = lines
+}
+
+/// Reads `[from, to)` of a file into the start of `buf`. False if the file ends before `to` or cannot be read.
+fn read_range(raw: i32, from: u64, to: u64, mut buf: Vec<u8>) -> bool needs { std.os.Libc } {
+	let want = to - from
+	if buf.len() < want { buf.resize_u8(want, 0) }
+	let fd = std.os.from_raw(raw)
+	let got: u64 = 0
+	let good = true
+	while got < want {
+		let n = try { fd.pread(mut buf.slice_mut(got, want), from + got)? } catch { std.os.Errno { .. } => 0 }
+		if n == 0 {
+			good = false
+			break
+		}
+		got += n
+	}
+	std.os.into_raw(move fd)
+	good
+}
+
+/// Deflate blocks allowed in a BGZF block, far more than any writer makes.
+const MOST_DEFLATE_BLOCKS: u64 = 100000
+
+/// Inflates the BGZF block at `at` to the end of `text` and moves past it. Returns what is wrong with it, or an empty string.
+fn next_block(d: [u8], mut at: u64, mut scratch: std.compress.deflate.InflateScratch, mut text: Vec<u8>) -> str {
+	if !bgzf_at(d, at) {
+		if at + 3 <= d.len() && d[at] == 31 && d[at + 1] == 139 && d[at + 2] == 8 {
+			return "BGZF blocks are followed by plain gzip; unpack the file, or give it as <(zcat FILE)"
+		}
+		return "damaged BGZF block"
+	}
+	let size = bgzf_size(d, at)
+	if at + size > d.len() || size < BGZF_SHORTEST { return "truncated BGZF block" }
+	let plain = std.bytes.load_u32_le(d, at + size - 4).to_u64()
+	let had = text.len()
+	let opts = std.compress.deflate.Options { max_out: BGZF_BLOCK, max_blocks: MOST_DEFLATE_BLOCKS, size_hint: BGZF_BLOCK }
+	let made = std.compress.deflate.inflate_with_scratch_into(d[at + BGZF_HEADER..at + size - 8], opts, mut scratch, mut text) ?? NONE
+	if made != plain { return "damaged BGZF block" }
+	if std.hash.crc32(text.view_of()[had..had + plain]) != std.bytes.load_u32_le(d, at + size - 8) { return "BGZF checksum mismatch" }
+	at += size
+	""
+}
+
+/// Reads the bytes of a job into `raw`. A BGZF block belongs to the range it begins in, so for such files the bytes that the
+/// last one can have behind the range are read too. Returns their number, or NONE if they cannot be read.
+fn Job.read(j: Job, mut raw: Vec<u8>) -> u64 needs { std.os.Libc } {
+	let stop = if j.bgzf { std.num.min(j.size, j.to + BGZF_BLOCK + BGZF_HEADER) } else { j.to }
+	if read_range(j.fd, j.from, stop, mut raw) { stop - j.from } else { NONE }
+}
+
+/// Where the first BGZF block at or after the start of `d` begins, or `last` if it is not before that.
+fn first_block(d: [u8], last: u64) -> u64 {
+	let at: u64 = 0
+	while at < last && !bgzf_at(d, at) { at += 1 }
+	at
+}
+
+/// Decodes one job, into text or, if it is `packed`, into packed reads. Returns what went wrong, or an empty string. Text to pack is
+/// packed block by block, while it lies in the cache; what is left of it waits in `roll`. A piece without the start of a record is
+/// all `head`, as it is a part of one that began earlier.
+fn decode_range(
+	j: Job, packed: bool, mut raw: Vec<u8>, mut scratch: std.compress.deflate.InflateScratch, mut roll: Vec<u8>, mut s: DecodedPiece,
+) -> str needs { std.os.Libc } {
+	s.text.clear()
+	roll.clear()
+	s.end_of_file = j.to == j.size
+	s.from = j.from
+	s.to = j.to
+	s.own = 0
+	let synced = j.from == 0
+	let last = j.to - j.from
+	if !j.bgzf && !packed {
+		if j.read(mut s.text) == NONE { return "cannot read input" }
+		s.text.truncate(last)
+	} else {
+		let len = j.read(mut raw)
+		if len == NONE { return "cannot read input" }
+		let d = raw.view_of()[0..len]
+		let at = if j.bgzf { first_block(d, last) } else { 0 }
+		if j.bgzf { s.from = j.from + at }
+		while at < last {
+			if !packed {
+				let bad = next_block(d, mut at, mut scratch, mut s.text)
+				if bad.len() > 0 { return bad }
+				continue
+			}
+			let had = roll.len()
+			if j.bgzf {
+				let bad = next_block(d, mut at, mut scratch, mut roll)
+				if bad.len() > 0 { return bad }
+			} else {
+				let to = std.num.min(last, at + BGZF_BLOCK)
+				roll.push_bytes(d[at..to])
+				at = to
+			}
+			s.own += roll.len() - had
+			s.reads.feed(mut roll, mut synced)
+		}
+		if j.bgzf { s.to = j.from + at }
+	}
+	if packed {
+		if synced { s.reads.tail.push_bytes(roll) } else { s.reads.head.push_bytes(roll) }
+	} else {
+		s.own = s.text.len()
+		s.count_lines()
+	}
+	""
+}
+
+/// Decodes the files of a stream in order, one piece after the other.
+struct InOrderDecoder {
+	stream: u64, names: Vec<str>, fds: Vec<i32>,
+	/// The number of the next piece, the file at hand, and whether all of them are decoded.
+	order: u64 = 0, file: u64 = 0, done: bool = false,
+	/// About the file at hand: whether its first bytes were looked at, whether it is a gzip file, whether its records have to
+	/// be rewritten, and whether it was read to its end.
+	begun: bool = false, gz: bool = false, rewrite: bool = false, at_end: bool = false,
+	/// Bytes of the file, of which those before `at` are decoded, and their text before it is rewritten.
+	raw: Vec<u8> = [], at: u64 = 0, dec: std.compress.gzip.Decoder, loose: Vec<u8> = [], rewriter: RecordRewriter,
+}
+
+fn InOrderDecoder.new(stream: u64, move names: Vec<str>, move fds: Vec<i32>) -> InOrderDecoder {
+	InOrderDecoder { stream, names, fds, dec: gzip_decoder(), rewriter: RecordRewriter {} }
+}
+
+fn gzip_decoder() -> std.compress.gzip.Decoder {
+	std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+}
+
+/// Bytes of a gzip file that are given to the decoder at a time.
+const GZIP_STEP: u64 = 65536
+
+/// Inflates the next bytes of the gzip file `d` to the end of `text` and moves `at` past them.
+fn gunzip_step(mut dec: std.compress.gzip.Decoder, d: [u8], mut at: u64, mut text: Vec<u8>, path: str) fails { InputError } {
+	let to = std.num.min(d.len(), at + GZIP_STEP)
+	let (used, _made) = try { dec.push_bounded(d[at..to], 0, mut text)? } catch { _ => fail wrong("$path is damaged") }
+	if used == 0 { fail wrong("$path is damaged") }
+	at += used
+}
+
+/// Adds the text that the decoder still holds after the whole file `path`.
+fn gunzip_rest(mut dec: std.compress.gzip.Decoder, mut text: Vec<u8>, path: str) fails { InputError } {
+	loop {
+		let made = try { dec.finish_bounded(0, mut text)? } catch { _ => fail wrong("$path is damaged or truncated") }
+		if made == 0 { return }
+	}
+}
+
+/// Reads more of the file behind what is there; sets `at_end` at its end. False if it cannot be read.
+fn InOrderDecoder.refill(mut s: InOrderDecoder) -> bool needs { std.os.Libc } {
+	let fd = std.os.from_raw(s.fds[s.file])
+	let good = true
+	let n = try { s.raw.read_from_borrowed_fd_upto(fd.borrow(), JOB_BYTES)? } catch { std.os.Errno { .. } => { good = false; 0u64 } }
+	std.os.into_raw(move fd)
+	if n == 0 { s.at_end = true }
+	good
+}
+
+/// Decodes about `want` bytes of text into `piece`, ending at a file's end if that comes first. Returns what is wrong, or
+/// an empty string.
+fn InOrderDecoder.fill(mut s: InOrderDecoder, want: u64, mut piece: DecodedPiece) -> str needs { std.os.Libc } {
+	let file = s.file
+	let bad = s.advance(want, mut piece)
+	if bad.len() > 0 { "${s.names[file]}: $bad" } else { bad }
+}
+
+/// Does what `fill` does, but returns messages without the name of the file.
+fn InOrderDecoder.advance(mut s: InOrderDecoder, want: u64, mut piece: DecodedPiece) -> str needs { std.os.Libc } {
+	piece.text.clear()
+	piece.order = s.order
+	piece.end_of_file = false
+	s.order += 1
+	while piece.text.len() < want && !piece.end_of_file {
+		let bad = s.step(mut piece)
+		if bad.len() > 0 { return bad }
+	}
+	if piece.end_of_file {
+		s.file += 1
+		s.begun = false
+		s.at_end = false
+		if s.file == s.fds.len() { s.done = true }
+	}
+	piece.own = piece.text.len()
+	piece.count_lines()
+	""
+}
+
+/// Looks at the start of the next file to see how to decode it. As a pipe may deliver its first bytes one at a time, it
+/// reads until there are enough of them. Returns what is wrong, or an empty string.
+fn InOrderDecoder.begin_file(mut s: InOrderDecoder) -> str needs { std.os.Libc } {
+	s.raw.clear()
+	s.at = 0
+	while s.raw.len() < BGZF_BLOCK && !s.at_end { if !s.refill() { return "cannot read input" } }
+	let text = first_text(s.raw.view_of()[0..std.num.min(s.raw.len(), BGZF_BLOCK)])
+	let odd = not_reads(s.raw, text)
+	if odd.len() > 0 { return odd }
+	s.rewrite = !four_line(text)
+	s.gz = is_gzip(s.raw)
+	s.dec = gzip_decoder()
+	s.begun = true
+	""
+}
+
+/// Decodes the next bytes of the file at hand and adds their text to `piece`. Returns what is wrong, or an empty string.
+fn InOrderDecoder.step(mut s: InOrderDecoder, mut piece: DecodedPiece) -> str needs { std.os.Libc } {
+	if !s.begun {
+		let bad = s.begin_file()
+		if bad.len() > 0 { return bad }
+	}
+	if s.at >= s.raw.len() && !s.at_end {
+		s.raw.clear()
+		s.at = 0
+		if !s.refill() { return "cannot read input" }
+	}
+	s.loose.clear()
+	let left = s.raw.len() - s.at
+	if s.gz && left > 0 {
+		let d = s.raw.view_of()[s.at..s.at + std.num.min(left, GZIP_STEP)]
+		let (used, _made) = try { s.dec.push_bounded(d, 0, mut s.loose)? } catch { _ => return "damaged or truncated gzip input" }
+		if used == 0 { return "damaged gzip input" }
+		s.at += used
+	} else if s.gz {
+		let made = try { s.dec.finish_bounded(0, mut s.loose)? } catch { _ => return "damaged or truncated gzip input" }
+		if made == 0 { piece.end_of_file = true }
+	} else if left > 0 {
+		s.loose.push_bytes(s.raw.view_of()[s.at..s.raw.len()])
+		s.at = s.raw.len()
+	} else { piece.end_of_file = true }
+	if !s.rewrite {
+		piece.text.push_bytes(s.loose)
+		return ""
+	}
+	s.rewriter.feed(s.loose, mut piece.text)
+	if piece.end_of_file { s.rewriter.flush(mut piece.text) }
+	if s.rewriter.bad { "a record's sequence and quality differ in length" } else { "" }
+}
+
+/// What a line of FASTA or FASTQ can be: the header of a record, a part of its sequence, or a part of its qualities.
+@derive(Copy, Eq)
+enum Expected { Header, Sequence, Qualities }
+
+/// Rewrites FASTA, and FASTQ whose sequences span lines, as four-line records, following
+/// the rules of kseq.h. A missing quality string is written as spaces.
+struct RecordRewriter {
+	/// The record at hand.
+	name: Vec<u8> = [], seq: Vec<u8> = [], qual: Vec<u8> = [],
+	/// The start of a line whose end has not come yet.
+	line: Vec<u8> = [],
+	/// What comes next, and whether a record had qualities of another length than its sequence.
+	next: Expected = Expected.Header, bad: bool = false,
+}
+
+/// Writes the record at hand, if there is one.
+fn RecordRewriter.emit(mut t: RecordRewriter, mut out: Vec<u8>) {
+	if t.next == Expected.Header { return }
+	if t.next == Expected.Qualities && t.qual.len() != t.seq.len() { t.bad = true }
+	out.push('@')
+	out.push_bytes(t.name)
+	out.push('\n')
+	out.push_bytes(t.seq)
+	out.push_bytes(b"\n+\n")
+	if t.qual.len() == t.seq.len() { out.push_bytes(t.qual) } else { for _i in 0..t.seq.len() { out.push(' ') } }
+	out.push('\n')
+	t.next = Expected.Header
+}
+
+/// Takes one line, without its line feed.
+fn RecordRewriter.take_line(mut t: RecordRewriter, whole: [u8], mut out: Vec<u8>) {
+	let line = if t.next == Expected.Header { whole[mark_length(whole)..whole.len()] } else { whole }
+	let n = line.len()
+	if n > 0 && line[n - 1] == '\r' { n -= 1 }
+	if t.next == Expected.Qualities {
+		t.qual.push_bytes(line[0..n])
+		if t.qual.len() >= t.seq.len() { t.emit(mut out) }
+		return
+	}
+	if n == 0 { return }
+	let c = line[0]
+	if c == '>' || c == '@' {
+		t.emit(mut out)
+		t.name.clear()
+		t.seq.clear()
+		t.qual.clear()
+		t.name.push_bytes(line[1..n])
+		t.next = Expected.Sequence
+	} else if t.next == Expected.Sequence {
+		if c == '+' {
+			t.next = Expected.Qualities
+			if t.seq.len() == 0 { t.emit(mut out) }
+		} else { for x in line[0..n] { if x > 32 && x < 127 { t.seq.push(x) } } }
+	}
+}
+
+/// Takes the next bytes of the text, which may end within a line, and adds the records that are complete to `out`.
+fn RecordRewriter.feed(mut t: RecordRewriter, d: [u8], mut out: Vec<u8>) {
+	let at: u64 = 0
+	while at < d.len() {
+		let e = std.bytes.find_byte(d, at, d.len(), '\n')
+		if e == d.len() {
+			t.line.push_bytes(d[at..e])
+			return
+		}
+		if t.line.len() > 0 {
+			t.line.push_bytes(d[at..e])
+			let whole = std.mem.take(mut t.line)
+			t.take_line(whole, mut out)
+		} else { t.take_line(d[at..e], mut out) }
+		at = e + 1
+	}
+}
+
+/// Ends the text: writes the last record.
+fn RecordRewriter.flush(mut t: RecordRewriter, mut out: Vec<u8>) {
+	if t.line.len() > 0 {
+		let whole = std.mem.take(mut t.line)
+		t.take_line(whole, mut out)
+	}
+	t.emit(mut out)
+}

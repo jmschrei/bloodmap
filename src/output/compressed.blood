@@ -1,0 +1,325 @@
+/// Fragments as BGZF, compressed while they are formatted. A line is so much like the one before it
+/// that nothing has to be searched for: what may repeat starts at the same field one line earlier.
+/// All blocks share one set of codes, made for such lines.
+namespace bloodmap
+
+/// Most text and most compressed bytes of a block before the next line starts a new one.
+const PRESS_TEXT: u64 = 65000
+
+const PRESS_BYTES: u64 = 60000
+
+/// Room that a page has at least before a block begins.
+const BLOCK_ROOM: u64 = 131072
+
+/// The farthest a repeat reaches back; two lines are shorter as a rule.
+const FARTHEST: u64 = 512
+
+/// The codes of deflate beside the bytes: for the end of a block, and for the shortest and the longest repeat.
+const BLOCK_END: u64 = 256
+
+const REPEAT_3: u64 = 257
+
+const REPEAT_258: u64 = 285
+
+/// Codes as bits << 8 | their number. `four` has those of four bases, `lens` of a repeat's length with
+/// its extra bits, `fars` of a distance up to 512 with its extra bits; `head` starts every block.
+struct Press {
+	lits: Vec<u64> = [], four: Vec<u64> = [], lens: Vec<u64> = [], fars: Vec<u64> = [],
+	head: Vec<u8> = [], head_bits: u64 = 0, rest: u64 = 0,
+}
+
+/// Code lengths for the given weights by Huffman's method.
+@overflow(wrap)
+fn code_lengths(weights: [u64]) -> Vec<u64> {
+	let n = weights.len()
+	let w: Vec<u64> = []
+	let up: Vec<u64> = Vec.filled<u64>(2 * n, 0)
+	let used: Vec<bool> = Vec.filled<bool>(2 * n, false)
+	for x in weights { w.push(x) }
+	while w.len() < 2 * n - 1 {
+		let (a, b) = (NONE, NONE)
+		for i in 0..w.len() {
+			if used[i] { continue }
+			if a == NONE || w[i] < w[a] { b = a; a = i } else if b == NONE || w[i] < w[b] { b = i }
+		}
+		used[a] = true
+		used[b] = true
+		up[a] = w.len()
+		up[b] = w.len()
+		w.push(w[a] + w[b])
+	}
+	let out: Vec<u64> = []
+	for i in 0..n {
+		let depth: u64 = 0
+		let j = i
+		while j != 2 * n - 2 { j = up[j]; depth += 1 }
+		assert depth <= 15
+		out.push(depth)
+	}
+	out
+}
+
+/// The canonical codes for code lengths, with their bits in the order they are sent.
+@overflow(wrap)
+fn codes_of(lens: [u64]) -> Vec<u64> {
+	let out: Vec<u64> = Vec.filled<u64>(lens.len(), 0)
+	let code: u64 = 0
+	for len in 1..16u64 {
+		for i in 0..lens.len() {
+			if lens[i] != len { continue }
+			out[i] = ((code.reverse_bits() >> (64 - len)) << 8) | len
+			code += 1
+		}
+		code = code << 1
+	}
+	out
+}
+
+/// Adds bits to a header.
+@overflow(wrap)
+fn Press.add(mut p: Press, bits: u64, n: u64) {
+	p.rest = p.rest | (bits << (p.head_bits & 7))
+	let had = p.head_bits & 7
+	p.head_bits += n
+	let left = had + n
+	while left >= 8 {
+		p.head.push((p.rest & 255).to_u8())
+		p.rest = p.rest >> 8
+		left -= 8
+	}
+}
+
+/// Two codes as one.
+@inline(always)
+@overflow(wrap)
+fn join(x: u64, y: u64) -> u64 { ((((y >> 8) << (x & 255)) | (x >> 8)) << 8) | ((x & 255) + (y & 255)) }
+
+/// How often each byte, length code and distance code occurs in 500 lines of real output, with cells or without.
+fn usual_weights(cells: bool) -> (Vec<u64>, Vec<u64>) {
+	let w: Vec<u64> = Vec.filled<u64>(REPEAT_258 + 1, 1)
+	let digits: [u64; 10] = if cells { [123, 244, 215, 162, 142, 130, 126, 125, 125, 125] }
+		else { [140, 300, 215, 170, 160, 160, 145, 145, 145, 140] }
+	for i in 0..10u64 { w[48 + i] = digits[i] }
+	let sizes: [u64; 13] = if cells { [1, 4, 30, 118, 142, 92, 89, 27, 36, 159, 211, 92, 4] }
+		else { [3, 20, 95, 425, 400, 50, 10, 4, 100, 170, 185, 70, 4] }
+	for i in 0..13u64 { w[REPEAT_3 + i] = sizes[i] }
+	if cells { for i in 0..4u64 { w[LETTERS[i].to_u64()] = 1990 } } else { w[43] = 250; w[45] = 250 }
+	w[9] = if cells { 768 } else { 110 }
+	let far: Vec<u64> = Vec.filled<u64>(30, 1)
+	far[9] = if cells { 20 } else { 500 }
+	far[10] = 1000
+	far[11] = 100
+	(w, far)
+}
+
+/// Adds the header of a last block with its own codes. Their lengths `all` are sent with a fixed code, in which a length is sent as
+/// itself and 16 repeats the one before it 3 to 6 times.
+@overflow(wrap)
+fn Press.add_header(mut p: Press, all: [u64], literals: u64) {
+	let sent: Vec<u64> = Vec.filled<u64>(19, 5)
+	for i in 0..13u64 { sent[i + 3] = 4 }
+	let how = codes_of(sent)
+	p.add(5, 3)
+	p.add(literals - 257, 5)
+	p.add(all.len() - literals - 1, 5)
+	p.add(19 - 4, 4)
+	for i in [16u64, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15] { p.add(sent[i], 3) }
+	let i: u64 = 0
+	while i < all.len() {
+		let j = i + 1
+		while j < all.len() && all[j] == all[i] { j += 1 }
+		p.add(how[all[i]] >> 8, how[all[i]] & 255)
+		let left = j - i - 1
+		while left >= 3 {
+			let n = std.num.min(left, 6)
+			p.add(how[16] >> 8, how[16] & 255)
+			p.add(n - 3, 2)
+			left -= n
+		}
+		for _k in 0..left { p.add(how[all[i]] >> 8, how[all[i]] & 255) }
+		i = j
+	}
+}
+
+/// The `n` lowest bits of `x` as a code.
+@overflow(wrap)
+fn extra_bits(x: u64, n: u64) -> u64 { ((x & ((1u64 << n) - 1)) << 8) | n }
+
+/// The codes for output with cells or without.
+@overflow(wrap)
+fn Press.new(cells: bool) -> Press {
+	let p = Press {}
+	let (w, far) = usual_weights(cells)
+	let all = code_lengths(w)
+	p.lits = codes_of(all)
+	let far_lengths = code_lengths(far)
+	let dist = codes_of(far_lengths)
+	let base = [p.lits[65], p.lits[67], p.lits[71], p.lits[84]]
+	for i in 0..256u64 { p.four.push(join(join(join(base[i >> 6], base[(i >> 4) & 3]), base[(i >> 2) & 3]), base[i & 3])) }
+	for i in 0..259u64 {
+		if i < 3 { p.lens.push(0); continue }
+		if i == 258 { p.lens.push(p.lits[REPEAT_258]); continue }
+		let x = i - 3
+		let extra = if x < 8 { 0 } else { 61 - x.leading_zeros() }
+		p.lens.push(join(p.lits[REPEAT_3 + 4 * extra + (x >> extra)], extra_bits(x, extra)))
+	}
+	p.fars.push(0)
+	for x in 0..FARTHEST {
+		let extra = if x < 4 { 0 } else { 62 - x.leading_zeros() }
+		p.fars.push(join(dist[2 * extra + (x >> extra)], extra_bits(x, extra)))
+	}
+	all.append_copy(far_lengths)
+	p.add_header(all, w.len())
+	p
+}
+
+/// A block being made: bits not yet stored, where they go, and the text they stand for.
+@derive(Copy)
+struct Flow { bits: u64 = 0, n: u64 = 0, to: u64 = 0, start: u64 = 0 }
+
+/// Adds a code. Eight bytes must be free at `f.to`.
+@inline(always)
+@overflow(wrap)
+fn Flow.put(mut f: Flow, mut out: [u8], x: u64) {
+	f.bits = f.bits | ((x >> 8) << f.n)
+	f.n += x & 255
+	std.bytes.store_u64_le_slice(mut out, f.to, f.bits)
+	f.to += f.n >> 3
+	f.bits = f.bits >> (f.n & 56)
+	f.n = f.n & 7
+}
+
+/// Sends `t[at..end]`, the first part of it as a repeat of what is `far` bytes before, if that is alike.
+@inline(always)
+@overflow(wrap)
+fn Flow.field(mut f: Flow, p: Press, t: [u8], mut out: [u8], from: u64, end: u64, far: u64) {
+	let at = from
+	if far > 0 && far <= FARTHEST {
+		let x = std.bytes.load_u64_le(t, at) ^ std.bytes.load_u64_le(t, at - far)
+		let same = x.trailing_zeros() >> 3
+		if same == 8 {
+			while at + same < end && t[at + same] == t[at + same - far] { same += 1 }
+		}
+		same = std.num.min(std.num.min(same, end - at), 258)
+		if same >= 3 {
+			f.put(mut out, p.lens[same])
+			f.put(mut out, p.fars[far])
+			at += same
+		}
+	}
+	while at + 3 <= end {
+		f.put(mut out, join(join(p.lits[t[at].to_u64()], p.lits[t[at + 1].to_u64()]), p.lits[t[at + 2].to_u64()]))
+		at += 3
+	}
+	while at < end {
+		f.put(mut out, p.lits[t[at].to_u64()])
+		at += 1
+	}
+}
+
+/// Begins a block.
+@overflow(wrap)
+fn Flow.open(mut f: Flow, p: Press, mut out: [u8]) {
+	f.start = f.to
+	let magic: [u8; 18] = [31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 0, 0]
+	for i in 0..18u64 { out[f.to + i] = magic[i] }
+	f.to += 18
+	for i in 0..p.head.len() { out[f.to + i] = p.head[i] }
+	f.to += p.head.len()
+	f.bits = p.rest
+	f.n = p.head_bits & 7
+}
+
+/// Ends a block that stands for `t[0..len]`.
+@overflow(wrap)
+fn Flow.close(mut f: Flow, p: Press, t: [u8], len: u64, mut out: [u8]) {
+	f.put(mut out, p.lits[BLOCK_END])
+	if f.n > 0 { f.to += 1 }
+	std.bytes.store_u32_le_slice(mut out, f.to, std.hash.crc32(t[0..len]))
+	std.bytes.store_u32_le_slice(mut out, f.to + 4, len.to_u32())
+	f.to += 8
+	std.bytes.store_u16_le_slice(mut out, f.start + 16, (f.to - f.start - 1).to_u16())
+	f.bits = 0
+	f.n = 0
+}
+
+/// The empty block that ends a BGZF file.
+fn press_end() -> Vec<u8> { [31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+/// Where the fields of the line before stand in the text of a block, for the repeats of the next: its start, the ends of its first
+/// and second position, and its last field, which is sent with the line after it. 0 without such a line.
+@derive(Copy)
+struct Before { line: u64 = 0, mid: u64 = 0, end: u64 = 0, tail: u64 = 0 }
+
+/// Whether the text from `a` to the line end is that from `b` on, for texts of `n` bytes, of which four are compared.
+@inline(always)
+@overflow(wrap)
+fn same_tail(t: [u8], a: u64, b: u64, n: u64) -> bool {
+	(std.bytes.load_u32_le(t, a) ^ std.bytes.load_u32_le(t, b)) << (32 - 8 * std.num.min(n, 4)).to_u32() == 0
+}
+
+/// Like `write_lines`, with BGZF as the page's text. A line is sent as the end of the line before with its own
+/// first position, as one repeat if the copies are the same, then its second position, then the rest without the copies.
+@overflow(wrap)
+fn Worker.press_lines(mut k: Worker, s: Style, mut b: Sorted, mut page: Page, lay: Layout, t: Digits, p: Press) {
+	let line = s.line(b, lay)
+	let room = 2 * line + 4096
+	if page.text.len() < std.num.max(room, LARGE / 8) { page.text = Vec.filled<u8>(std.num.max(room, LARGE / 8), 0) }
+	k.lines.resize_u8(PRESS_TEXT + 2 * line + 64, 0)
+	let most = PRESS_BYTES - std.num.min(2 * line, PRESS_BYTES)
+	let f = Flow {}
+	let at: u64 = 0
+	let open = false
+	let old = Before {}
+	let sent: u64 = 0
+	while k.next_line(mut b, s, lay) {
+		if open && (at + line > PRESS_TEXT || f.to - f.start > most) {
+			f.field(p, k.lines, mut page.text.view_of_mut(), sent, at, 0)
+			f.close(p, k.lines, at, mut page.text.view_of_mut())
+			open = false
+		}
+		if !open {
+			if page.text.len() < f.to + BLOCK_ROOM + room { page.text.resize_u8(2 * (f.to + BLOCK_ROOM) + room, 0) }
+			f.open(p, mut page.text.view_of_mut())
+			at = 0
+			sent = 0
+			old = Before {}
+			open = true
+		}
+		let tail = sent
+		let from = at
+		let x = s.put_line(t, mut k.lines.view_of_mut(), at, b, lay, k.label)
+		at = x.next
+		if s.tabix.len() > 0 {
+			let (start, stop) = b.ends(lay)
+			page.tabix.add(b.seq, start, stop, (f.start << 16) | from)
+		}
+		if old.tail > 0 && from - tail == old.line - old.tail && same_tail(k.lines, tail, old.tail, from - tail) {
+			f.field(p, k.lines, mut page.text.view_of_mut(), tail, x.mid, tail - old.tail)
+		} else if from > 0 {
+			f.field(p, k.lines, mut page.text.view_of_mut(), tail, from - 1, 0)
+			f.field(p, k.lines, mut page.text.view_of_mut(), from - 1, x.mid, if old.line > 0 { from - old.line } else { 0 })
+		} else { f.field(p, k.lines, mut page.text.view_of_mut(), 0, x.mid, 0) }
+		f.field(p, k.lines, mut page.text.view_of_mut(), x.mid, x.end, if old.mid > 0 { x.mid - old.mid } else { 0 })
+		if s.cells && s.names.len == 0 {
+			f.put(mut page.text.view_of_mut(), p.lits[TAB.to_u64()])
+			let c = b.code << (64 - 2 * s.bc_len)
+			let i: u64 = 0
+			while i + 4 <= s.bc_len {
+				f.put(mut page.text.view_of_mut(), p.four[c >> 56])
+				c = c << 8
+				i += 4
+			}
+			f.field(p, k.lines, mut page.text.view_of_mut(), x.end + 1 + i, x.tail, 0)
+		} else { f.field(p, k.lines, mut page.text.view_of_mut(), x.end, x.tail, if old.end > 0 { x.end - old.end } else { 0 }) }
+		old = Before { line: from, mid: x.mid, end: x.end, tail }
+		sent = x.tail
+		page.kept += 1
+	}
+	if open {
+		f.field(p, k.lines, mut page.text.view_of_mut(), sent, at, 0)
+		f.close(p, k.lines, at, mut page.text.view_of_mut())
+	}
+	page.len = f.to
+	page.tabix.end(f.to << 16)
+}

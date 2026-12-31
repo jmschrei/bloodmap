@@ -1,0 +1,394 @@
+/// Writing the signal as a bigWig file: the runs of all bases, encoded by many threads and written in order, then their
+/// index and the summaries for browsers. The chromosome tree comes before the runs, as its size is known at the start.
+///
+/// Every base is in the file, those without a cut as 0, so that averages over a region count them.
+namespace bloodmap
+
+const BIGWIG_MAGIC: u32 = 0x888FFC26
+const NAMES_MAGIC: u32 = 0x78CA8C91
+const INDEX_MAGIC: u32 = 0x2468ACE0
+
+/// Runs in a section, which is compressed as one, and the bytes of its header and of a run.
+const SECTION_RUNS: u64 = 1024
+const SECTION_HEADER: u64 = 24
+const RUN_BYTES: u64 = 12
+
+/// The kind of a section whose runs each have a start and an end.
+const RUNS: u32 = 1
+
+/// Items of a node in the tree of names and in the indexes, at most.
+const NODE_ITEMS: u64 = 256
+
+/// Bases of a bin in the finest summary, a divisor of `SPAN_BASES`; how many bins make one of the next; and the number of
+/// summaries at most.
+const BIN_BASES: u64 = 1024
+const BINS_JOINED: u64 = 4
+const MOST_SUMMARIES: u64 = 7
+
+/// Bins in a block of a summary, and the bytes of each.
+const BLOCK_BINS: u64 = 1024
+const BIN_BYTES: u64 = 32
+
+/// Where the figures of the whole file and the tree of names begin: behind the header and the list of summaries.
+const TOTAL_AT: u64 = 64 + 24 * MOST_SUMMARIES
+const NAMES_AT: u64 = TOTAL_AT + 40
+
+/// A compressed section or block: what it covers and its bytes in the file.
+@derive(Copy)
+struct Section { seq: u64, start: u64, end: u64, size: u64 }
+
+/// Least and largest value, sum and sum of squares over the bases of a bin.
+@derive(Copy)
+struct Bin { low: u32 = 4294967295, high: u32 = 0, sum: u64 = 0, squares: u64 = 0 }
+
+/// The encoded runs of a span and the bins of the finest summary.
+struct EncodedRuns { bytes: Vec<u8> = [], sections: Vec<Section> = [], bins: Vec<Bin> = [] }
+
+/// A bigWig file being written. The next section belongs at byte `end`.
+struct BigWig { path: str, fd: i32, end: u64 = 0, begin: u64 = 0, sections: Vec<Section> = [], bins: Vec<Bin> = [], good: bool = true }
+
+/// Opens the file and writes the tree of names.
+fn BigWig.open(mut outs: Outputs, path: str, lay: Layout) -> BigWig needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let f = BigWig { path: path.clone(), fd: outs.open(path)?.raw, end: NAMES_AT }
+	f.append(names_tree(lay))
+	f.begin = f.end + 8
+	f.end = f.begin
+	f
+}
+
+/// Stands for a file where none is wanted; nothing may be written to it.
+fn BigWig.none() -> BigWig { BigWig { path: "", fd: -1 } }
+
+/// Writes the next bytes of the file.
+fn BigWig.append(mut f: BigWig, d: [u8]) needs { std.os.Libc } {
+	if !write_range(f.fd, f.end, d, true) { f.good = false }
+	f.end += d.len()
+}
+
+@overflow(wrap)
+fn Bin.add(mut b: Bin, v: u64, bases: u64) {
+	b.low = std.num.min(b.low, v.to_u32())
+	b.high = std.num.max(b.high, v.to_u32())
+	b.sum += v * bases
+	b.squares += v * v * bases
+}
+
+@overflow(wrap)
+fn Bin.join(mut b: Bin, x: Bin) {
+	b.low = std.num.min(b.low, x.low)
+	b.high = std.num.max(b.high, x.high)
+	b.sum += x.sum
+	b.squares += x.squares
+}
+
+/// Adds `[from, to)` with the value `v` to the bins of a span, whose first base is 0 here.
+fn EncodedRuns.count(mut w: EncodedRuns, from: u64, to: u64, v: u64) {
+	let at = from
+	while at < to {
+		let i = at / BIN_BASES
+		if i == w.bins.len() { w.bins.push(Bin {}) }
+		let stop = std.num.min(to, (i + 1) * BIN_BASES)
+		let b = w.bins[i]
+		b.add(v, stop - at)
+		w.bins[i] = b
+		at = stop
+	}
+}
+
+/// Encodes the number of cuts over each base of span `c`, which lies on sequence `seq` with its first base at `begin`. `windows` has
+/// the base of each cut.
+@overflow(wrap)
+fn CutCollector.put_all_runs(mut m: CutCollector, c: GenomeSpan, seq: u64, begin: u64, mut out: EncodedRuns) {
+	let size = m.windows.len()
+	let (i, j) = (0u64, 0u64)
+	let (x, from, v) = (c.from, c.from, 0u64)
+	m.chunk.clear()
+	loop {
+		while i < size && m.windows[i] <= x { i += 1 }
+		while j < size && m.windows[j] + 1 <= x { j += 1 }
+		if x >= c.to || i - j != v {
+			if x > from {
+				m.put_run(seq, from - begin, x - begin, v, mut out)
+				out.count(from - c.from, x - c.from, v)
+			}
+			from = x
+			v = i - j
+		}
+		if x >= c.to { break }
+		x = c.to
+		if i < size && m.windows[i] < x { x = m.windows[i] }
+		if j < size && m.windows[j] + 1 < x { x = m.windows[j] + 1 }
+	}
+	if m.chunk.len() > 0 { m.end_section(seq, c.to - begin, mut out) }
+}
+
+/// Appends a run to the section at hand, and ends that when it is full.
+@inline
+fn CutCollector.put_run(mut m: CutCollector, seq: u64, from: u64, to: u64, v: u64, mut out: EncodedRuns) {
+	if m.chunk.len() == 0 {
+		m.chunk.push_u32_le(seq.to_u32())
+		m.chunk.push_u32_le(from.to_u32())
+		for _k in 0..4u64 { m.chunk.push_u32_le(0) }
+	}
+	m.chunk.push_u32_le(from.to_u32())
+	m.chunk.push_u32_le(to.to_u32())
+	m.chunk.push_u32_le(v.to_f32().to_bits())
+	if m.chunk.len() == SECTION_HEADER + SECTION_RUNS * RUN_BYTES { m.end_section(seq, to, mut out) }
+}
+
+/// Completes the header of the section at hand, which ends at base `end`, and compresses it.
+fn CutCollector.end_section(mut m: CutCollector, seq: u64, end: u64, mut out: EncodedRuns) {
+	let runs = (m.chunk.len() - SECTION_HEADER) / RUN_BYTES
+	m.chunk.put_u32_le(8, end.to_u32())
+	m.chunk.put_u32_le(20, RUNS | (runs.to_u32() << 16))
+	let start = std.bytes.load_u32_le(m.chunk, 4).to_u64()
+	m.compress_chunk()
+	out.bytes.push_bytes(m.packed)
+	out.sections.push(Section { seq, start, end, size: m.packed.len() })
+	m.chunk.clear()
+}
+
+/// The numbers of nodes in each level of a tree over `n` items, with at most `most` below a node. The leaves come first.
+fn tree_levels(n: u64, most: u64) -> Vec<u64> {
+	let out: Vec<u64> = []
+	let nodes = (n + most - 1) / most
+	while nodes > 1 { out.push(nodes); nodes = (nodes + most - 1) / most }
+	out.push(1)
+	out
+}
+
+/// The tree that finds the number and the length of a sequence by its name, to be written at byte `NAMES_AT`. All nodes have the same size.
+fn names_tree(lay: Layout) -> Vec<u8> {
+	let n = lay.names.len()
+	let order: Vec<(str, u64)> = []
+	let key: u64 = 1
+	for i in 0..n {
+		order.push((std.text.from_utf8_lossy(lay.names[i]), i))
+		key = std.num.max(key, lay.names[i].len())
+	}
+	order.sort_unstable()
+	let most = std.num.min(n, NODE_ITEMS)
+	let node = 4 + most * (key + 8)
+	let levels = tree_levels(n, most)
+	let out: Vec<u8> = []
+	out.push_u32_le(NAMES_MAGIC)
+	out.push_u32_le(most.to_u32())
+	out.push_u32_le(key.to_u32())
+	out.push_u32_le(8)
+	out.push_u64_le(n)
+	out.push_u64_le(0)
+	let below = NAMES_AT + out.len()
+	let level = levels.len()
+	while level > 0 {
+		level -= 1
+		below += levels[level] * node
+		let leaf = level == 0
+		let items = if leaf { n } else { levels[level - 1] }
+		let names_below: u64 = 1
+		for _k in 0..level { names_below *= most }
+		for i in 0..levels[level] {
+			let end = out.len() + node
+			let to = std.num.min(items, (i + 1) * most)
+			out.push(if leaf { 1 } else { 0 })
+			out.push(0)
+			out.push_u16_le((to - i * most).to_u16())
+			for j in i * most..to {
+				let seq = order[j * names_below].1
+				out.push_bytes(lay.names[seq])
+				for _k in lay.names[seq].len()..key { out.push(0) }
+				if leaf {
+					out.push_u32_le(seq.to_u32())
+					out.push_u32_le(lay.lens[seq].to_u32())
+				} else { out.push_u64_le(below + j * node) }
+			}
+			while out.len() < end { out.push(0) }
+		}
+	}
+	out
+}
+
+/// The index of sections that lie one after another from byte `begin` on, to be written at byte `at`. `per_section` is the number of
+/// items in one, as the format wants it.
+fn section_index(sections: [Section], begin: u64, at: u64, per_section: u32) -> Vec<u8> {
+	let n = sections.len()
+	let levels = tree_levels(n, NODE_ITEMS)
+	let out: Vec<u8> = []
+	out.push_u32_le(INDEX_MAGIC)
+	out.push_u32_le(NODE_ITEMS.to_u32())
+	out.push_u64_le(n)
+	put_extent(mut out, sections[0], sections[n - 1])
+	out.push_u64_le(at)
+	out.push_u32_le(per_section)
+	out.push_u32_le(0)
+	let place = begin
+	let level = levels.len()
+	while level > 0 {
+		level -= 1
+		let leaf = level == 0
+		let items = if leaf { n } else { levels[level - 1] }
+		let below = at + out.len() + 4 * levels[level] + items * (if leaf { 32 } else { 24 })
+		let node_below = 4 + NODE_ITEMS * (if level == 1 { 32 } else { 24 })
+		let sections_below: u64 = 1
+		for _k in 0..level { sections_below *= NODE_ITEMS }
+		for i in 0..levels[level] {
+			let to = std.num.min(items, (i + 1) * NODE_ITEMS)
+			out.push(if leaf { 1 } else { 0 })
+			out.push(0)
+			out.push_u16_le((to - i * NODE_ITEMS).to_u16())
+			for j in i * NODE_ITEMS..to {
+				let last = std.num.min(n, (j + 1) * sections_below) - 1
+				put_extent(mut out, sections[j * sections_below], sections[last])
+				out.push_u64_le(if leaf { place } else { below + j * node_below })
+				if leaf { out.push_u64_le(sections[j].size); place += sections[j].size }
+			}
+		}
+	}
+	out
+}
+
+/// Appends where section `a` begins and where section `b` ends.
+fn put_extent(mut out: Vec<u8>, a: Section, b: Section) {
+	out.push_u32_le(a.seq.to_u32())
+	out.push_u32_le(a.start.to_u32())
+	out.push_u32_le(b.seq.to_u32())
+	out.push_u32_le(b.end.to_u32())
+}
+
+/// Joins the bins of a summary to those of the next; `bases` is the size of the new ones.
+fn join_bins(lay: Layout, bins: [Bin], bases: u64) -> Vec<Bin> {
+	let out: Vec<Bin> = []
+	let from: u64 = 0
+	for len in lay.lens {
+		let to = from + (len + bases / BINS_JOINED - 1) / (bases / BINS_JOINED)
+		while from < to {
+			let b = Bin {}
+			for i in from..std.num.min(from + BINS_JOINED, to) { b.join(bins[i]) }
+			out.push(b)
+			from = std.num.min(from + BINS_JOINED, to)
+		}
+	}
+	out
+}
+
+/// Encodes the bins from number `first` on that `s` covers.
+fn CutCollector.put_bins(mut m: CutCollector, s: Section, bins: [Bin], first: u64, bases: u64) {
+	m.chunk.clear()
+	let (at, i) = (s.start, first)
+	while at < s.end {
+		let to = std.num.min(at + bases, s.end)
+		let b = bins[i]
+		m.chunk.push_u32_le(s.seq.to_u32())
+		m.chunk.push_u32_le(at.to_u32())
+		m.chunk.push_u32_le(to.to_u32())
+		m.chunk.push_u32_le((to - at).to_u32())
+		m.chunk.push_u32_le(b.low.to_f32().to_bits())
+		m.chunk.push_u32_le(b.high.to_f32().to_bits())
+		m.chunk.push_u32_le(b.sum.to_f32().to_bits())
+		m.chunk.push_u32_le(b.squares.to_f32().to_bits())
+		at = to
+		i += 1
+	}
+	m.compress_chunk()
+}
+
+/// Writes a summary and its index. Returns where both begin.
+fn BigWig.put_summary(mut f: BigWig, mut workers: Vec<Worker>, lay: Layout, bins: [Bin], bases: u64) -> (u64, u64)
+	needs { std.os.Libc, std.tasks.Tasks }
+{
+	let blocks: Vec<Section> = []
+	let first: Vec<u64> = []
+	let bin: u64 = 0
+	for seq in 0..lay.lens.len() {
+		let start: u64 = 0
+		while start < lay.lens[seq] {
+			let end = std.num.min(start + BLOCK_BINS * bases, lay.lens[seq])
+			blocks.push(Section { seq, start, end, size: 0 })
+			first.push(bin)
+			bin += (end - start + bases - 1) / bases
+			start = end
+		}
+	}
+	let done = std.sync.Mutex.new(Vec.filled<Vec<u8>>(blocks.len(), []))
+	let next = std.sync.Atomic.new<u64>(0)
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let i: u64 = 0
+		while ws[0].claim(next, blocks.len(), mut i) {
+			ws[0].cuts.put_bins(blocks[i], bins, first[i], bases)
+			let mine = ws[0].cuts.packed.clone()
+			done.with({ mut d => d[i] = move mine })
+		}
+	})
+	let packed = std.sync.Mutex.into_inner(move done)
+	let begin = f.end
+	let out: Vec<u8> = []
+	out.push_u32_le(bins.len().to_u32())
+	for i in 0..blocks.len() {
+		let b = blocks[i]
+		b.size = packed[i].len()
+		blocks[i] = b
+		out.push_bytes(packed[i])
+	}
+	f.append(out)
+	let index = f.end
+	f.append(section_index(blocks, begin + 4, index, BLOCK_BINS.to_u32()))
+	(begin, index)
+}
+
+/// Writes what follows the runs, then the header.
+fn BigWig.finish(
+	mut f: BigWig, mut workers: Vec<Worker>, lay: Layout,
+) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let index = f.end
+	f.append(section_index(f.sections, f.begin, index, 1))
+	let total = Bin {}
+	let bases: u64 = 0
+	for b in f.bins { total.join(b) }
+	for len in lay.lens { bases += len }
+	let bins = std.mem.take(mut f.bins)
+	let size = BIN_BASES
+	let list: Vec<u8> = []
+	let summaries: u64 = 0
+	loop {
+		let (data, own) = f.put_summary(mut workers, lay, bins, size)
+		list.push_u32_le(size.to_u32())
+		list.push_u32_le(0)
+		list.push_u64_le(data)
+		list.push_u64_le(own)
+		summaries += 1
+		if summaries == MOST_SUMMARIES || !lay.has_longer(size) { break }
+		size *= BINS_JOINED
+		bins = join_bins(lay, bins, size)
+	}
+	let last: Vec<u8> = []
+	last.push_u32_le(BIGWIG_MAGIC)
+	f.append(last)
+	let h: Vec<u8> = []
+	h.push_u32_le(BIGWIG_MAGIC)
+	h.push_u16_le(4)
+	h.push_u16_le(summaries.to_u16())
+	h.push_u64_le(NAMES_AT)
+	h.push_u64_le(f.begin - 8)
+	h.push_u64_le(index)
+	h.push_u32_le(0)
+	h.push_u64_le(0)
+	h.push_u64_le(TOTAL_AT)
+	h.push_u32_le((BLOCK_BINS * BIN_BYTES).to_u32())
+	h.push_u64_le(0)
+	h.push_bytes(list)
+	while h.len() < TOTAL_AT { h.push(0) }
+	h.push_u64_le(bases)
+	h.push_u64_le(total.low.to_f64().to_bits())
+	h.push_u64_le(total.high.to_f64().to_bits())
+	h.push_u64_le(total.sum.to_f64().to_bits())
+	h.push_u64_le(total.squares.to_f64().to_bits())
+	let count: Vec<u8> = []
+	count.push_u64_le(f.sections.len())
+	let good = f.good && write_range(f.fd, 0, h, true) && write_range(f.fd, f.begin - 8, count, true)
+	if !closed(f.fd) || !good { fail wrong("cannot write ${f.path}") }
+}
+
+/// Whether a sequence has more than `bases` bases.
+fn Layout.has_longer(lay: Layout, bases: u64) -> bool {
+	for len in lay.lens { if len > bases { return true } }
+	false
+}

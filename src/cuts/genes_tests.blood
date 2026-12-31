@@ -1,0 +1,157 @@
+/// Tests of reading genes.
+namespace bloodmap
+
+test "files of genes are known by their names" {
+	for x in ["a.gtf", "a.GTF.gz", "a.gff", "a.gff3", "a.gff3.gz"] { assert names_genes(x) }
+	for x in ["a.bed", "gtf", "a.gtf.bz2", "a.gtf.txt", "a.gz"] { assert !names_genes(x) }
+}
+
+test "spaces and quotes around a text are left out" {
+	let d = std.bytes.of_str("  \"a \"b\" \r")
+	assert bare(d, 0, d.len()) == (3, 7) && bare(d, 0, 2) == (2, 2) && bare(d, 4, 4) == (4, 4)
+}
+
+/// The value of the first of `keys` in the text `d`.
+fn genes_value(d: str, keys: [str]) -> str { attribute(std.bytes.of_str(d), 0, d.len(), keys) }
+
+test "attributes are found in the forms of GTF and of GFF3" {
+	let gtf = "gene_id \"G1\"; gene_name \"A b\"; level 2;"
+	assert genes_value(gtf, ["gene_id"]) == "G1" && genes_value(gtf, ["gene_name"]) == "A b" && genes_value(gtf, ["level"]) == "2"
+	let gff = "ID=gene:G1;Name=x=y;gene=z\r"
+	assert genes_value(gff, ["ID"]) == "gene:G1" && genes_value(gff, ["Name"]) == "x=y" && genes_value(gff, ["gene"]) == "z"
+}
+
+test "the first key that is there counts, and only whole keys do" {
+	assert genes_value("Name=b;gene_name=a", ["gene_name", "Name"]) == "a"
+	assert genes_value("gene=c;Name=b", ["gene_name", "Name", "gene"]) == "b"
+	assert genes_value("gene_id=c;xgene=b", ["gene"]) == "" && genes_value("gene", ["gene"]) == "" && genes_value("", ["gene"]) == ""
+	assert genes_value("ID=;Name=b", ["ID"]) == ""
+	let d = std.bytes.of_str("ID=a;ID=b;ID=c")
+	assert attribute(d, 5, 9, ["ID"]) == "b"
+}
+
+test "a line has nine fields, the last with all that follows" {
+	let d = std.bytes.of_str("xc\ts\tgene\t1\t2\t.\t+\t.\ta\tb")
+	let (f, n) = gtf_fields(d, 1, d.len())
+	assert n == 9 && f[0] == (1, 2) && f[2] == (5, 9) && f[8] == (d.len() - 3, d.len())
+	let short = std.bytes.of_str("c\ts\t")
+	let (g, m) = gtf_fields(short, 0, short.len())
+	assert m == 3 && g[2] == (4, 4)
+}
+
+test "a GTF file is known by its first line that is no comment" {
+	assert is_gtf(std.bytes.of_str("#!x\n\nchr1\ts\tgene\t1\t2\t.\t+\t.\tx\nrubbish\n"))
+	for x in ["", "#x\n", "chr1\t1\t2\n", "chr1\t5\t9\t1\t2\t0\t5\t9\tx\n", "chr1\ts\tgene\tx\t2\t.\t+\t.\tx\n",
+		"chr1\ts\tgene\t1\ty\t.\t+\t.\tx\n",
+		"chr1\ts\tgene\t1\t2\t.\t+\t.\n"] {
+		assert !is_gtf(std.bytes.of_str(x))
+	}
+}
+
+test "a word is found as by comparing it at each place" (seed: u64) {
+	let r = seed
+	let d: Vec<u8> = []
+	for _i in 0..60u64 { d.push(if signal_random(mut r, 3) == 0 { 'a' } else { 'b' }) }
+	for word in ["a", "ab", "aba", "bbbab", "aabaab"] {
+		let w = std.bytes.of_str(word)
+		for from in 0..60u64 {
+			let to = from + signal_random(mut r, 61 - from)
+			let want = false
+			for at in from..to {
+				if at + w.len() > to { break }
+				let same = true
+				for k in 0..w.len() { if d[at + k] != w[k] { same = false } }
+				if same { want = true }
+			}
+			assert holds(d, from, to, w) == want
+		}
+	}
+}
+
+/// The genes of a text as "id name start end strand" from the first base of chr1, and what is said on the standard error or the message.
+fn genes_read(text: str) -> (Vec<str>, str) {
+	let lay = signal_layout(["chr1", "chr2"], [1000, 500])
+	let out: Vec<str> = []
+	provide { std.sys.Stdio.Capture } {
+		let said = try {
+			for x in read_genes("g", std.bytes.of_str(text), lay)? {
+				let first = lay.starts[0] + ORIGIN
+				out.push("${x.id} ${x.name} ${x.start - first} ${x.end - first} ${x.minus}")
+			}
+			std.sys.Stdio.Capture.stderr_text() ?? "?"
+		} catch { InputError { message } => message.clone() }
+		(out, said)
+	}
+}
+
+test "genes have their first base counted from 0, their strand, and their name or else their number" {
+	let text = "#x\nchr1\ts\tgene\t1\t1000\t.\t-\t.\tgene_id \"G1\"; gene_name \"A\";\nchr1\ts\texon\t0\tx\t.\t+\t.\tx\n"
+	let (genes, said) = genes_read("$text\nchr1\ts\tgene\t5\t5\t.\t+\t.\tID=G2\n")
+	assert genes == ["G1 A 0 1000 true", "G2 G2 4 5 false"] && said == "Using 2 genes of g.\n"
+}
+
+/// A line of a file of genes.
+fn genes_line(seq: str, kind: str, about: str) -> str { "$seq\ts\t$kind\t11\t20\t.\t+\t.\t$about\n" }
+
+test "genes that code for proteins are preferred to others, and genes to transcripts" {
+	let coding = genes_line("chr1", "gene", "ID=c;biotype=protein_coding")
+	let other = genes_line("chr1", "gene", "ID=o;biotype=lncRNA")
+	let transcript = genes_line("chr1", "transcript", "gene_id=x;transcript_id=t;biotype=protein_coding")
+	assert genes_read("$transcript$other$coding$transcript") == (["c c 10 20 false"], "Using 1 protein-coding genes of g.\n")
+	assert genes_read("$coding$transcript").0 == ["c c 10 20 false"]
+	assert genes_read("$transcript$other$transcript") == (["o o 10 20 false"], "Using 1 genes of g.\n")
+	assert genes_read("$transcript$transcript") == (["t t 10 20 false", "t t 10 20 false"], "Using 2 transcripts of g.\n")
+	for kind in ["genx", "transcripx", "mRNA"] { assert genes_read(genes_line("chr1", kind, "ID=x")).0.len() == 0 }
+}
+
+test "genes on sequences that are not in the index are left out with a note" {
+	let (known, unknown) = (genes_line("chr1", "gene", "ID=a"), genes_line("chr9", "gene", "ID=b"))
+	let (genes, said) = genes_read("$unknown$known$unknown")
+	assert genes.len() == 1
+	assert said == "Note: 2 genes and transcripts of g are on sequences that are not in the index.\nUsing 1 genes of g.\n"
+	assert genes_read("$known$unknown").1.starts_with("Note: 1 genes")
+	assert genes_read(unknown).1 == "g holds no gene on a sequence of the index"
+}
+
+test "lines that cannot be genes are named with their number" {
+	assert genes_read("chr1\ts\tgene\t1\t2\t.\t+\t.\n").1 == "g, line 1: not a line of a GTF or GFF3 file"
+	for x in ["0\t5", "x\t5", "5\tx", "6\t5", "-1\t5"] {
+		assert genes_read("#\nchr1\ts\tgene\t$x\t.\t+\t.\tID=a\n").1 == "g, line 2: not the place of a gene"
+	}
+	let far = genes_read("chr2\ts\tgene\t5\t501\t.\t+\t.\tID=a\n").1
+	assert far == "g, line 1: ends behind the end of its sequence; is it for another genome?"
+	assert genes_read("chr2\ts\tgene\t5\t500\t.\t+\t.\tID=a\n").0.len() == 1
+}
+
+test "a gene's cuts are those in it and in the 2000 bases before it, on its sequence" {
+	let lay = signal_layout(["a", "chrM", "b"], [10000, 100, 9000])
+	let (a, m, b) = (lay.starts[0] + ORIGIN, lay.starts[1] + ORIGIN, lay.starts[2] + ORIGIN)
+	let genes: Vec<Gene> = []
+	for (start, end, minus) in [(b + 5000, b + 7500, true), (b + 5000, b + 6000, true), (m + 5, m + 50, false), (a + 5000, a + 6000, false),
+		(a + 1999, a + 3000, false)] {
+		genes.push(Gene { start, end, minus, id: "", name: "" })
+	}
+	let (areas, which) = gene_areas(genes, lay, 1)
+	assert which == [4, 3, 1, 0]
+	assert areas[0].start == a && areas[0].end == a + 3000 && areas[1].start == a + 3000 && areas[1].end == a + 6000
+	assert areas[2].start == b + 5000 && areas[2].end == b + 8000 && areas[3].start == b + 5000 && areas[3].end == b + 9000
+}
+
+test "a semicolon between quotes belongs to a value" {
+	assert genes_value("gene_name \"c;d\"; x \"y\"", ["gene_name"]) == "c;d"
+	assert genes_value("note \"a; gene_name b\"; gene_name \"c\"", ["gene_name"]) == "c"
+	assert genes_value("note=5\" long;Name=c", ["Name"]) == "c"
+	assert genes_value("note \"\";Name=c", ["Name"]) == "c"
+}
+
+test "the sequences of a GFF3 file are not read" {
+	let gene = genes_line("chr1", "gene", "ID=a")
+	assert genes_read("$gene##FASTA\n>chr1\nACGT\n").0 == ["a a 10 20 false"]
+}
+
+test "an attribute without quotes ends before the next one, which has them" {
+	let d = std.bytes.of_str("level 2; gene_id \"x\"; tag 3")
+	assert attribute(d, 0, d.len(), ["level"]) == "2"
+	assert attribute(d, 0, d.len(), ["gene_id"]) == "x"
+	assert attribute(d, 0, d.len(), ["tag"]) == "3"
+}

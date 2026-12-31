@@ -1,0 +1,181 @@
+/// Sorting the fragments of a bin and removing duplicates.
+namespace bloodmap
+
+/// A bin of packed fragments in order, as the two words that others have.
+@overflow(wrap)
+fn Worker.sort_packed(mut k: Worker, all: [Store], p: BinPart, n: u64) -> Vec<u64> {
+	let keys = std.mem.take(mut k.keys)
+	keys.clear()
+	keys.reserve(n)
+	for w in all { w.collect(p.slot, 1, mut keys) }
+	keys.sort_u64()
+	let recs = std.mem.take(mut k.order)
+	recs.clear()
+	recs.reserve(2 * n)
+	for x in keys {
+		recs.push((((p.bin << 20) | (x >> 44)) << 24) | (((x >> 33) & 2047) << 8) | (if (x & 1) == 1 { 252 } else { 0 }))
+		recs.push((x >> 1) & 4294967295)
+	}
+	k.keys = move keys
+	recs
+}
+
+/// Puts one bin's fragments in chromap's order: place, barcode, then the rest of the record. Records of two words are sorted
+/// by one word each: start and length relative to the bin, then the record's number. What is left are the few that share a place.
+@overflow(wrap)
+fn Worker.sort_bin(mut k: Worker, all: [Store], bin: u64, per: u64, words: u64) -> Vec<u64> {
+	let recs = std.mem.take(mut k.order)
+	recs.clear()
+	recs.reserve(words)
+	for w in all { w.collect(bin, per, mut recs) }
+	if per == 1 {
+		recs.sort_u64()
+		return recs
+	}
+	let n = words / 2
+	let low = NONE
+	let high: u64 = 0
+	let keys = std.mem.take(mut k.keys)
+	keys.clear()
+	for i in 0..n { low = std.num.min(low, recs[2 * i]); high = std.num.max(high, recs[2 * i]) }
+	let base = low >> 24
+	let bits = 64 - (((high >> 24) - base) << 16 | 65535).leading_zeros()
+	let nb = 64 - n.leading_zeros()
+	assert bits + nb <= 64
+	keys.reserve(n)
+	for i in 0..n { keys.push(((((recs[2 * i] >> 24) - base) << 16 | length_of(recs[2 * i])) << nb) | i) }
+	keys.sort_u64()
+	let sorted = std.mem.take(mut k.other)
+	sorted.clear()
+	sorted.reserve(words)
+	let mask: u64 = (1u64 << nb) - 1
+	for key in keys {
+		let i = key & mask
+		sorted.push(recs[2 * i])
+		sorted.push(recs[2 * i + 1])
+	}
+	std.mem.swap(mut recs, mut sorted)
+	k.other = move sorted
+	k.keys = move keys
+	let i: u64 = 0
+	while i < n {
+		let place = recs[2 * i] >> 8
+		let j = i + 1
+		while j < n && (recs[2 * j] >> 8) == place { j += 1 }
+		if j - i > 1 { sort_cells(mut recs, i, j) }
+		i = j
+	}
+	recs
+}
+
+/// A bin's fragments in the output's order, and the one at hand: its record, barcode, quality, sequence and copies.
+struct Sorted {
+	recs: Vec<u64>, n: u64, next: u64 = 0,
+	x: u64 = 0, code: u64 = 0, q: u64 = 0, seq: u64 = 0, copies: u64 = 0,
+}
+
+/// Collects and sorts a bin or a part of one.
+fn Worker.open_bin(mut k: Worker, s: Style, p: BinPart, all: [Store]) -> Sorted {
+	let words: u64 = 0
+	for w in all { words += w.words(p.slot, s.width()) }
+	let n = words / s.width()
+	let recs = if s.packed { k.sort_packed(all, p, n) } else { k.sort_bin(all, p.slot, s.words(), words) }
+	if s.dedup && s.marks.single { sort_strands(mut recs, n, s.words()) }
+	Sorted { recs, n }
+}
+
+/// Sorts single reads that share a start by strand, barcode and record, so that duplicates follow one another.
+@overflow(wrap)
+fn sort_strands(mut recs: Vec<u64>, n: u64, per: u64) {
+	let some: Vec<(bool, u64, u64)> = []
+	let i: u64 = 0
+	while i < n {
+		let j = i + 1
+		while j < n && start_in(recs[per * j]) == start_in(recs[per * i]) { j += 1 }
+		if j - i > 1 {
+			some.clear()
+			for a in i..j { some.push((is_forward(recs[per * a]), if per > 1 { recs[per * a + 1] } else { 0 }, recs[per * a])) }
+			some.sort_unstable()
+			for a in i..j {
+				recs[per * a] = some[a - i].2
+				if per > 1 { recs[per * a + 1] = some[a - i].1 }
+			}
+		}
+		i = j
+	}
+}
+
+/// Whether two fragments are at one place: pairs with the same start and length, or single reads with the same start and strand.
+@inline(always)
+fn same_place(x: u64, y: u64, single: bool) -> bool {
+	if single { start_in(x) == start_in(y) && is_forward(x) == is_forward(y) } else { (x >> 8) == (y >> 8) }
+}
+
+/// Moves on to the next fragment to write; false at the end of the bin. Drops duplicates and what has a low quality, and notes
+/// the cuts. Duplicates are those of `same_place`.
+@inline(always)
+@overflow(wrap)
+fn Worker.next_kept(mut k: Worker, mut b: Sorted, s: Style, lay: Layout) -> bool {
+	let per = s.words()
+	while b.next < b.n {
+		let i = b.next
+		let j = i + 1
+		let keep = i
+		if s.dedup {
+			let first = b.recs[per * i]
+			while j < b.n && same_place(b.recs[per * j], first, s.marks.single)
+				&& (!s.cells || b.recs[per * j + 1] == b.recs[per * i + 1]) {
+				if quality_of(b.recs[per * j]) > quality_of(b.recs[per * keep]) { keep = j }
+				j += 1
+			}
+		}
+		b.next = j
+		b.copies = j - i
+		if s.counted {
+			b.copies = 0
+			for a in i..j { b.copies += b.recs[per * a] & 255 }
+		}
+		b.x = b.recs[per * keep]
+		b.q = quality_of(b.x)
+		b.code = if s.cells { b.recs[per * keep + 1] } else { 0 }
+		if b.q < s.quality { continue }
+		b.seq = lay.page[start_in(b.x) / PAD].to_u64()
+		if s.marks.on { k.cuts.add_fragment(s.marks, b.seq, b.x, b.code, b.copies) }
+		return true
+	}
+	false
+}
+
+/// Takes the buffer of a bin back and closes the cuts noted from it.
+fn Worker.close_bin(mut k: Worker, s: Style, p: BinPart, move b: Sorted) {
+	k.order = move b.recs
+	if s.marks.on { k.close_cuts(p.key()) }
+}
+
+/// Sorts the records `[i, j)`, which share a place, by barcode and then by record.
+@overflow(wrap)
+fn sort_cells(mut recs: Vec<u64>, i: u64, j: u64) {
+	if j - i <= 24 {
+		for a in i + 1..j {
+			let x = recs[2 * a]
+			let c = recs[2 * a + 1]
+			let b = a
+			while b > i && (recs[2 * b - 1] > c || (recs[2 * b - 1] == c && recs[2 * b - 2] > x)) {
+				recs[2 * b] = recs[2 * b - 2]
+				recs[2 * b + 1] = recs[2 * b - 1]
+				b -= 1
+			}
+			recs[2 * b] = x
+			recs[2 * b + 1] = c
+		}
+		return
+	}
+	let some: Vec<(u64, u64)> = []
+	for a in i..j { some.push((recs[2 * a + 1], recs[2 * a])) }
+	some.sort_unstable()
+	for a in i..j {
+		let (c, x) = some[a - i]
+		recs[2 * a] = x
+		recs[2 * a + 1] = c
+	}
+}

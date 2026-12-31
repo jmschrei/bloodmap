@@ -1,0 +1,445 @@
+/// A pair: comparing it at a place of each mate, choosing the best of several, and how sure that is.
+namespace bloodmap
+
+/// More seeds are looked up for places with up to this many points less than `DOUBTFUL`, and a last round of them only for those with
+/// fewer than this many more.
+const NEAR_DOUBTFUL: u64 = 12
+
+/// Most combinations of a place of each mate that are tried for a pair. A pair with more is ambiguous.
+const MOST_COMBINATIONS: u64 = 256
+
+/// A mate found by a search is ambiguous if it fits elsewhere in the window with at most this many errors more.
+const CLOSE_RIVAL: u64 = 1
+
+/// Bases for each error up to which a pair that fits two places is given up.
+const BASES_PER_TIED_ERROR: u64 = 50
+
+/// More than the bases between a mate's first base and one of its seeds.
+const READ_ROOM: u64 = 300
+
+/// Mates that cover the same bases agree if they have one mismatch, and another for each this many bases.
+const BASES_PER_MISMATCH: u64 = 8
+
+/// Eighths of the bases of an adapter that count as errors where it was not found and stays.
+/// Three of four of its bases differ by chance.
+const ADAPTER_ERRORS: u64 = 4
+
+/// Errors that the quality of a mate assumes for its second-best place when only one was compared.
+const ASSUMED_SECOND: u64 = 9
+
+/// A placed fragment, and by mate the errors and the bases of the gap, which are among them. `forward` tells that the first mate is on
+/// the forward strand.
+@derive(Copy)
+struct Placement { start: u64 = 0, len: u64 = 0, forward: bool = false, errors: [u64; 2] = [0; 2], gaps: [u64; 2] = [0; 2] }
+
+@inline
+fn Placement.sum(p: Placement) -> u64 { p.errors[0] + p.errors[1] }
+
+/// The errors of all places that a pair was compared at: of both mates together, and of each.
+@derive(Copy)
+struct PairTally { both: Tally, first: Tally, second: Tally }
+
+@inline
+fn PairTally.start(r: Rules) -> PairTally {
+	PairTally { both: Tally.start(2 * r.errors + 1), first: Tally.start(r.errors + 1), second: Tally.start(r.errors + 1) }
+}
+
+@inline
+fn PairTally.add(mut t: PairTally, p: Placement) {
+	t.both.add(p.sum())
+	t.first.add(p.errors[0])
+	t.second.add(p.errors[1])
+}
+
+/// A place of each mate that were compared, and what came out without gaps and with them: 0 if that is not known, else `packed`.
+@derive(Copy)
+struct Compared { places: [u64; 2], results: [u64; 2] = [0; 2] }
+
+/// A result of `place_at` in one word; `start` is where the fragment starts without a gap.
+@inline
+@overflow(wrap)
+fn Placement.packed(p: Placement, fits: bool, start: u64) -> u64 {
+	if !fits { return 1 }
+	3 | (p.errors[0] << 2) | (p.errors[1] << 12) | ((p.start + 64 - start) << 22) | (p.len << 32) | (p.gaps[0] << 56) | (p.gaps[1] << 60)
+}
+
+@inline
+@overflow(wrap)
+fn unpacked(x: u64, start: u64, forward: bool) -> Placement {
+	Placement {
+		start: start + ((x >> 22) & 1023) - 64, len: (x >> 32) & 16777215, forward,
+		errors: [(x >> 2) & 1023, (x >> 12) & 1023], gaps: [(x >> 56) & 15, x >> 60],
+	}
+}
+
+/// The step that placed a pair.
+@derive(Copy, Eq)
+enum PlacedBy { Nothing, Seeds, Lists, Partner }
+
+/// Where a pair was placed, by which step, with which quality, and by how many errors the second-best place is worse, see
+/// `Tally.margin`.
+@derive(Copy)
+struct Placed { at: Placement = Placement {}, by: PlacedBy = PlacedBy.Nothing, quality: u64 = BEST_QUALITY, margin: u64 = NO_RIVAL }
+
+/// A pair to map, what is known of its mates, and where it was placed.
+struct ReadPair {
+	reads: [ReadPlanes; 2], seeds: [MateSeeds; 2] = [MateSeeds {}, MateSeeds {}],
+	now: Placed = Placed {},
+	/// Whether another place fits about as well, or not all were compared.
+	rival: bool = false,
+	/// How it was placed with fewer seeds, and whether it then fitted elsewhere as well.
+	last: Placed = Placed {}, was_tied: bool = false,
+	/// The points of the evidence against its place, once they are known; they change with the seeds.
+	points: u64 = NONE,
+	/// Whether its last seeds gave new places, and whether nothing fits it and they gave none.
+	has_news: bool = false, is_tried: bool = false,
+	/// Its places in `PairMapper.compared`.
+	compared_from: u64 = 0, compared_to: u64 = 0,
+}
+
+/// The reverse complements of the mates of a pair, made when they are first needed.
+struct Turned { reads: [ReadPlanes; 2], is_done: [bool; 2] = [false, false] }
+
+@inline
+fn Turned.make(mut t: Turned, mate: u64) {
+	if t.is_done[mate] { return }
+	t.reads[mate] = t.reads[mate].flip()
+	t.is_done[mate] = true
+}
+
+/// Appends to `out1` and `out2` every combination of a place of each mate that lie on opposite strands and at most
+/// `max_insert` apart, up to `MOST_COMBINATIONS`. `places1` and `places2` are buffers.
+///
+/// All places that the index holds for the seeds are used, so that a pair with another place as good is seen to have it.
+@overflow(wrap)
+fn ReadPair.combinations(
+	mut p: ReadPair, d: [u8], max_insert: u64, mut places1: Vec<u64>, mut places2: Vec<u64>,
+	mut out1: Vec<u64>, mut out2: Vec<u64>,
+) {
+	let (n1, n2) = (p.seeds[0].count_listed(), p.seeds[1].count_listed())
+	if n1 == 0 || n2 == 0 { return }
+	if n1 <= n2 {
+		seed_places(d, p.seeds[0], MOST_PLACES, mut places1)
+		places_near(d, p.seeds[1], places1, max_insert + READ_ROOM, mut places2)
+	} else {
+		seed_places(d, p.seeds[1], MOST_PLACES, mut places2)
+		places_near(d, p.seeds[0], places2, max_insert + READ_ROOM, mut places1)
+	}
+	let tried: u64 = 0
+	let from: u64 = 0
+	for i in 0..places1.len() {
+		let u = places1[i]
+		while from < places2.len() && (places2[from] >> 1) + max_insert < (u >> 1) { from += 1 }
+		for j in from..places2.len() {
+			let v = places2[j]
+			if (v >> 1) > (u >> 1) + max_insert { break }
+			if ((u ^ v) & 1) == 0 { continue }
+			tried += 1
+			if tried > MOST_COMBINATIONS { p.rival = true; return }
+			out1.push(u)
+			out2.push(v)
+		}
+	}
+}
+
+/// Places the pair at the best of the combinations of `places1` and `places2`, with its quality, which is 0 if another
+/// is as good, or at the first that fits if there are too many to try. All are compared again with gaps if none fits without, or a
+/// mate has many errors at the best. Combinations that `compared` has from fewer seeds are not compared twice; both are in the same
+/// order.
+@overflow(wrap)
+fn ReadPair.place_at_best(
+	mut p: ReadPair, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, places1: [u64], places2: [u64],
+	mut compared: Vec<Compared>,
+) {
+	let from = compared.len()
+	let old = p.compared_from
+	for i in 0..places1.len() {
+		let c = Compared { places: [places1[i], places2[i]] }
+		while old < p.compared_to && (compared[old].places[0] < c.places[0] ||
+			(compared[old].places[0] == c.places[0] && compared[old].places[1] < c.places[1])) { old += 1 }
+		if old < p.compared_to && compared[old].places[0] == c.places[0] && compared[old].places[1] == c.places[1] {
+			c.results = compared[old].results
+		}
+		compared.push(c)
+	}
+	p.compared_from = from
+	p.compared_to = compared.len()
+	let tally = PairTally.start(r)
+	let best = Placement {}
+	let turned = Turned { reads: p.reads }
+	for pass in 0..2u64 {
+		tally = PairTally.start(r)
+		for i in 0..places1.len() {
+			let strand = places1[i] & 1
+			let start = (if strand == 0 { places1[i] } else { places2[i] }) >> 1
+			let known = compared[from + i].results[pass]
+			if known == 0 {
+				turned.make(1 - strand)
+				let fits = p.place_at(d, ix, r, lay, places1[i], places2[i], turned.reads[1 - strand], pass == 1)
+				known = p.now.at.packed(fits, start)
+				compared[from + i].results[pass] = known
+			}
+			if known == 1 { continue }
+			let at = unpacked(known, start, strand == 0)
+			if at.sum() < tally.both.best { best = at }
+			tally.add(at)
+			if p.rival || (at.sum() == 0 && tally.both.best_count > 1) { break }
+		}
+		if tally.both.best_count > 0 && best.errors[0] <= ERRORS_WITHOUT_GAP && best.errors[1] <= ERRORS_WITHOUT_GAP { break }
+	}
+	if tally.both.best_count > 0 { p.settle(PlacedBy.Lists, best, tally, logs) }
+}
+
+/// Places the pair at `best`, the best of the places in `tally`.
+@inline
+fn ReadPair.settle(mut p: ReadPair, by: PlacedBy, best: Placement, tally: PairTally, logs: Logs) {
+	let quality = if tally.both.best_count > 1 { 0 } else {
+		let one = AlignedMate { tally: tally.first, len: p.reads[0].len, errors: best.errors[0] }
+		pair_quality(logs, one, AlignedMate { tally: tally.second, len: p.reads[1].len, errors: best.errors[1] }, tally.both)
+	}
+	p.now = Placed { at: best, by, quality, margin: tally.both.margin() }
+}
+
+/// The tally of a mate that was compared at one place, with this many errors.
+@inline
+fn only_place(errors: u64) -> Tally { Tally { best: errors, best_count: 1, second: ASSUMED_SECOND, second_count: 0 } }
+
+/// Places the pair with mate `mate` at one of `places` and the other where a search beside that finds it, at most `reach` bases away.
+@overflow(wrap)
+fn ReadPair.place_beside(
+	mut p: ReadPair, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, mate: u64, places: [u64], reach: u64,
+	mut window: SearchWindow,
+) {
+	let missing = 1 - mate
+	let len = p.reads[missing].len
+	let both = Tally.start(2 * r.errors + 1)
+	let best = Placement {}
+	let turned = Turned { reads: p.reads }
+	for place in places {
+		let forward = (place & 1) == 0
+		let reversed = if forward { missing } else { mate }
+		turned.make(reversed)
+		let read = if forward { turned.reads[missing] } else { p.reads[missing] }
+		let start = find_in_window(d, ix, read, partner_window(place, len, r.min_len, reach), reach, mut window)
+		if start == NONE { continue }
+		let found = place_from(start, len, !forward)
+		let (place1, place2) = if mate == 0 { (place, found) } else { (found, place) }
+		if !p.place_at(d, ix, r, lay, place1, place2, turned.reads[reversed], true) { continue }
+		if p.now.at.sum() < both.best {
+			best = p.now.at
+			p.rival = window.second <= best.errors[missing] + CLOSE_RIVAL
+		}
+		both.add(p.now.at.sum())
+	}
+	if both.best_count == 0 { return }
+	p.settle(PlacedBy.Partner, best, PairTally { both, first: only_place(best.errors[0]), second: only_place(best.errors[1]) }, logs)
+}
+
+/// Compares both mates with the reference at a place of each, and keeps the placement if they are on opposite strands,
+/// a proper distance apart and have at most `r.errors` errors each. `right` is the reverse complement of the mate on
+/// the reverse strand. With `gaps`, a mate with more than `ERRORS_WITHOUT_GAP` errors may have a gap.
+///
+/// Where the fragment is shorter than the reads, only their first bases are compared. Like chromap, the rest is cut as
+/// adapter if the mates agree up to one mismatch over the fragment, and else stays and counts as errors, though not where
+/// a gap is found: counting it there too places no more pairs right.
+@overflow(wrap)
+fn ReadPair.place_at(
+	mut p: ReadPair, d: [u8], ix: Index, r: Rules, lay: Layout, place1: u64, place2: u64, right: ReadPlanes, gaps: bool,
+) -> bool {
+	let (start, size, forward) = (0u64, 0u64, false)
+	if !fragment_between(r, lay, place1, place2, mut start, mut size, mut forward) { return false }
+	let end = start + size
+	let first: u64 = if forward { 0 } else { 1 }
+	let left = p.reads[first]
+	let most = r.errors
+	let left_len = std.num.min(left.len, size)
+	let right_len = std.num.min(right.len, size)
+	let adapter: u64 = 0
+	if size < left.len || size < right.len {
+		let cut = agree_over_fragment(left, right, size, r.min_len, mut left_len, mut right_len)
+		if !cut { adapter = ADAPTER_ERRORS }
+	}
+	let left_bits = differing(d, ix, left, 0, start, left_len)
+	let left_unknown = left.unknown_errors()
+	let left_errors = direct_errors(left_bits, left_len, false) + (left.len - left_len) * adapter / 8 + left_unknown
+	if !gaps && left_errors > most { return false }
+	let skip = right.len - right_len
+	let right_start = end - right_len
+	let right_bits = differing(d, ix, right, skip, right_start, right_len)
+	let right_unknown = right.unknown_errors()
+	let right_errors = direct_errors(right_bits, right_len, true) + skip * adapter / 8 + right_unknown
+	if (adapter > 0 || !gaps) && (left_errors > most || right_errors > most) { return false }
+	let (left_gap, right_gap) = (0u64, 0u64)
+	if gaps && left_errors > ERRORS_WITHOUT_GAP {
+		let to: u64 = 0
+		let gap: u64 = 0
+		let fewer = left_unknown + errors_with_outer_gap(d, ix, left, 0, start, left_len, true, left_bits, most, mut to, mut gap)
+		if gap > 0 && fewer < left_errors {
+			left_errors = fewer
+			left_gap = gap
+			start = to
+		}
+		if left_errors > most { return false }
+	}
+	if gaps && right_errors > ERRORS_WITHOUT_GAP {
+		let to: u64 = 0
+		let gap: u64 = 0
+		let fewer = right_unknown +
+			errors_with_outer_gap(d, ix, right, skip, right_start, right_len, false, right_bits, most, mut to, mut gap)
+		if gap > 0 && fewer < right_errors {
+			right_errors = fewer
+			right_gap = gap
+			end = end + to - right_start
+		}
+	}
+	if left_errors > most || right_errors > most { return false }
+	if left_gap + right_gap > 0 && !inside(lay, start, end - start) { return false }
+	let (errors, gap_lens) = if forward { ([left_errors, right_errors], [left_gap, right_gap]) } else {
+		([right_errors, left_errors], [right_gap, left_gap])
+	}
+	p.now.at = Placement { start, len: end - start, forward, errors, gaps: gap_lens }
+	true
+}
+
+/// Compares the pair at a place of each mate, gaps included.
+@inline
+fn ReadPair.fits(mut p: ReadPair, d: [u8], ix: Index, r: Rules, lay: Layout, place1: u64, place2: u64) -> bool {
+	p.place_at(d, ix, r, lay, place1, place2, p.reads[1 - (place1 & 1)].flip(), true)
+}
+
+/// Mismatches between mates that read a fragment of `n` bases from either end, where both cover it; `b` is the reverse
+/// complement of the mate at the end. Ambiguous bases match each other. 99 if they share fewer than `MIN_OVERLAP`
+/// bases.
+@inline
+@overflow(wrap)
+fn overlap_mismatches(a: ReadPlanes, b: ReadPlanes, n: u64) -> u64 {
+	let lo = if n > b.len { n - b.len } else { 0 }
+	let hi = std.num.min(a.len, n)
+	let off = if b.len > n { b.len - n } else { 0 }
+	let sum: u64 = 0
+	let at: u64 = lo
+	if hi < lo + MIN_OVERLAP { return 99 }
+	while at < hi {
+		let q = off + at - lo
+		let codes = (bits_at(a.a, at) ^ bits_at(b.a, q)) | (bits_at(a.b, at) ^ bits_at(b.b, q))
+		let x = codes | (bits_at(a.n, at) ^ bits_at(b.n, q))
+		if hi - at < 64 { x = x & ((1u64 << (hi - at)) - 1) }
+		sum += x.popcount()
+		at += 64
+	}
+	sum
+}
+
+/// Whether the mates of a fragment of about `size` bases, shorter than one of them, agree up to one mismatch where both
+/// cover it. An insertion or deletion makes the overlap up to `LONGEST_GAP` bases longer or shorter than the fragment on the
+/// reference; the bases of each mate inside the fragment are then changed to fit.
+@inline
+@overflow(wrap)
+fn agree_over_fragment(left: ReadPlanes, right: ReadPlanes, size: u64, min_len: u64, mut left_len: u64, mut right_len: u64) -> bool {
+	if overlap_mismatches(left, right, size) <= 1 + size / BASES_PER_MISMATCH { return true }
+	for gap in 1..LONGEST_GAP + 1 {
+		for side in 0..2u64 {
+			let n = if side == 0 { size + gap } else { size - gap }
+			if n >= min_len && (n <= left.len || n <= right.len) && overlap_mismatches(left, right, n) <= 1 + n / BASES_PER_MISMATCH {
+				left_len = std.num.min(left.len, n)
+				right_len = std.num.min(right.len, n)
+				return true
+			}
+		}
+	}
+	false
+}
+
+/// Whether the pair fits so well where its first seeds with one place put it that no other place is looked for. With more errors it
+/// may come from a copy of that place, whose seeds differ from the reference.
+@inline
+fn ReadPair.is_clean(p: ReadPair) -> bool { p.now.at.sum() < 2 }
+
+/// The points against the place of the pair.
+@overflow(wrap)
+fn ReadPair.doubt(p: ReadPair, d: [u8]) -> u64 {
+	let at = p.now.at
+	let one = p.seeds[0].votes_on(d, place_from(at.start, at.len, at.forward))
+	let two = p.seeds[1].votes_on(d, place_from(at.start, at.len, !at.forward))
+	let bases = std.num.min(p.reads[0].len, at.len) + std.num.min(p.reads[1].len, at.len)
+	let errors = events(at.errors[0], at.gaps[0]) + events(at.errors[1], at.gaps[1])
+	doubt_points(bases, errors, std.num.max(at.gaps[0], at.gaps[1]), p.now.margin, one, two, p.now.by == PlacedBy.Partner)
+}
+
+/// Whether another place may fit a pair that lists or a search placed about as well. With `spare`, a place that has up to that many
+/// points less is ambiguous already.
+@inline
+@overflow(wrap)
+fn ReadPair.is_ambiguous(mut p: ReadPair, d: [u8], spare: u64) -> bool {
+	if p.rival || p.now.quality == 0 { return true }
+	if p.points == NONE { p.points = p.doubt(d) }
+	p.points + spare >= DOUBTFUL
+}
+
+/// Whether more seeds cannot help an ambiguous pair: it fits two places with hardly an error, so that no third one is much better, or
+/// its seeds have too many places to try.
+@inline
+@overflow(wrap)
+fn ReadPair.is_hopeless(p: ReadPair) -> bool {
+	if p.now.by != PlacedBy.Partner && p.rival { return true }
+	let bases = std.num.min(p.reads[0].len, p.now.at.len) + std.num.min(p.reads[1].len, p.now.at.len)
+	p.now.by != PlacedBy.Nothing && (p.rival || p.now.quality == 0) && BASES_PER_TIED_ERROR * p.now.at.sum() <= bases
+}
+
+/// Whether more seeds are worth a look in round `round`, see `PairMapper.add_seeds`.
+@inline
+@overflow(wrap)
+fn ReadPair.wants_seeds(mut p: ReadPair, d: [u8], round: u64) -> bool {
+	if p.now.by == PlacedBy.Nothing { return round < 2 && p.seeds[0].votes + p.seeds[1].votes == 0 && !p.is_hopeless() }
+	if p.now.by == PlacedBy.Seeds || !p.is_ambiguous(d, NEAR_DOUBTFUL) { return false }
+	!p.is_hopeless() && (round < 2 || p.points == NONE || p.points < DOUBTFUL + NEAR_DOUBTFUL)
+}
+
+/// Prepares the pair for being placed again with the seeds that it got.
+@inline
+fn ReadPair.reopen(mut p: ReadPair) {
+	p.points = NONE
+	p.is_tried = !p.has_news && p.now.by == PlacedBy.Nothing
+	if !p.has_news { return }
+	if p.now.by != PlacedBy.Nothing {
+		p.last = p.now
+		p.was_tied = p.rival || p.now.quality == 0
+	}
+	p.now.by = PlacedBy.Nothing
+	p.rival = false
+}
+
+/// Whether the pair is still to be placed and has places that were not tried.
+@inline
+fn ReadPair.is_open(p: ReadPair) -> bool { p.now.by == PlacedBy.Nothing && !p.is_tried }
+
+/// Puts the pair back where fewer seeds had placed it if it does not fit at the places of all.
+@inline
+fn ReadPair.restore(mut p: ReadPair) {
+	if p.now.by == PlacedBy.Nothing && p.last.by != PlacedBy.Nothing { p.now = p.last }
+}
+
+/// Moves an end of the fragment that a gap near it has displaced. Mates that reach over the fragment stay as they are.
+@overflow(wrap)
+fn ReadPair.settle_ends(mut p: ReadPair, d: [u8], ix: Index, lay: Layout) {
+	if p.now.by == PlacedBy.Nothing || p.now.quality == 0 { return }
+	let at = p.now.at
+	for mate in 0..2u64 {
+		let len = p.reads[mate].len
+		if at.errors[mate] < 2 || at.gaps[mate] > 0 || len > at.len { continue }
+		let left = (mate == 0) == at.forward
+		let start = if left { at.start } else { at.start + at.len - len }
+		let to = moved_by_end_gap(d, ix, if left { p.reads[mate] } else { p.reads[mate].flip() }, start, left)
+		if left { p.now.at.start = to; p.now.at.len += start - to } else { p.now.at.len += to - start }
+	}
+	if !inside(lay, p.now.at.start, p.now.at.len) { p.now.at = at }
+}
+
+/// Settles the quality of a pair that no clean seeds placed: 0 if it is ambiguous, also if it was so with fewer seeds and has no better
+/// place now.
+@inline
+fn ReadPair.rate(mut p: ReadPair, d: [u8]) {
+	if p.was_tied && p.now.at.sum() >= p.last.at.sum() { p.rival = true }
+	if p.now.by == PlacedBy.Nothing || p.now.by == PlacedBy.Seeds { return }
+	p.now.quality = if p.is_ambiguous(d, 0) { 0 } else { std.num.min(std.num.max(p.now.quality, LISTED_QUALITY), UNSURE_QUALITY) }
+}

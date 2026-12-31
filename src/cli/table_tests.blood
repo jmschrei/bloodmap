@@ -1,0 +1,31 @@
+/// Tests of the table of options.
+namespace bloodmap
+
+test "names and letters are found where they stand" {
+	for i in 0..CHOICES.len() {
+		assert choice_named(CHOICES[i].name) == i
+		if CHOICES[i].letter.len() > 0 { assert choice_lettered(CHOICES[i].letter) == i }
+	}
+	assert choice_named("") == NONE && choice_named("inde") == NONE && choice_named("indexx") == NONE && choice_named("Index") == NONE
+	assert choice_lettered("z") == NONE && choice_lettered("X") == NONE
+}
+
+test "letters stand for the options that users of chromap know" {
+	for (letter, name) in [
+		("r", "ref"), ("x", "index"), ("1", "read1"), ("2", "read2"), ("b", "barcode"), ("o", "output"), ("t", "num-threads"),
+		("e", "error-threshold"), ("l", "max-insert-size"), ("q", "MAPQ-threshold"), ("h", "help"), ("v", "version"),
+	] {
+		assert CHOICES[choice_lettered(letter)].name == name
+	}
+}
+
+test "every option has a command and a help text" {
+	for c in CHOICES {
+		assert c.on != 0 && c.on & ~(INDEX | MAP | PEAKS) == 0
+		assert c.name.len() > 1 && c.letter.len() < 2 && c.help.len() > 0
+	}
+}
+
+test "options that write to standard output take a value" {
+	for x in WRITES { assert CHOICES[choice_named(x)].value.starts_with("F") }
+}

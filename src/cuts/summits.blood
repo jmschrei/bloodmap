@@ -1,0 +1,141 @@
+/// The summits within a peak, as `macs3 callpeak --call-summits` finds them.
+namespace bloodmap
+
+/// Bases that MACS3 adds on both sides of a peak before it looks for summits. It moves the peak by twice as many, so the
+/// last ones of a peak are never a summit.
+const SUMMIT_PAD: u64 = 10
+
+/// A summit rises above its valleys over at least this many bases, with at least this many different depths.
+const SUMMIT_BASES: u64 = 50
+const SUMMIT_DEPTHS: u64 = 6
+
+/// Buffers to find the summits of a peak: the depth of each base, the piece it is in, places of maxima, places of the
+/// minima between them, and depths that were seen.
+struct SummitFinder { depth: Vec<i64> = [], piece: Vec<u32> = [], maxima: Vec<u64> = [], minima: Vec<u64> = [], seen: Vec<i64> = [] }
+
+/// The depth of base `i`, continued beyond both ends as the smoothing filter of MACS does.
+@inline
+fn SummitFinder.at(r: SummitFinder, i: i64) -> i64 {
+	let n = r.depth.len().to_i64()
+	if i < 0 { return r.depth[0] - (r.depth[(0 - i).to_u64()] - r.depth[0]).abs() }
+	if i >= n {
+		let last = r.depth[(n - 1).to_u64()]
+		return last + (r.depth[(2 * n - 2 - i).to_u64()] - last).abs()
+	}
+	r.depth[i.to_u64()]
+}
+
+/// Whether maximum `q` rises above its higher valley by the root of that valley's depth, over enough bases and depths.
+/// For the first maximum MACS3 adds the root twice.
+fn SummitFinder.stands_out(mut r: SummitFinder, q: u64) -> bool {
+	let last = r.maxima.len() - 1
+	let from = if q == 0 { 0 } else { r.minima[q - 1] }
+	let to = if q == last { r.depth.len() } else { r.minima[q] }
+	let low = if q == 0 { r.depth[to] } else if q == last { r.depth[from] } else { std.num.max(r.depth[from], r.depth[to]) }
+	let bar = low.to_f64() + std.f64.sqrt(low.to_f64())
+	if q == 0 { bar = bar + std.f64.sqrt(bar) }
+	let end = r.maxima[q]
+	while end < to && !(r.depth[end].to_f64() < bar) { end += 1 }
+	if end - from < SUMMIT_BASES { return false }
+	r.seen.clear()
+	for i in from..end {
+		let v = r.depth[i]
+		let known = false
+		for x in r.seen { if x == v { known = true } }
+		if known { continue }
+		r.seen.push(v)
+		if r.seen.len() == SUMMIT_DEPTHS { return true }
+	}
+	false
+}
+
+/// Finds the bases from `pad` on, `size` at most, where the smoothed depth turns from rising to falling. It is smoothed
+/// with a second-order polynomial over `half` bases on both sides, whose slope is a multiple of the sum of k times the
+/// depth at i + k. This sum is kept in whole numbers from base to base.
+fn SummitFinder.find_maxima(mut r: SummitFinder, half: u64, pad: u64, size: u64) {
+	r.maxima.clear()
+	if half >= r.depth.len() { return }
+	let h = half.to_i64()
+	let (sum, slope) = (0i64, 0i64)
+	for k in 0 - h..h + 1 { let v = r.at(k); sum += v; slope += k * v }
+	for i in 0..r.depth.len().to_i64() - 1 {
+		let (old, new) = (r.at(i - h), r.at(i + h + 1))
+		let next = slope + (h + 1) * old + h * new - sum
+		sum += new - old
+		let x = i.to_u64()
+		let turns = (slope > 0 && next <= 0) || (slope == 0 && next < 0)
+		if turns && x >= pad && x <= size + pad { r.maxima.push(x) }
+		slope = next
+	}
+}
+
+/// Finds the first lowest base between each two maxima.
+fn SummitFinder.find_minima(mut r: SummitFinder) {
+	r.minima.clear()
+	for q in 1..std.num.max(r.maxima.len(), 1) {
+		let low = r.maxima[q - 1]
+		for i in r.maxima[q - 1]..r.maxima[q] { if r.depth[i] < r.depth[low] { low = i } }
+		r.minima.push(low)
+	}
+}
+
+/// Appends a copy of peak `p` for each summit that `macs3 callpeak --call-summits` finds in it, or `p` itself where that
+/// finds none. `pieces` are those of the peak, `begin` is the first base of its sequence.
+fn PeakTest.split_peak(t: PeakTest, p: Peak, begin: u64, pieces: [HillPiece], mut r: SummitFinder, mut out: Vec<Peak>) {
+	let pad = std.num.min(p.start - begin, SUMMIT_PAD)
+	let size = p.end - p.start + SUMMIT_PAD + pad
+	r.depth.clear()
+	r.piece.clear()
+	for _i in 0..size { r.depth.push(0); r.piece.push(0) }
+	for k in 0..pieces.len() {
+		let s = pieces[k]
+		for i in s.from - p.start + 2 * pad..std.num.min(s.to - p.start + 2 * pad, size) {
+			r.depth[i] = s.depth.to_i64()
+			r.piece[i] = k.to_u32()
+		}
+	}
+	r.find_maxima(t.shortest / 2, pad, p.end - p.start)
+	r.find_minima()
+	let before = out.len()
+	for q in 0..r.maxima.len() {
+		if r.maxima.len() > 1 && !r.stands_out(q) { continue }
+		let s = pieces[r.piece[r.maxima[q]].to_u64()]
+		let summit = p.start + r.maxima[q] - 2 * pad
+		out.push(Peak { start: p.start, end: p.end, summit, depth: s.depth, local: s.local })
+	}
+	if out.len() == before { out.push(p.clone()) }
+}
+
+/// All peaks with an entry per summit. The pieces of the peaks were not kept, so they are found again.
+@overflow(wrap)
+fn split_peaks(t: PeakTest, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], peaks: [Peak]) -> Vec<Peak> needs { std.tasks.Tasks } {
+	let spans = peak_spans(lay, TILE_BASES, peaks)
+	let next = std.sync.Atomic.new<u64>(0)
+	let done = std.sync.Mutex.new(Vec.filled<Vec<Peak>>(spans.len(), []))
+	let margin = t.half_local + t.extend + 1
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let r = SummitFinder {}
+		let i: u64 = 0
+		while ws[0].claim(next, spans.len(), mut i) {
+			let c = spans[i]
+			let f = SpanResult { span: i, keep_pieces: true }
+			ws[0].cuts.gather(bins, c.from - margin, c.to + margin)
+			ws[0].cuts.widen(t.extend)
+			find_hills(ws[0].cuts.windows, t, c.from, c.to, mut f)
+			let begin = lay.under(c.from).1
+			let mine: Vec<Peak> = []
+			let a: u64 = 0
+			for k in c.first_peak..c.end_peak {
+				while a < f.pieces.len() && f.pieces[a].from < peaks[k].start { a += 1 }
+				let b = a
+				while b < f.pieces.len() && f.pieces[b].from < peaks[k].end { b += 1 }
+				t.split_peak(peaks[k], begin, f.pieces.view_of()[a..b], mut r, mut mine)
+				a = b
+			}
+			done.with({ mut d => d[i] = move mine })
+		}
+	})
+	let out: Vec<Peak> = []
+	for x in move std.sync.Mutex.into_inner(move done) { for p in x { out.push(p.clone()) } }
+	out
+}

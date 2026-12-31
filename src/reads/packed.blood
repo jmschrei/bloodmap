@@ -1,0 +1,327 @@
+/// Reads packed as they are decoded. Nothing of a record but its bases is needed where no adapter is cut and no part of a read
+/// is chosen, so every block's text is packed while it lies in the cache, and is then dropped.
+/// A piece of a file need not start at a record: the text before its first whole record and after
+/// its last one is kept, and `Stream.accept_packed` puts such ends together.
+namespace bloodmap
+
+/// The packed reads of a piece of a file.
+struct PackedReads {
+	/// A word per read: the mark of its name << `MARK_AT` | where its bases begin in `bits` << `BASES_AT` | `UNKNOWN` if some are
+	/// ambiguous | its length.
+	recs: Vec<u64> = [],
+	/// The bases of the reads: the two bit planes of a read in turn, then a plane of the ambiguous bases if it has any.
+	bits: Vec<u64> = [],
+	/// The number of the first read in the stream.
+	first: u64 = 0,
+	/// The text before the first whole record and after the last one.
+	head: Vec<u8> = [], tail: Vec<u8> = [],
+	/// The number of the first malformed record in the piece, or NONE, and the length of the last read, or 0.
+	bad: u64 = NONE, last_len: u64 = 0,
+}
+
+const BASES_AT: u64 = 17
+
+/// The bits of a word that say where the bases begin. A piece has far fewer words of bases.
+const PLACE_BITS: u64 = (1u64 << 31) - 1
+
+const MARK_AT: u64 = 48
+
+const UNKNOWN: u64 = 65536
+
+/// The longest read; lengths are kept in 16 bits, and this is also their mask.
+const LONGEST_READ: u64 = 65535
+
+/// Two odd numbers that spread the bits of a name.
+const SPREAD_LOW: u64 = 11400714819323198485
+const SPREAD_HIGH: u64 = 14029467366897019727
+
+/// Sixteen bits made from the length and the last 16 characters of the name `t[from..end]`, equal in reads of one fragment, see
+/// `same_fragment`. By them names are compared after the text is gone; one in 65,536 pairs of different names has the same. 16 bytes
+/// must be readable from `from` on.
+@inline(always)
+@overflow(wrap)
+fn name_mark(t: [u8], from: u64, end: u64) -> u64 {
+	let n = end - from
+	if n >= 3 && t[end - 1] >= '1' && t[end - 1] <= '4' && is_mate_sign(t[end - 2]) { n -= 1 }
+	let (low, high) = (0u64, 0u64)
+	if n >= 16 {
+		low = std.bytes.load_u64_le(t, from + n - 16)
+		high = std.bytes.load_u64_le(t, from + n - 8)
+	} else {
+		let (a, b) = (std.bytes.load_u64_le(t, from), std.bytes.load_u64_le(t, from + 8))
+		if n >= 8 { low = a; high = b & ((1u64 << (8 * (n - 8))) - 1) } else { low = a & ((1u64 << (8 * n)) - 1) }
+	}
+	let x = (low ^ (low >> 32)) * SPREAD_LOW + (high ^ (high >> 32)) * SPREAD_HIGH + (end - from)
+	(x ^ (x >> 31)) * SPREAD_LOW >> MARK_AT
+}
+
+/// The mark of the name of read `i`.
+@inline(always)
+@overflow(wrap)
+fn PackedReads.mark(p: PackedReads, i: u64) -> u64 { p.recs[i] >> MARK_AT }
+
+fn PackedReads.clear(mut p: PackedReads) {
+	p.recs.clear()
+	p.bits.clear()
+	p.head.clear()
+	p.tail.clear()
+	p.first = 0
+	p.bad = NONE
+}
+
+/// The length of read `i`, all of it.
+@inline(always)
+@overflow(wrap)
+fn PackedReads.length(p: PackedReads, i: u64) -> u64 { p.recs[i] & LONGEST_READ }
+
+/// Adds a read of `len` bases, of which `x` has those that are kept, and whose name has the mark `mark`.
+@inline(always)
+@overflow(wrap)
+fn PackedReads.push(mut p: PackedReads, x: ReadPlanes, len: u64, mark: u64) {
+	let words = (x.len + 63) >> 6
+	let odd = (x.n[0] | x.n[1] | x.n[2] | x.n[3]) != 0
+	p.recs.push((mark << MARK_AT) | (p.bits.len() << BASES_AT) | (if odd { UNKNOWN } else { 0 }) | len)
+	for w in 0..words {
+		p.bits.push(x.a[w & 3])
+		p.bits.push(x.b[w & 3])
+	}
+	if odd { for w in 0..words { p.bits.push(x.n[w & 3]) } }
+}
+
+/// The first line end in `t[from..n]`, or `n`. For names, which are short: `name_end` is where the first space or tab is, or the
+/// line's end.
+@inline(always)
+@overflow(wrap)
+fn line_end(t: [u8], from: u64, n: u64, mut name_end: u64) -> u64 {
+	let (nl, space, tab) = (std.simd.u8x32.splat('\n'), std.simd.u8x32.splat(' '), std.simd.u8x32.splat('\t'))
+	let at = from
+	name_end = NONE
+	while at < n {
+		let v = std.simd.u8x32.load(t, at)
+		let m = (v == nl).bitmask()
+		if name_end == NONE {
+			let ends = m | (v == space).bitmask() | (v == tab).bitmask()
+			if ends != 0 { name_end = std.num.min(at + ends.trailing_zeros().to_u64(), n) }
+		}
+		if m != 0 { return std.num.min(at + m.trailing_zeros().to_u64(), n) }
+		at += 32
+	}
+	name_end = std.num.min(name_end, n)
+	n
+}
+
+/// Adds the read of `len` bases at `src`; false, with nothing added, if any of them is not A, C, G or T.
+@inline(always)
+@overflow(wrap)
+fn PackedReads.push_plain(mut p: PackedReads, t: [u8], src: u64, len: u64, mark: u64) -> bool {
+	let start = p.bits.len()
+	let odd: u64 = 0
+	let at: u64 = 0
+	while at < len {
+		let (l1, h1, ok1) = letter_bits(t, src + at)
+		let (l2, h2, ok2) = letter_bits(t, src + at + 32)
+		let keep: u64 = if len - at < 64 { (1u64 << (len - at)) - 1 } else { NONE }
+		odd = odd | (~(ok1 | (ok2 << 32)) & keep)
+		p.bits.push((l1 | (l2 << 32)) & keep)
+		p.bits.push((h1 | (h2 << 32)) & keep)
+		at += 64
+	}
+	if odd != 0 {
+		p.bits.truncate(start)
+		return false
+	}
+	p.recs.push((mark << MARK_AT) | (start << BASES_AT) | len)
+	true
+}
+
+/// The bases of a read that are kept.
+@inline(always)
+@overflow(wrap)
+fn PackedReads.read(p: PackedReads, i: u64) -> ReadPlanes {
+	let r = p.recs[i]
+	let at = (r >> BASES_AT) & PLACE_BITS
+	let x = ReadPlanes { a: [0; 4], b: [0; 4], n: [0; 4], len: std.num.min(r & LONGEST_READ, KEPT_BASES) }
+	let words = (x.len + 63) >> 6
+	for w in 0..words {
+		x.a[w & 3] = p.bits[at + 2 * w]
+		x.b[w & 3] = p.bits[at + 2 * w + 1]
+	}
+	if (r & UNKNOWN) != 0 { for w in 0..words { x.n[w & 3] = p.bits[at + 2 * words + w] } }
+	x
+}
+
+/// The first `full` bases of a read as a barcode, see `barcode_code`.
+@inline(always)
+@overflow(wrap)
+fn PackedReads.code(p: PackedReads, i: u64, full: u64) -> u64 {
+	let r = p.recs[i]
+	if (r & LONGEST_READ) == 0 { return 0 }
+	let at = (r >> BASES_AT) & PLACE_BITS
+	let down = 64 - full
+	widen(p.bits[at].reverse_bits() >> down) | (widen(p.bits[at + 1].reverse_bits() >> down) << 1)
+}
+
+/// Whether a read has `full` bases and the first ones are all A, C, G or T.
+@inline(always)
+@overflow(wrap)
+fn PackedReads.known_code(p: PackedReads, i: u64, full: u64) -> bool {
+	let r = p.recs[i]
+	if (r & LONGEST_READ) < full { return false }
+	if (r & UNKNOWN) == 0 { return true }
+	let words = (std.num.min(r & LONGEST_READ, KEPT_BASES) + 63) >> 6
+	(p.bits[((r >> BASES_AT) & PLACE_BITS) + 2 * words] & ((1u64 << full) - 1)) == 0
+}
+
+/// A line end, a plus and a line end, as the lowest three bytes of a word.
+const PLUS_LINE: u32 = 666378
+
+/// Packs the whole records of `t[from..n]`, the first of which starts at `from`, and returns where the rest begins. 64 more
+/// bytes must be readable after `n`. A malformed record sets `bad`; blank lines are none if nothing follows them. Most reads
+/// are as long as the one before, so each is first taken to be: if all of its bases are letters, no line end lies in it.
+@overflow(wrap)
+fn PackedReads.pack(mut p: PackedReads, t: [u8], from: u64, n: u64) -> u64 {
+	let at = from
+	let guess = p.last_len
+	while at < n {
+		if t[at] != '@' {
+			let past = at
+			while past < n && t[past] == '\n' { past += 1 }
+			if past < n { p.bad = p.recs.len() }
+			break
+		}
+		let name_end: u64 = 0
+		let s = line_end(t, at, n, mut name_end) + 1
+		if t[name_end - 1] == '\r' { name_end -= 1 }
+		let mark = name_mark(t, at + 1, name_end)
+		let next = s + 2 * guess + 4
+		if guess > 0 && next <= n && (std.bytes.load_u32_le(t, s + guess) & 16777215) == PLUS_LINE && t[next - 1] == '\n' {
+			if p.push_plain(t, s, guess, mark) {
+				at = next
+				continue
+			}
+		}
+		if s >= n { break }
+		let e = std.bytes.find_byte(t, s, n, '\n')
+		if e + 1 >= n { break }
+		if t[e + 1] != '+' { p.bad = p.recs.len(); break }
+		let q = std.bytes.find_byte(t, e + 1, n, '\n') + 1
+		let len = e - s
+		if q + len >= n { break }
+		if t[q + len] != '\n' || len > LONGEST_READ { p.bad = p.recs.len(); break }
+		at = q + len + 1
+		if len <= KEPT_BASES { guess = len }
+		if len > 0 && t[e - 1] == '\r' { len -= 1 }
+		p.push(text_planes(t, s, std.num.min(len, KEPT_BASES)), len, mark)
+	}
+	p.last_len = guess
+	at
+}
+
+/// The first place in `t[0..n]` where a record is sure to start, or NONE: a line that begins with @
+/// while the next but one begins with +. A line of qualities can begin with @, but bases come two lines later.
+@overflow(wrap)
+fn first_record(t: [u8], n: u64) -> u64 {
+	let at = std.bytes.find_byte(t, 0, n, '\n') + 1
+	while at < n {
+		let e = std.bytes.find_byte(t, at, n, '\n') + 1
+		if e >= n { return NONE }
+		let f = std.bytes.find_byte(t, e, n, '\n') + 1
+		if f >= n { return NONE }
+		if t[at] == '@' && t[f] == '+' { return at }
+		at = e
+	}
+	NONE
+}
+
+/// Packs the whole records of `roll`, which holds the text not packed yet, and leaves the rest. `synced` says whether `roll`
+/// begins with a record; if not, the text before the first one goes to `head`.
+fn PackedReads.feed(mut p: PackedReads, mut roll: Vec<u8>, mut synced: bool) {
+	let n = roll.len()
+	roll.resize_u8(n + SPARE_BYTES, 0)
+	let at: u64 = 0
+	if !synced {
+		at = first_record(roll, n)
+		if at == NONE {
+			roll.truncate(n)
+			return
+		}
+		p.head.push_bytes(roll.view_of()[0..at])
+		synced = true
+	}
+	at = p.pack(roll, at, n)
+	let rest: Vec<u8> = []
+	rest.push_bytes(roll.view_of()[at..n])
+	roll.clear()
+	roll.push_bytes(rest)
+}
+
+/// Appends a packed piece, like `accept`. A record cut in two becomes a piece of its own.
+fn Stream.accept_packed(mut s: Stream, move g: DecodedPiece) -> str {
+	let bad = s.check_seam(g)
+	if bad.len() > 0 { return bad }
+	s.text_bytes += g.own
+	s.loose.push_bytes(g.reads.head)
+	if g.reads.recs.len() > 0 || g.reads.tail.len() > 0 || g.reads.bad != NONE {
+		let bad = s.pack_loose()
+		if bad.len() > 0 { return bad }
+		if g.reads.bad != NONE { return s.malformed(g.reads.bad) }
+		s.loose.push_bytes(g.reads.tail)
+		if g.reads.recs.len() > 0 { s.push_packed(move std.mem.replace(mut g.reads, PackedReads {})) }
+	}
+	if g.end_of_file { return s.pack_loose() }
+	""
+}
+
+/// The message about a malformed record, `i` records after those that have arrived.
+fn Stream.malformed(s: Stream, i: u64) -> str { "malformed record near number ${s.records() + i + 1}" }
+
+/// Appends packed reads to the stream.
+fn Stream.push_packed(mut s: Stream, move p: PackedReads) {
+	p.first = s.records()
+	s.lines += 4 * p.recs.len()
+	s.packed.push(move p)
+}
+
+/// Packs the loose text, which must be whole records and blank lines. Returns what is wrong with it, or an empty string.
+fn Stream.pack_loose(mut s: Stream) -> str {
+	let n = s.loose.len()
+	if n == 0 { return "" }
+	let p = PackedReads {}
+	if s.loose[n - 1] != '\n' {
+		s.loose.push('\n')
+		n += 1
+	}
+	s.loose.resize_u8(n + SPARE_BYTES, 0)
+	let at = p.pack(s.loose, 0, n)
+	if p.bad != NONE { return s.malformed(p.bad) }
+	while at < n && s.loose[at] == '\n' { at += 1 }
+	if at < n { return "an input file ends in the middle of a record" }
+	s.loose.clear()
+	if p.recs.len() > 0 { s.push_packed(move p) }
+	""
+}
+
+/// Drops the packed pieces that end before record `r` and gives them to `spare`.
+fn Stream.release_packed(mut s: Stream, r: u64, mut spare: Vec<PackedReads>) {
+	let keep: Vec<PackedReads> = []
+	let old = std.mem.take(mut s.packed)
+	for g in move old { if g.first + g.recs.len() <= r { spare.push(move g) } else { keep.push(move g) } }
+	s.packed = move keep
+}
+
+/// Where record `r` is, as piece and number in it.
+fn Stream.find_packed(s: Stream, r: u64) -> Cursor {
+	let lo = first_where(1, s.packed.len(), { i => s.packed[i].first > r }) - 1
+	Cursor { seg: lo, at: r - s.packed[lo].first }
+}
+
+/// Moves a cursor to the next packed read.
+@inline(always)
+@overflow(wrap)
+fn step_packed(pieces: [PackedReads], mut c: Cursor) {
+	c.at += 1
+	while c.seg + 1 < pieces.len() && c.at >= pieces[c.seg].recs.len() {
+		c.at = 0
+		c.seg += 1
+	}
+}

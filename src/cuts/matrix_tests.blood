@@ -1,0 +1,329 @@
+/// Tests of the counts per cell and feature.
+namespace bloodmap
+
+/// The text of a BGZF file, checked against the checksums of its blocks.
+fn cells_text_of_bgzf(d: [u8]) -> str {
+	let (out, at): (Vec<u8>, u64) = ([], 0)
+	while at < d.len() {
+		let size = std.bytes.load_u16_le(d, at + 16).to_u64() + 1
+		let part = try { std.compress.deflate.inflate_raw(d[at + 18..at + size - 8], 70000)? } catch { _ => return "damaged" }
+		if std.hash.crc32(part) != std.bytes.load_u32_le(d, at + size - 8) { return "wrong checksum" }
+		out.push_bytes(part)
+		at += size
+	}
+	if d[d.len() - 28..d.len()] != press_end().view_of() { return "no end" }
+	text_of(out)
+}
+
+/// Sorted features of up to 3000 bases that can overlap, on each sequence.
+fn cells_random_features(lay: Layout, mut state: u64, n: u64) -> Vec<Feature> {
+	let all: Vec<(u64, u64)> = []
+	for seq in 0..lay.lens.len() {
+		for _i in 0..n {
+			let len = 1 + cells_draw(mut state, 3000)
+			let start = lay.starts[seq] + ORIGIN + cells_draw(mut state, lay.lens[seq] - len)
+			all.push((start, start + len))
+		}
+	}
+	all.sort_unstable()
+	let out: Vec<Feature> = []
+	for (start, end) in all { out.push(Feature { start, end }) }
+	out
+}
+
+test "each zone lists the features that hold its bases" (seed: u64) {
+	let state = seed + 600
+	let features: Vec<Feature> = []
+	for _i in 0..20u64 {
+		let start = cells_draw(mut state, 100)
+		features.push(Feature { start, end: start + 1 + cells_draw(mut state, 30) })
+	}
+	let z = FeatureZones.of(features)
+	assert z.starts[0] == 0
+	assert z.first.len() == z.starts.len() + 1
+	for i in 1..z.starts.len() { assert z.starts[i] > z.starts[i - 1] }
+	for x in 0..140u64 {
+		let p = z.starts.len() - 1
+		while z.starts[p] > x { p -= 1 }
+		let (got, want): (Vec<u64>, Vec<u64>) = ([], [])
+		for k in z.first[p]..z.first[p + 1] { got.push(z.items[k.to_u64()].to_u64()) }
+		for i in 0..features.len() { if features[i].start <= x && x < features[i].end { want.push(i) } }
+		got.sort_u64()
+		assert got == want
+	}
+}
+
+test "without features there is one empty zone" {
+	let z = FeatureZones.of([])
+	assert z.starts == [0] && z.first == [0, 0] && z.items.len() == 0
+}
+
+fn cells_even_features(lay: Layout, n: u64, step: u64, len: u64) -> Vec<Feature> {
+	let out: Vec<Feature> = []
+	for i in 0..n { out.push(Feature { start: lay.starts[0] + ORIGIN + i * step, end: lay.starts[0] + ORIGIN + i * step + len }) }
+	out
+}
+
+test "a span has 250 features if none overlaps the next, and else goes on to the first gap" {
+	let lay = cells_layout(["chr1"], [10000000])
+	let ends: Vec<u64> = []
+	for r in feature_spans(lay, cells_even_features(lay, 600, 100, 100)) { ends.push(r.end_peak) }
+	assert ends == [250, 500, 600]
+	let one = feature_spans(lay, cells_even_features(lay, 600, 100, 101))
+	assert one.len() == 1
+	assert one[0].from == lay.starts[0] + ORIGIN && one[0].to == lay.starts[0] + ORIGIN + 59900 + 101
+	assert one[0].first_peak == 0 && one[0].end_peak == 600
+	let two = cells_even_features(lay, 600, 100, 100)
+	two[100].end = two[100].start + 30000
+	assert feature_spans(lay, two)[0].end_peak == 400
+	assert feature_spans(lay, two)[0].to == two[400].start
+	assert feature_spans(lay, two)[1].first_peak == 400 && feature_spans(lay, two)[1].to == two[599].end
+	assert feature_spans(lay, []).len() == 0
+}
+
+test "a span ends once it has as many bases as a thread takes" {
+	let lay = cells_layout(["chr1"], [10000000])
+	let ends: Vec<u64> = []
+	for r in feature_spans(lay, cells_even_features(lay, 9, 1048576, 1048576)) { ends.push(r.end_peak) }
+	assert ends == [4, 8, 9]
+	ends.clear()
+	for r in feature_spans(lay, cells_even_features(lay, 9, 1048576, 1048575)) { ends.push(r.end_peak) }
+	assert ends == [5, 9]
+}
+
+test "a span of features is on one sequence" {
+	let lay = cells_layout(["chr1", "chr2"], [1000, 1000])
+	let f = [
+		Feature { start: lay.starts[0] + ORIGIN + 10, end: lay.starts[0] + ORIGIN + 20 },
+		Feature { start: lay.starts[0] + ORIGIN + 30, end: lay.starts[0] + ORIGIN + 40 },
+		Feature { start: lay.starts[1] + ORIGIN + 10, end: lay.starts[1] + ORIGIN + 20 },
+	]
+	let out = feature_spans(lay, f)
+	assert out.len() == 2
+	assert out[0].end_peak == 2 && out[0].to == f[1].end
+	assert out[1].first_peak == 2 && out[1].from == f[2].start && out[1].end_peak == 3
+}
+
+test "each feature gets the cuts that lie in it, also where features overlap" (seed: u64) {
+	let state = seed + 700
+	let lay = cells_layout(["chr1", "chr2"], [2500000, 700000])
+	let s = cells_settings()
+	s.single = seed % 4 == 3
+	let (bins, all) = cells_random_bins(s, lay, mut state, 500)
+	let features = cells_random_features(lay, mut state, 400)
+	let plan = CountPlan.of(lay, features)
+	assert plan.rows == 800 && plan.tile == 0
+	let slots = cells_counts_of([(1, 6), (4, 0), (5, 2), (9, 6)])
+	let m = CutCollector.new()
+	let (got, want): (Vec<u64>, Vec<u64>) = ([], [])
+	for r in plan.spans { got.append_copy(m.sorted_counts(bins, s, slots, r, plan)) }
+	for (at, code) in cells_slow_cuts(s, all) {
+		let slot = slots.find(code)
+		if slots.keys[slot] == NONE { continue }
+		for i in 0..features.len() {
+			if at >= features[i].start && at < features[i].end { want.push(i * 16777216 + slots.counts[slot]) }
+		}
+	}
+	want.sort_u64()
+	assert want.len() > 50
+	assert got == want
+}
+
+test "each stretch gets the cuts that lie in it" (seed: u64) {
+	let state = seed + 800
+	let lay = cells_layout(["chr1", "chrM", "chr2"], [5000000, 70000, 700001])
+	let s = cells_settings()
+	s.mito = 1
+	let (bins, all) = cells_random_bins(s, lay, mut state, 500)
+	let tile = [500u64, 50, 5000, 1000000][seed % 4]
+	let plan = CountPlan.of_tiles(lay, tile, 1)
+	let first_rows = (5000000 + tile - 1) / tile
+	assert plan.rows == first_rows + (700001 + tile - 1) / tile
+	let slots = cells_counts_of([(1, 6), (4, 0), (5, 2), (9, 6)])
+	let m = CutCollector.new()
+	let (got, want): (Vec<u64>, Vec<u64>) = ([], [])
+	for r in plan.spans { got.append_copy(m.sorted_counts(bins, s, slots, r, plan)) }
+	for (at, code) in cells_slow_cuts(s, all) {
+		let slot = slots.find(code)
+		if slots.keys[slot] == NONE { continue }
+		for (seq, first) in [(0u64, 0u64), (2, first_rows)] {
+			let begin = lay.starts[seq] + ORIGIN
+			if at >= begin && at < begin + lay.lens[seq] { want.push((first + (at - begin) / tile) * 16777216 + slots.counts[slot]) }
+		}
+	}
+	want.sort_u64()
+	assert want.len() > 50
+	assert got == want
+}
+
+test "stretches of the genome are in spans of whole stretches, but the last of a sequence" {
+	let lay = cells_layout(["chr1"], [9000001])
+	let plan = CountPlan.of_tiles(lay, 1000000, NONE)
+	let begin = lay.starts[0] + ORIGIN
+	assert plan.rows == 10 && plan.tile == 1000000 && plan.spans.len() == 3
+	assert plan.spans[1].from == begin + 4000000 && plan.spans[1].to == begin + 8000000
+	assert plan.spans[1].base == begin + 4000000 && plan.spans[1].first_tile == 4
+	assert plan.spans[2].to == begin + 9000001 && plan.spans[2].first_tile == 8
+	assert CountPlan.of_tiles(lay, 5000000, NONE).spans[1].from == begin + 5000000
+}
+
+test "bins away from a span and barcodes without a track are not counted" {
+	let lay = cells_layout(["chr1"], [100000])
+	let base = lay.starts[0]
+	let s = cells_settings()
+	let plan = CountPlan.of(lay, [Feature { start: base + ORIGIN + 1000, end: base + ORIGIN + 2000 }])
+	let slots = cells_counts_of([(1, 0)])
+	let out: Vec<u64> = []
+	for fragments in [[(base + 100, 900u64, 1u64)], [(base + 2000, 100, 1)], [(base + 1500, 100, 2)]] {
+		cells_bin(s, 0, fragments).collect_features(s, slots, plan.spans[0], plan, mut out)
+	}
+	cells_bin(s, 0, []).collect_features(s, slots, plan.spans[0], plan, mut out)
+	assert out.len() == 0
+	cells_bin(s, 0, [(base + 100, 901, 1)]).collect_features(s, slots, plan.spans[0], plan, mut out)
+	cells_bin(s, 0, [(base + 1999, 100, 1)]).collect_features(s, slots, plan.spans[0], plan, mut out)
+	assert out == [0, 0]
+}
+
+test "a matrix has the files that 10x has" {
+	assert matrix_files("a/b") == ["a/b/matrix.mtx.gz", "a/b/barcodes.tsv.gz", "a/b/features.tsv.gz"]
+}
+
+test "a line of a matrix has the numbers of the feature and the cell from 1 on, and how many cuts there are" {
+	let (text, lines) = matrix_lines([0, pack_count(0, 2), pack_count(0, 2), pack_count(0, 2), pack_count(41, 16777215)], Digits.new())
+	assert text_of(text) == "1 1 1\n1 3 3\n42 16777216 1\n"
+	assert lines == 3
+	let (none, no_lines) = matrix_lines([], Digits.new())
+	assert none.len() == 0 && no_lines == 0
+}
+
+test "a matrix can be longer than the first room for its text" {
+	let keys: Vec<u64> = []
+	let want = ""
+	for i in 0..20000u64 { keys.push(pack_count(i * 3, i % 7)); want.push("${i * 3 + 1} ${i % 7 + 1} 1\n") }
+	let (text, lines) = matrix_lines(keys, Digits.new())
+	assert lines == 20000
+	assert text_of(text) == want
+}
+
+test "the names of stretches begin again on each sequence" {
+	let lay = cells_layout(["chr1", "chrM", "chr2"], [1100, 500, 499])
+	provide { std.tasks.PoolTasks } {
+		let text = cells_text_of_bgzf(tile_names(CountPlan.of_tiles(lay, 500, 1), lay, 3))
+		assert text.lines().len() == 4
+		assert text.lines()[0] == "chr1:0-500\tchr1:0-500\tTiles\tchr1\t0\t500"
+		assert text.lines()[2] == "chr1:1000-1100\tchr1:1000-1100\tTiles\tchr1\t1000\t1100"
+		assert text.lines()[3] == "chr2:0-499\tchr2:0-499\tTiles\tchr2\t0\t499"
+	}
+}
+
+test "all stretches have a name where threads share the work" {
+	let lay = cells_layout(["chr1"], [2000010])
+	provide { std.tasks.PoolTasks } {
+		let lines = cells_text_of_bgzf(tile_names(CountPlan.of_tiles(lay, 100, NONE), lay, 4)).lines()
+		assert lines.len() == 20001
+		for i in 0..20000u64 { assert lines[i].starts_with("chr1:${i * 100}-${i * 100 + 100}\t") }
+		assert lines[20000].ends_with("\t2000000\t2000010")
+	}
+}
+
+test "a peak's line has its place twice, for its number and its name" {
+	let lay = cells_layout(["chr1", "chr2"], [1000, 1000])
+	let start = lay.starts[1] + ORIGIN + 10
+	let (features, text) = peak_features([Peak { start, end: start + 40, summit: start + 3 }], lay)
+	assert features.len() == 1 && features[0].start == start && features[0].end == start + 40
+	assert text_of(text) == "chr2:10-50\tchr2:10-50\tPeaks\tchr2\t10\t50\n"
+	assert peak_features([], lay).1.len() == 0
+}
+
+test "a gene's line has its number, its name and its place with the bases before it, in the order of the genome" {
+	let lay = cells_layout(["chr1", "chrM"], [50000, 5000])
+	let (one, two) = (lay.starts[0] + ORIGIN, lay.starts[1] + ORIGIN)
+	let s = cells_settings()
+	s.mito = 1
+	s.genes = [
+		Gene { start: one + 9000, end: one + 9500, minus: false, id: "E1", name: "B" },
+		Gene { start: two + 10, end: two + 50, minus: false, id: "E2", name: "C" },
+		Gene { start: one + 3000, end: one + 4000, minus: true, id: "E3", name: "A" },
+	]
+	let (features, text) = gene_features(s, lay)
+	assert features.len() == 2
+	assert features[0].start == one + 3000 && features[0].end == one + 6000
+	assert text_of(text) == "E3\tA\tGene Activity\tchr1\t3000\t6000\nE1\tB\tGene Activity\tchr1\t7000\t9500\n"
+}
+
+test "a matrix of one cell has its three files" {
+	let lay = cells_layout(["chr1"], [100000])
+	let (s, base) = (cells_settings(), lay.starts[0])
+	let bins = [cells_bin(s, 0, [(base + 100, 50, 10), (base + 110, 700, 10), (base + 5000, 50, 11)])]
+	let cells = CellTracks.none()
+	let first = base + ORIGIN
+	let features = [Feature { start: first + 100, end: first + 200 }, Feature { start: first + 800, end: first + 900 }]
+	let plan = CountPlan.of(lay, features)
+	let workers = cells_workers(2)
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("cells")?
+		defer std.r#test.TempDir.close_quiet(move t)
+		let (outs, folder) = (Outputs.new(), t.join("m")?)
+		provide { std.sys.Stdio.Capture } {
+			write_matrix(mut outs, folder, s, mut workers, lay, bins, plan, [7, 8], cells, "peaks")?
+			assert outs.missing == [folder.clone()] && outs.parts.len() == 0
+			cells.names = ["A"]
+			cells.slots.add(10, 0)
+			write_matrix(mut outs, folder, s, mut workers, lay, bins, plan, [7, 8], cells, "peaks")?
+			assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Counted 2 peaks in 1 cells in ")
+		}
+		outs.publish()?
+		let lines = cells_text_of_bgzf(std.sys.Fs.read("$folder/matrix.mtx.gz")?).lines()
+		assert lines[0] == "%%MatrixMarket matrix coordinate integer general" && lines[1].starts_with("%")
+		assert lines[2] == "2 1 2" && lines[3] == "1 1 3" && lines[4] == "2 1 1" && lines.len() == 5
+		assert cells_text_of_bgzf(std.sys.Fs.read("$folder/barcodes.tsv.gz")?) == "A\n"
+		assert std.sys.Fs.read("$folder/features.tsv.gz")? == [7, 8]
+	}
+}
+
+test "the table of groups has the cuts of each in each peak" {
+	let lay = cells_layout(["chr1"], [100000])
+	let (s, base) = (cells_settings(), lay.starts[0])
+	let bins = [cells_bin(s, 0, [(base + 100, 50, 5), (base + 110, 700, 6), (base + 120, 50, 7), (base + 5000, 50, 7)])]
+	let peaks: Vec<Peak> = []
+	for (a, b) in [(100u64, 200u64), (300, 400), (800, 900)] {
+		peaks.push(Peak { start: base + ORIGIN + a, end: base + ORIGIN + b, summit: base + ORIGIN + a })
+	}
+	let workers = cells_workers(2)
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("cells")?
+		defer std.r#test.TempDir.close_quiet(move t)
+		let (outs, path) = (Outputs.new(), t.join("x.tsv")?)
+		provide { std.sys.Stdio.Capture } {
+			write_group_counts(mut outs, path, s, mut workers, lay, bins, peaks, cells_two_groups(), "group")?
+			assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Counted 3 peaks in 2 groups in ")
+		}
+		outs.publish()?
+		assert std.sys.Fs.read_text(path)? == "peak\ta\tb\nchr1:100-200\t3\t2\nchr1:300-400\t0\t0\nchr1:800-900\t1\t0\n"
+	}
+}
+
+test "a cut at the border of two features is in the second alone, also between spans" {
+	let lay = cells_layout(["chr1"], [100000])
+	let (s, first) = (cells_settings(), lay.starts[0] + ORIGIN)
+	let plan = CountPlan.of(lay, [Feature { start: first + 100, end: first + 200 }, Feature { start: first + 200, end: first + 300 }])
+	let bins = cells_bin(s, 0, [(lay.starts[0] + 100, 1000, 1), (lay.starts[0] + 101, 100, 1), (lay.starts[0] + 200, 1000, 1)])
+	let slots = cells_counts_of([(1, 0)])
+	for (from, to, want) in [(100u64, 200u64, [0u64, 0]), (200, 300, [16777216, 16777216])] {
+		let out: Vec<u64> = []
+		let r = GenomeSpan { from: first + from, to: first + to, base: 0, first_tile: 0 }
+		bins.collect_features(s, slots, r, plan, mut out)
+		assert out == want
+	}
+}
+
+test "a bin with a single read is counted" {
+	let lay = cells_layout(["chr1"], [100000])
+	let s = cells_settings()
+	s.single = true
+	let first = lay.starts[0] + ORIGIN
+	let plan = CountPlan.of(lay, [Feature { start: first + 100, end: first + 200 }])
+	let out: Vec<u64> = []
+	cells_bin(s, 0, [(lay.starts[0] + 120, 0, 1)]).collect_features(s, cells_counts_of([(1, 0)]), plan.spans[0], plan, mut out)
+	assert out == [0]
+}

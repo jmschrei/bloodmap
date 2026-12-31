@@ -1,0 +1,75 @@
+/// Mapping quality, with chromap's integer truncations and 8-bit wraparound kept.
+namespace bloodmap
+
+/// Quality that each error between the best place and the second best is worth, before other factors.
+const PER_ERROR: f64 = 5.0 * 6.02
+
+/// How many numbers from 0 on have their logarithms in tables.
+const TABLED: u64 = 1024
+
+/// What the quality of a mate depends on: the errors of all its places, its length, and the errors at
+/// the place chosen.
+@derive(Copy)
+struct AlignedMate { tally: Tally, len: u64, errors: u64 }
+
+/// Tables of the logarithms the formulas need: `length_factor` and `count_penalty` of small numbers.
+struct Logs { factors: Vec<f64>, penalties: Vec<u64> }
+
+fn Logs.new() -> Logs {
+	let factors: Vec<f64> = []
+	let penalties: Vec<u64> = []
+	for i in 0..TABLED {
+		factors.push(length_factor(i))
+		penalties.push(count_penalty(i))
+	}
+	Logs { factors, penalties }
+}
+
+/// By how much the length of an alignment lowers its quality: not at all below 50 bases.
+fn length_factor(len: u64) -> f64 { if len < 50 { 1.0 } else { 3.0 / std.f64.ln(len.to_f64()) } }
+
+/// What `n` second-best places take from the quality: 10 log10(n + 1), rounded.
+fn count_penalty(n: u64) -> u64 { (4.343 * std.f64.ln((n + 1).to_f64()) + 0.499).to_u64() }
+
+@inline
+fn Logs.factor(l: Logs, len: u64) -> f64 { if len < TABLED { l.factors[len] } else { length_factor(len) } }
+
+@inline
+fn Logs.penalty(l: Logs, n: u64) -> i64 { (if n < TABLED { l.penalties[n] } else { count_penalty(n) }).to_i64() }
+
+/// The share of the read that is free of errors.
+@inline
+fn AlignedMate.identity(x: AlignedMate) -> f64 { 1.0 - x.errors.to_f64() / x.len.to_f64() }
+
+/// Quality of a read on its own; the second-best place counts as at most `cap` errors worse than the one chosen.
+fn single_quality(l: Logs, x: AlignedMate, cap: u64) -> u64 {
+	let identity = x.identity()
+	let q: i64 = 0
+	if x.tally.best_count <= 1 {
+		let gap = std.num.min(x.tally.second, x.errors + cap).to_f64() - x.errors.to_f64()
+		let t = l.factor(x.len) * (identity * identity)
+		q = std.f64.trunc(PER_ERROR * gap * t * t + 0.499).to_i64()
+	}
+	if x.tally.second_count > 0 { q -= l.penalty(x.tally.second_count) }
+	std.num.max(std.num.min(q, BEST_QUALITY.to_i64()), 0).to_u64()
+}
+
+/// The quality of a mate, raised towards that of its pair where that is higher.
+@inline
+fn blend(q: u64, pair: u64) -> u64 {
+	let mixed = q.to_f64() + pair.to_f64() * 0.65
+	let best = if q > pair { q } else if pair.to_f64() < mixed { pair } else { std.f64.trunc(mixed).to_u64() }
+	std.num.min(std.f64.trunc(best.to_f64() * 1.2).to_u64(), BEST_QUALITY)
+}
+
+/// Quality of a pair that fits one place best.
+///
+/// chromap keeps the quality from the pair's errors in 8 bits, so negative values become large ones, which are then
+/// capped.
+fn pair_quality(l: Logs, a: AlignedMate, b: AlignedMate, pair: Tally) -> u64 {
+	let second = std.num.min(pair.second, a.tally.best + b.tally.best + 3)
+	let raw = std.f64.trunc(PER_ERROR * (second.to_f64() - pair.best.to_f64()) + 0.499).to_i64()
+	if pair.second_count > 0 { raw -= l.penalty(pair.second_count) }
+	let q = std.num.min(raw.to_u8().to_u64(), BEST_QUALITY)
+	std.num.min(blend(single_quality(l, a, 2), q), blend(single_quality(l, b, 2), q))
+}

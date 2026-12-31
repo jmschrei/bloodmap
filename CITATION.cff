@@ -1,0 +1,45 @@
+cff-version: 1.2.0
+message: "bloodmap is based on optimizing chromap. If you use bloodmap, please cite the chromap paper below."
+title: bloodmap
+type: software
+version: 0.1.0
+license: MIT
+repository-code: "https://github.com/jmschrei/bloodmap"
+authors:
+  - family-names: Schreiber
+    given-names: Jacob
+    affiliation: UMass Chan Medical School
+preferred-citation:
+  type: article
+  title: "Fast alignment and preprocessing of chromatin profiles with Chromap"
+  journal: Nature Communications
+  year: 2021
+  volume: 12
+  issue: 1
+  start: 6566
+  doi: 10.1038/s41467-021-26865-w
+  authors:
+    - family-names: Zhang
+      given-names: Haowen
+    - family-names: Song
+      given-names: Li
+    - family-names: Wang
+      given-names: Xiaotao
+    - family-names: Cheng
+      given-names: Haoyu
+    - family-names: Wang
+      given-names: Chenfei
+    - family-names: Meyer
+      given-names: Clifford A.
+    - family-names: Liu
+      given-names: Tao
+    - family-names: Tang
+      given-names: Ming
+    - family-names: Aluru
+      given-names: Srinivas
+    - family-names: Yue
+      given-names: Feng
+    - family-names: Liu
+      given-names: X. Shirley
+    - family-names: Li
+      given-names: Heng

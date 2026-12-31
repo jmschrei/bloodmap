@@ -1,0 +1,82 @@
+/// Tests of the division of crowded bins.
+namespace bloodmap
+
+test "a part ends before it would hold too many, and a start that alone has more is one of its own" {
+	assert part_starts([], 5).1 == 1
+	assert part_starts([0, 0, 9, 0], 5) == ([0, 0, 0, 0], 1)
+	assert part_starts([2, 3, 1, 0, 4, 9, 1], 5) == ([0, 0, 1, 1, 1, 2, 3], 4)
+}
+
+test "keys sort parts in the order of the genome" {
+	let a = BinPart { slot: 4099, bin: 7, part: 2 }
+	assert BinPart.whole(7).key() < a.key() && a.key() < BinPart.whole(8).key() && a.key() >> SPLIT_BITS == 7
+}
+
+/// Stores with some fragments anywhere and many in bin 3, in the form of the style.
+fn parts_stores(seed: u64, s: Style, crowd: u64) -> Vec<Store> {
+	let r = std.tape.fresh(seed)
+	let all: Vec<Store> = []
+	for _w in 0..3u64 {
+		let k = Worker.new()
+		for i in 0..crowd + 40 {
+			let start = if i < crowd { (3 << 20) + 500 + r.pick(30) * r.pick(30) } else { r.pick(6 << 20) }
+			k.out.push(pack_record(start, 50 + r.pick(4), 20 + 20 * r.pick(2), r.pick(2) == 0))
+			if s.cells { k.out_bc.push(r.pick(5)) }
+		}
+		k.bin(Borders { bounds: [], spans: [] }, s)
+		all.push(std.mem.replace(mut k.store, Store.new()))
+	}
+	all.push(Store.new())
+	all
+}
+
+test "crowded bins are divided without a change to what is sorted, and without more slabs than needed" (seed: u64) {
+	provide { std.tasks.PoolTasks } {
+		for form in 0..3u64 {
+			let s = files_style()
+			s.even = true
+			s.cells = form > 0
+			s.packed = form == 2
+			s.quality = 30
+			let whole = parts_stores(seed, s, 3000)
+			let all = parts_stores(seed, s, 3000)
+			let parts = divide_bins(mut all, s, 1000)
+			assert parts.len() > EVEN + 9 && parts[0].slot == 0 && parts[parts.len() - 1].bin == EVEN - 1
+			for i in 1..parts.len() { assert parts[i - 1].key() < parts[i].key() }
+			for i in 0..3 { assert all[i].slabs <= whole[i].slabs + parts.len() - EVEN + 1 }
+			let k = Worker.new()
+			let got: Vec<u64> = []
+			let last = 0u64
+			for p in parts {
+				if p.bin != 3 { continue }
+				let b = k.open_bin(s, p, all)
+				assert b.n <= 500 || start_in(b.recs[0]) == start_in(b.recs[s.words() * (b.n - 1)])
+				assert start_in(b.recs[0]) > last
+				last = start_in(b.recs[s.words() * (b.n - 1)])
+				got.append_copy(b.recs)
+				k.close_bin(s, p, move b)
+			}
+			let b = k.open_bin(s, BinPart.whole(3), whole)
+			assert got == b.recs
+			for p in parts {
+				if p.bin != 3 { assert files_stored(all, p.slot, s.width()) == files_stored(whole, p.slot, s.width()) }
+			}
+		}
+	}
+}
+
+test "bins stay whole if none is crowded, if all hold as many, or if they were chosen to hold equal shares" {
+	provide { std.tasks.PoolTasks } {
+		let s = files_style()
+		s.even = true
+		let all = parts_stores(5, s, 300)
+		assert divide_bins(mut all, s, 5000).len() == EVEN
+		let k = Worker.new()
+		for i in 0..EVEN * 4 { k.out.push(((i % EVEN) << 44) | (i << 24)) }
+		k.bin(Borders { bounds: [], spans: [] }, s)
+		let level: Vec<Store> = [std.mem.replace(mut k.store, Store.new())]
+		assert divide_bins(mut level, s, 1).len() == EVEN
+		s.even = false
+		assert divide_bins(mut all, s, 1).len() == BINS
+	}
+}

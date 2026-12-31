@@ -1,0 +1,88 @@
+/// Tests of where the sequences lie.
+namespace bloodmap
+
+/// An index with only a table of sequences, (name, start, length), and its description.
+fn files_table(seqs: [(str, u64, u64)], total: u64) -> (Vec<u8>, Index) {
+	let table: Vec<u8> = [7, 7, 7]
+	let names: Vec<u8> = []
+	for (name, start, len) in seqs {
+		table.push_bytes(words([start, len, names.len(), name.len()]))
+		names.push_bytes(std.bytes.of_str(name))
+	}
+	let at = table.len()
+	table.push_bytes(names)
+	(table, Index {
+		seqs: seqs.len(), total, bucket_count: 0, table: 3, names: at, bases: 0, unknown: 0, coarse: 0, buckets: 0, occ_base: 0, occ: 0,
+		sums: 0, murky: [0; 64],
+	})
+}
+
+/// Three sequences: one that ends with a page, one that begins the next, and one of a single base.
+fn files_three() -> Layout {
+	let (d, ix) = files_table([("a", PAD, PAD), ("bb", 3 * PAD, PAD + 1), ("c", 5 * PAD + 1, 1)], 7 * PAD)
+	Layout.read(d, ix)
+}
+
+/// Checks that each page names the sequence that has bases in it.
+fn files_check_pages(l: Layout) {
+	for p in 0..l.page.len() {
+		let want = NO_SEQ
+		for i in 0..l.starts.len() { if l.starts[i] < (p + 1) * PAD && l.starts[i] + l.lens[i] > p * PAD { want = i.to_u32() } }
+		assert l.page[p] == want
+	}
+}
+
+/// The layout after a file of names.
+fn files_arranged(l: Layout, order: str) -> Layout needs { std.sys.Fs } fails { InputError, std.sys.IoError } {
+	std.sys.write_text("order", order)?
+	l.arrange("order")?
+}
+
+test "the layout is read from the index" {
+	let l = files_three()
+	assert l.starts == [PAD, 3 * PAD, 5 * PAD + 1]
+	assert l.lens == [PAD, PAD + 1, 1]
+	assert l.names == [['a'], ['b', 'b'], ['c']]
+	assert l.page.len() == 9
+	files_check_pages(l)
+}
+
+test "the room of a sequence reaches to the next, and behind the last to the end of a page" {
+	let l = files_three()
+	assert room_of(l, 0) == 2 * PAD
+	assert room_of(l, 1) == 2 * PAD + 1
+	assert room_of(l, 2) == 2 * PAD
+	l.lens[2] = PAD
+	assert room_of(l, 2) == 3 * PAD
+}
+
+test "a file of names puts sequences in another order" {
+	provide { std.sys.MemFs } {
+		let l = files_three()
+		let new = files_arranged(l, "c\r\n\nbb\n")?
+		assert new.starts == [5 * PAD + 1, 3 * PAD, PAD]
+		assert new.lens == l.lens && new.names == l.names
+		files_check_pages(new)
+		let last = files_arranged(l, "bb")?
+		assert last.starts == [3 * PAD + 1, PAD, 5 * PAD + 1]
+		files_check_pages(last)
+		let same = files_arranged(l, "")?
+		assert same.starts == l.starts
+		files_check_pages(same)
+	}
+}
+
+test "a file that names an unknown sequence is refused" {
+	provide { std.sys.MemFs } {
+		let said = try { let _ = files_arranged(files_three(), "a\nx\n")?; "" } catch { InputError { message } => message, _ => ? }
+		assert said == "order names sequences that are not in the index"
+	}
+}
+
+test "the sequence under a cut" {
+	let l = files_three()
+	assert l.under(PAD + ORIGIN) == (0, PAD + ORIGIN)
+	assert l.under(2 * PAD - 1 + ORIGIN) == (0, PAD + ORIGIN)
+	assert l.under(4 * PAD + ORIGIN) == (1, 3 * PAD + ORIGIN)
+	assert l.under(5 * PAD + 1 + ORIGIN) == (2, 5 * PAD + 1 + ORIGIN)
+}

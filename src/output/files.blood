@@ -1,0 +1,167 @@
+/// Output files. They are checked before any work, written under other names, and get their own when the whole run has
+/// succeeded, so that a run that fails leaves what was there before. Pipes and devices are written directly.
+namespace bloodmap
+
+/// The files of a run that wait for their names, as (present name, final name), and those that could not be made because
+/// there was nothing to put in them.
+struct Outputs { stamp: u64, parts: Vec<(str, str)>, missing: Vec<str> }
+
+/// An open output. Pipes take bytes only in order.
+@derive(Copy)
+struct Sink { raw: i32, seekable: bool }
+
+fn Outputs.new() -> Outputs { Outputs { stamp: std.perf.now_ns(), parts: [], missing: [] } }
+
+/// The folder of a path with the slash behind it; empty for the present one.
+fn folder_of(path: str) -> str {
+	let cut = std.bytes.rfind_byte(std.bytes.of_str(path), 47) ?? NONE
+	if cut == NONE { "" } else { path[0..cut + 1].clone() }
+}
+
+/// Whether a path names something that the process has open already.
+fn is_open_file(path: str) -> bool {
+	is_one_of(path, ["/dev/stdin", "/dev/stdout", "/dev/stderr"]) || path.starts_with("/dev/fd/") || path.starts_with("/proc/")
+}
+
+/// What a path stands for when symbolic links are followed.
+fn follow(path: str) -> str needs { std.sys.Fs } {
+	let at = path.clone()
+	if is_open_file(path) { return at }
+	for _i in 0..40u64 {
+		let st = try { std.sys.Fs.stat(at)? } catch { _ => return at }
+		if st.kind != std.sys.FileKind.Symlink { return at }
+		let to = try { std.sys.Fs.read_link(at)? } catch { _ => return at }
+		at = if to.starts_with("/") { to } else { "${folder_of(at)}$to" }
+		if is_open_file(at) { return at }
+	}
+	at
+}
+
+/// What tells files apart whatever they are called; empty for one that does not matter, such as /dev/null.
+fn identity(path: str) -> str needs { std.sys.Fs } {
+	let at = follow(path)
+	if at == "/dev/null" { return "" }
+	if is_open_file(at) { return at }
+	try {
+		let st = std.sys.Fs.stat(at)?
+		return "${st.dev}:${st.inode}"
+	} catch { _ => {} }
+	let folder = folder_of(at)
+	let st = try { std.sys.Fs.stat(follow("${if folder.len() == 0 { "./" } else { folder }}."))? } catch { _ => return at }
+	"${st.dev}:${st.inode}/${at[folder.len()..at.len()]}"
+}
+
+/// Whether bytes can be written to any place of an output: true for a regular file and one that does not exist yet.
+fn takes_any_order(path: str) -> bool needs { std.sys.Fs } {
+	if is_open_file(path) { return false }
+	try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.File } catch { _ => true }
+}
+
+/// Refuses an output that cannot be written, or that would replace an input or another output. Both lists hold pairs of
+/// an option and its path.
+fn check_outputs(outputs: [(str, str)], inputs: [(str, str)]) needs { std.sys.Fs } fails { InputError } {
+	let used: Vec<(str, str)> = []
+	for (option, path) in inputs { used.push((option.clone(), identity(path))) }
+	let stamp = std.perf.now_ns()
+	for (option, path) in outputs {
+		let own = identity(path)
+		for (other, x) in used { if own.len() > 0 && x == own { fail wrong("$option and $other name the same file, $path") } }
+		used.push((option.clone(), move own))
+		let at = follow(path)
+		if at.ends_with("/") || is_folder(at) { fail wrong("$option: $path is a folder") }
+		if !takes_any_order(at) { continue }
+		let part = "$at.$stamp.part"
+		try {
+			if std.sys.Fs.exists(at)? { std.sys.Fs.close_quiet(std.sys.Fs.open(at, std.sys.OpenHow.Append)?) }
+			std.sys.Fs.close_quiet(std.sys.Fs.open(part, std.sys.OpenHow.CreateNew)?)
+			std.sys.Fs.remove(part)?
+		} catch { _ => fail wrong("cannot write $path; its folder must exist, and you must be allowed to write there") }
+	}
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { _ => false } }
+
+/// Opens an output, under another name if it is a file. A file that is replaced keeps its permissions.
+fn Outputs.open(mut o: Outputs, path: str) -> Sink needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let at = follow(path)
+	if at == "/dev/stdout" { return Sink { raw: 1, seekable: false } }
+	if !takes_any_order(at) {
+		let fd = try { std.sys.Fs.open(at, std.sys.OpenHow.Truncate)? } catch { _ => fail wrong("cannot write $path") }
+		return Sink { raw: std.os.into_raw(move fd), seekable: false }
+	}
+	let part = "$at.${o.stamp}.part"
+	let fd = try { std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreateNew)? } catch { _ => fail wrong("cannot write $path") }
+	o.parts.push((part, at.clone()))
+	let raw = std.os.into_raw(move fd)
+	try { std.os.fchmod(raw, std.sys.Fs.stat(at)?.mode.to_u32() & 4095)? } catch { _ => {} }
+	Sink { raw, seekable: true }
+}
+
+/// Closes a file that was written. False if that fails, as it can on a network file system where the disk is full.
+fn closed(raw: i32) -> bool needs { std.os.Libc } { try { std.os.close(std.os.from_raw(raw))?; true } catch { _ => false } }
+
+fn Sink.close(s: Sink) -> bool needs { std.os.Libc } { s.raw <= 2 || closed(s.raw) }
+
+/// Writes a small output, compressed if its name ends in .gz.
+fn Outputs.save(mut o: Outputs, path: str, text: [u8]) needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	if path.ends_with(".gz") { o.save_bytes(path, bgzf(text))? } else { o.save_bytes(path, text)? }
+}
+
+/// Writes a small output as it is.
+fn Outputs.save_bytes(mut o: Outputs, path: str, d: [u8]) needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let s = o.open(path)?
+	let good = write_range(s.raw, 0, d, s.seekable)
+	if !s.close() || !good { fail wrong("cannot write $path") }
+}
+
+/// Bytes of text in a block of BGZF, as bgzip has them.
+const BGZF_TEXT: u64 = 65280
+
+/// A text as BGZF.
+fn bgzf(text: [u8]) -> Vec<u8> {
+	let out = bgzf_blocks(text)
+	out.push_bytes(press_end())
+	out
+}
+
+/// A text as BGZF, compressed on so many threads.
+fn bgzf_on(text: [u8], threads: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+	let parts = std.tasks.for_n_bounded((text.len() + BGZF_TEXT - 1) / BGZF_TEXT, threads) { i =>
+		bgzf_blocks(text[i * BGZF_TEXT..std.num.min((i + 1) * BGZF_TEXT, text.len())])
+	}
+	let out: Vec<u8> = []
+	for x in parts { out.push_bytes(x) }
+	out.push_bytes(press_end())
+	out
+}
+
+/// A text as the blocks of BGZF, without the one that ends a file.
+fn bgzf_blocks(text: [u8]) -> Vec<u8> {
+	let out: Vec<u8> = []
+	let at: u64 = 0
+	while at < text.len() {
+		let part = text[at..std.num.min(at + BGZF_TEXT, text.len())]
+		let body = std.compress.deflate.deflate_level(part, 6)
+		out.push_bytes(press_end()[0..16])
+		out.push_u16_le((body.len() + 25).to_u16())
+		out.push_bytes(body)
+		out.push_u32_le(std.hash.crc32(part))
+		out.push_u32_le(part.len().to_u32())
+		at += part.len()
+	}
+	out
+}
+
+/// Gives all files their names.
+fn Outputs.publish(mut o: Outputs) needs { std.sys.Fs } fails { InputError } {
+	for (part, path) in o.parts {
+		try { std.sys.Fs.rename(part, path)? } catch { _ => fail wrong("cannot give $part its name, $path") }
+	}
+	o.parts.clear()
+}
+
+/// Removes the files of a run that failed.
+fn Outputs.abandon(mut o: Outputs) needs { std.sys.Fs } {
+	for (part, _path) in o.parts { try { std.sys.Fs.remove(part)? } catch { _ => {} } }
+	o.parts.clear()
+}

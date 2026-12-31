@@ -1,0 +1,376 @@
+/// Tests of packed reads.
+namespace bloodmap
+
+/// Bases of reads: most have 70 of A, C, G and T; the others have other lengths, or letters of other kinds.
+fn reads_bases(mut r: std.rand.Rng, count: u64) -> Vec<Vec<u8>> {
+	let lens: [u64; 10] = [1, 31, 32, 33, 63, 64, 65, 128, 255, 300]
+	let out: Vec<Vec<u8>> = []
+	for _i in 0..count {
+		let len = if r.below(4) == 0 { lens[r.below(10)] } else { 70 }
+		out.push(reads_letters(mut r, len, if r.below(5) == 0 { "ACGTNacgtn." } else { "ACGT" }))
+	}
+	out
+}
+
+/// Reads as FASTQ, with qualities that can look like the start of other lines.
+fn reads_fastq(bases: [Vec<u8>], end: str) -> Vec<u8> {
+	let out: Vec<u8> = []
+	for i in 0..bases.len() {
+		out.push_bytes(std.bytes.of_str("@r$i x$end"))
+		out.push_bytes(bases[i])
+		out.push_bytes(std.bytes.of_str("$end+$end"))
+		for j in 0..bases[i].len() { out.push(std.bytes.of_str("@+I")[(i + j) % 3]) }
+		out.push_bytes(std.bytes.of_str(end))
+	}
+	out
+}
+
+/// The bases of a read that are kept, as `reads_spell` shows them.
+fn reads_kept(bases: [u8]) -> str {
+	let out: Vec<u8> = []
+	for c in bases[0..std.num.min(bases.len(), 255)] {
+		out.push(match c { 'A' | 'a' => 'A', 'C' | 'c' => 'C', 'G' | 'g' => 'G', 'T' | 't' => 'T', _ => 'N' })
+	}
+	text_of(out)
+}
+
+/// Packs a text and returns the reads and where the rest begins.
+fn reads_pack(text: [u8]) -> (PackedReads, u64) {
+	let t = text.to_vec()
+	t.resize_u8(text.len() + 64, 0)
+	let p = PackedReads {}
+	let at = p.pack(t, 0, text.len())
+	(move p, at)
+}
+
+test "packed reads are those of the text" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	let bases = reads_bases(mut r, 60)
+	for end in ["\n", "\r\n"] {
+		let text = reads_fastq(bases, end)
+		let (p, at) = reads_pack(text)
+		assert at == text.len() && p.bad == NONE && p.recs.len() == bases.len()
+		for i in 0..bases.len() {
+			assert p.length(i) == bases[i].len()
+			assert reads_spell(p.read(i)) == reads_kept(bases[i])
+		}
+	}
+}
+
+test "one ambiguous base anywhere in a read is kept" {
+	for i in 0..255u64 {
+		let bases = Vec.filled<u8>(255, 'T')
+		bases[i] = 'N'
+		let (p, _at) = reads_pack(reads_fastq([bases.clone()], "\n"))
+		assert reads_spell(p.read(0)) == text_of(bases)
+	}
+}
+
+test "reads without bases are kept" {
+	let (p, at) = reads_pack(b"@a\n\n+\n\n@b\nAC\n+\nII\n@c\r\n\r\n+\r\n\r\n")
+	assert at == 29 && p.bad == NONE && p.recs.len() == 3
+	assert p.length(0) == 0 && p.length(1) == 2 && p.length(2) == 0
+	assert p.code(0, 16) == 0
+	assert reads_spell(p.read(1)) == "AC"
+}
+
+test "only records that lie whole in the text are packed" {
+	let r = std.rand.seeded(5)
+	let bases: Vec<Vec<u8>> = [b"AC".to_vec()]
+	for letters in ["ACGTN", "ACGT", "ACGT"] { bases.push(reads_letters(mut r, 20, letters)) }
+	let text = reads_fastq(bases, "\n")
+	let ends: Vec<u64> = [0]
+	for i in 0..4u64 { ends.push(reads_fastq(bases.view_of()[0..i + 1], "\n").len()) }
+	for n in 0..text.len() + 1 {
+		let t = text.clone()
+		t.resize_u8(text.len() + 64, '\n')
+		let p = PackedReads {}
+		let at = p.pack(t, 0, n)
+		let whole: u64 = 0
+		while whole < 4 && ends[whole + 1] <= n { whole += 1 }
+		assert p.bad == NONE && p.recs.len() == whole && at == ends[whole]
+	}
+}
+
+test "a malformed record is numbered" {
+	let good = "@a\nACGT\n+\nIIII\n"
+	for wrong in [
+		"a\nACGT\n+\nIIII\n", "@a\nACGT\nIIII\n@b\n", "@a\nACGT\n+\nIII\n@b\n", "@a\nACGT\n+\nIIIII\n", "\n@a\nACGT\n+\nIIII\n",
+	] {
+		for before in 0..3u64 {
+			let text = ""
+			for _i in 0..before { text.push(good) }
+			text.push(wrong)
+			let (p, _at) = reads_pack(std.bytes.of_str(text))
+			assert p.bad == before && p.recs.len() == before
+		}
+	}
+}
+
+test "blank lines are left if nothing follows them" {
+	let (p, at) = reads_pack(b"@a\nACGT\n+\nIIII\n\n\n")
+	assert p.bad == NONE && p.recs.len() == 1 && at == 15
+}
+
+test "the longest read has 65535 bases" {
+	for len in [65535u64, 65536] {
+		let (p, _at) = reads_pack(reads_fastq([Vec.filled<u8>(len, 'C')], "\n"))
+		assert (p.bad == 0) == (len == 65536)
+		if len == 65535 {
+			assert p.length(0) == len && p.read(0).len == 255
+			assert p.recs[0] & UNKNOWN == 0
+		}
+	}
+}
+
+test "the end of a line, or of the text" {
+	let t = Vec.filled<u8>(200, 'x')
+	t[90] = '\n'
+	let name: u64 = 0
+	for from in [0u64, 26, 27, 58, 59, 89, 90] { assert line_end(t, from, 120, mut name) == 90 }
+	assert line_end(t, 91, 120, mut name) == 120
+	assert line_end(t, 0, 90, mut name) == 90
+	assert line_end(t, 0, 70, mut name) == 70
+	assert line_end(t, 5, 5, mut name) == 5
+}
+
+test "a read with other letters is not packed as a plain one" {
+	let t = Vec.filled<u8>(300, 'G')
+	for len in [1u64, 32, 33, 63, 64, 65, 130] {
+		for odd in [0u64, len / 2, len - 1] {
+			let d = t.clone()
+			d[7 + odd] = 'N'
+			let p = PackedReads {}
+			assert p.push_plain(d, 7, len, 9) == false
+			assert p.recs.len() == 0 && p.bits.len() == 0
+		}
+		let d = t.clone()
+		d[6] = 'N'
+		d[7 + len] = 'N'
+		let p = PackedReads {}
+		assert p.push_plain(d, 7, len, 9)
+		assert p.length(0) == len && reads_spell(p.read(0)) == text_of(t.view_of()[0..len])
+	}
+}
+
+test "the barcode of a packed read is that of its text" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for full in 1..33u64 {
+		for len in [1u64, full, full + 1, 40, 64, 100, 128, 300] {
+			let bases = reads_letters(mut r, len, "ACGT")
+			if r.below(2) == 0 { bases[r.below(len)] = 'N' }
+			let (p, _at) = reads_pack(reads_fastq([b"ACGTN".to_vec(), bases.clone()], "\n"))
+			let clean = len >= full
+			for c in bases.view_of()[0..std.num.min(len, full)] { if c == 'N' { clean = false } }
+			assert p.known_code(1, full) == clean
+			let want: u64 = 0
+			for i in 0..full {
+				want = want * 4 + (if i >= len { 0u64 } else { match bases[i] { 'C' => 1u64, 'G' => 2u64, 'T' => 3u64, _ => 0u64 } })
+			}
+			assert p.code(1, full) == want
+		}
+	}
+}
+
+test "the first sure start of a record in a piece of a text" {
+	let r = std.rand.seeded(1)
+	let bases = reads_bases(mut r, 6)
+	let starts: Vec<u64> = []
+	for i in 0..6u64 { starts.push(reads_fastq(bases.view_of()[0..i], "\n").len()) }
+	let text = reads_fastq(bases, "\n")
+	for from in 0..text.len() {
+		let want = NONE
+		for i in 0..6u64 { if want == NONE && starts[i] > from { want = starts[i] - from } }
+		assert first_record(text.view_of()[from..text.len()], text.len() - from) == want
+	}
+}
+
+test "a start of a record is only sure once its third line has begun" {
+	let t = b"II\n@a\nAC\n+\nII\n"
+	for n in 0..15u64 { assert first_record(t, n) == (if n > 9 { 3 } else { NONE }) }
+}
+
+test "text is packed as soon as a record is whole, and the text before the first one is kept apart" {
+	let p = PackedReads {}
+	let synced = false
+	let roll = b"T\n+\nI".to_vec()
+	p.feed(mut roll, mut synced)
+	assert !synced && p.recs.len() == 0 && text_of(roll) == "T\n+\nI"
+	roll.push_bytes(b"I\n@a\nAC\n+\nII\n@b\nA")
+	p.feed(mut roll, mut synced)
+	assert synced && p.recs.len() == 1 && text_of(p.head) == "T\n+\nII\n" && text_of(roll) == "@b\nA"
+	roll.push_bytes(b"C\n+\nII\n")
+	p.feed(mut roll, mut synced)
+	assert p.recs.len() == 2 && roll.len() == 0
+}
+
+/// Sends a text through a stream in pieces that end at `cuts`, of which the workers see `block` bytes at a time.
+fn reads_send(mut s: Stream, text: [u8], cuts: [u64], block: u64) -> str {
+	let from: u64 = 0
+	let made: Vec<DecodedPiece> = []
+	for i in 0..cuts.len() {
+		let g = DecodedPiece.new([], 0, s.order)
+		s.order += 1
+		let synced = from == 0
+		let roll: Vec<u8> = []
+		let at = from
+		while at < cuts[i] {
+			let to = std.num.min(at + block, cuts[i])
+			roll.push_bytes(text[at..to])
+			g.reads.feed(mut roll, mut synced)
+			at = to
+		}
+		if synced { g.reads.tail.push_bytes(roll) } else { g.reads.head.push_bytes(roll) }
+		g.from = from
+		g.to = cuts[i]
+		g.own = cuts[i] - from
+		g.end_of_file = i + 1 == cuts.len()
+		from = cuts[i]
+		made.push(move g)
+	}
+	made.reverse()
+	s.receive(move made)
+}
+
+/// Up to `most` cuts of a text of `n` bytes, in order and none twice, the last at its end.
+fn reads_cuts(mut r: std.rand.Rng, n: u64, most: u64) -> Vec<u64> {
+	let all: Vec<u64> = [n]
+	for _i in 0..r.below(most) { all.push(1 + r.below(n)) }
+	all.sort()
+	let out: Vec<u64> = []
+	for x in all { if !out.contains(x) { out.push(x) } }
+	out
+}
+
+test "pieces that cut lines and records give the reads of the whole text" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for end in ["\n", "\r\n"] {
+		for most in [1u64, 5, 60, 600] {
+			let s = Stream { id: 0, names: ["x"], packs: true }
+			let bases: Vec<Vec<u8>> = []
+			let bytes: u64 = 0
+			for tail in ["", "\n", "\n\n\n\n"] {
+				let own = reads_bases(mut r, 1 + r.below(20))
+				let text = reads_fastq(own, end)
+				if tail.len() == 0 { let _ = text.pop()? } else { text.push_bytes(std.bytes.of_str(tail)) }
+				assert reads_send(mut s, text, reads_cuts(mut r, text.len(), most), 1 + r.below(200)) == ""
+				bytes += text.len()
+				for x in move own { bases.push(move x) }
+			}
+			assert s.records() == bases.len() && s.loose.len() == 0 && s.text_bytes == bytes
+			for g in s.packed { assert g.recs.len() > 0 }
+			let c = s.find_packed(0)
+			for i in 0..bases.len() {
+				let f = s.find_packed(i)
+				assert f.seg == c.seg && f.at == c.at
+				assert s.packed[c.seg].length(c.at) == bases[i].len()
+				assert reads_spell(s.packed[c.seg].read(c.at)) == reads_kept(bases[i])
+				step_packed(s.packed, mut c)
+			}
+		}
+	}
+}
+
+test "a malformed record is numbered in the stream, wherever the text is cut" {
+	let r = std.rand.seeded(2)
+	let text = reads_fastq([reads_letters(mut r, 9, "ACGT"), reads_letters(mut r, 9, "ACGT")], "\n")
+	text.push_bytes(b"@c\nACGT\n-\nIIII\n")
+	text.push_bytes(reads_fastq([reads_letters(mut r, 9, "ACGT")], "\n"))
+	for block in [7u64, 1000] {
+		for cut in [30u64, 64, 70, 80] {
+			let s = Stream { id: 0, names: ["x"], packs: true }
+			assert reads_send(mut s, b"@z\nA\n+\nI\n", [9], 100) == ""
+			assert reads_send(mut s, text, [cut, text.len()], block) == "malformed record near number 4"
+		}
+	}
+}
+
+test "a file must not end within a record" {
+	let text = b"@a\nACGT\n+\nIIII\n@b\nACGT\n+\nIIII"
+	for n in 16..text.len() {
+		let s = Stream { id: 0, names: ["x"], packs: true }
+		let bad = reads_send(mut s, text[0..n], [n], 100)
+		assert bad == "an input file ends in the middle of a record" || (n > 25 && bad == "malformed record near number 2")
+	}
+	let s = Stream { id: 0, names: ["x"], packs: true }
+	assert reads_send(mut s, text, [text.len()], 100) == ""
+	assert s.records() == 2
+}
+
+test "packed pieces are given back once all of their reads are done" {
+	let s = Stream { id: 0, names: ["x"], packs: true }
+	for n in [3u64, 1, 2] {
+		let bases: Vec<Vec<u8>> = []
+		for _i in 0..n { bases.push(b"ACGT".to_vec()) }
+		let text = reads_fastq(bases, "\n")
+		assert reads_send(mut s, text, [text.len()], 1000) == ""
+	}
+	let spare: Vec<PackedReads> = []
+	s.release_packed(2, mut spare)
+	assert spare.len() == 0 && s.packed.len() == 3
+	s.release_packed(4, mut spare)
+	assert spare.len() == 2 && spare[0].recs.len() == 3 && spare[1].recs.len() == 1
+	assert s.packed.len() == 1 && s.packed[0].first == 4
+	assert s.find_packed(5).seg == 0 && s.find_packed(5).at == 1
+}
+
+test "a buffer for reads can be used again" {
+	let (p, _at) = reads_pack(b"@a\nACGN\n+\nIIII\n\n@")
+	p.head.push('x')
+	p.tail.push('x')
+	p.first = 7
+	assert p.bad == 1
+	p.clear()
+	assert p.recs.len() + p.bits.len() + p.head.len() + p.tail.len() + p.first == 0 && p.bad == NONE
+}
+
+test "the marks of names are equal exactly if the names are of one fragment" (seed: u64) {
+	let r = std.rand.seeded(seed)
+	for _i in 0..300u64 {
+		let n = 1 + r.below(45)
+		let one = reads_letters(mut r, n, "abc123456:/_.")
+		let two = one.clone()
+		if r.below(2) == 0 {
+			let at = if r.below(2) == 0 { n - 1 } else { n - 1 - r.below(std.num.min(n, 15)) }
+			two[at] = reads_letters(mut r, 1, "123456ab/")[0]
+		}
+		if r.below(8) == 0 { two.push('1') }
+		let marks: Vec<u64> = []
+		for x in [one.clone(), two.clone()] {
+			let text = reads_letters(mut r, 5, "xyz")
+			text.push_bytes(x)
+			text.push_bytes(reads_letters(mut r, 40, " xyz"))
+			marks.push(name_mark(text, 5, 5 + x.len()))
+			assert marks[marks.len() - 1] < 65536
+		}
+		assert (marks[0] == marks[1]) == same_fragment(one, two)
+	}
+}
+
+test "a name ends at the first space or tab, or with its line" {
+	let name: u64 = 0
+	for (before, ends) in [(3u64, 3u64), (31, 31), (32, 32), (70, 70)] {
+		for sign in [32u8, 9, 10] {
+			let t: Vec<u8> = Vec.filled<u8>(before, 'a')
+			t.push(sign)
+			t.push_bytes(Vec.filled<u8>(40, 'b'))
+			t.push_bytes(b" \t\n")
+			let n = t.len()
+			t.resize_u8(n + 64, 0)
+			let end = line_end(t, 0, n, mut name)
+			assert name == ends && end == if sign == '\n' { before } else { n - 1 }
+			assert line_end(t, 0, before, mut name) == before && name == before
+		}
+	}
+}
+
+test "a packed read keeps the mark of its name beside its bases" {
+	let p = PackedReads {}
+	let t = b"@ab/1 x\nACGT\n+\nIIII\n@cd\nACNT\n+\nIIII\n@ab/2\nACGA\n+\nIIII\n".to_vec()
+	let n = t.len()
+	t.resize_u8(n + 64, 0)
+	assert p.pack(t, 0, n) == n && p.bad == NONE
+	assert p.mark(0) == name_mark(t, 1, 5) && p.mark(1) != p.mark(0) && p.mark(2) == p.mark(0)
+	assert reads_spell(p.read(0)) == "ACGT" && reads_spell(p.read(1)) == "ACNT" && reads_spell(p.read(2)) == "ACGA"
+	assert p.length(1) == 4 && !p.known_code(1, 4) && p.known_code(1, 2) && !p.known_code(1, 5)
+}

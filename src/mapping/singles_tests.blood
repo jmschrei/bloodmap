@@ -1,0 +1,330 @@
+/// Tests of the mapping of single reads, and the table of seeds that the tests of whole mappers use.
+namespace bloodmap
+
+/// Gives a world its table of seeds, made from all of its bases like that of an index.
+fn MappingWorld.add_seeds(mut w: MappingWorld) {
+	let to = w.lay.starts[0] + w.lay.lens[0]
+	let parts: u64 = 1u64 << PART_BITS
+	let count = parts * GROUP
+	w.ix.bucket_count = count
+	w.ix.buckets = w.d.len()
+	let (occ, bases): (Vec<u32>, Vec<u64>) = ([], [])
+	for pass in 0..PASSES {
+		let job = Span { from: MAPPING_START, to, lo: MAPPING_START, hi: to }
+		let found: Vec<Scatter> = [scatter_seeds(w.codes, job, pass)]
+		for i in 0..parts / PASSES {
+			let p = gather_part(found, pass * (parts / PASSES) + i, count)
+			w.d.push_bytes(p.buckets)
+			bases.push(occ.len())
+			for x in p.occ { occ.push(x) }
+		}
+	}
+	w.ix.occ_base = w.d.len()
+	w.d.push_bytes(words(bases))
+	w.ix.occ = w.d.len()
+	w.d.push_bytes(half_words(occ))
+	w.d.push_bytes(Vec.filled<u8>(READ_PAST, 0))
+}
+
+/// Compares a read, given on the strand of the reference, at the place where its first base there is at `start`.
+fn mapping_single_fit(w: MappingWorld, codes: [u8], start: u64, forward: bool, most: u64, gaps: bool) -> (u64, u64, u64) {
+	let (at, gap) = (0u64, 77u64)
+	let place = place_from(start, codes.len(), forward)
+	let errors = single_errors(w.d, w.ix, w.lay, mapping_read(codes), place, most, gaps, mut at, mut gap)
+	(errors, at, gap)
+}
+
+/// A single read, given on the strand of the reference.
+fn mapping_alone(codes: [u8], forward: bool) -> SingleRead {
+	let read = mapping_read(if forward { codes.to_vec() } else { mapping_turned(codes) })
+	SingleRead { read, whole: codes.len(), code: 0 }
+}
+
+test "a single read has the errors of its place, up to the most allowed" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let start = MAPPING_START + 300 + seed
+	let codes = w.piece(start, 100)
+	for i in 0..8u64 { codes[i] = 4 }
+	for forward in [true, false] {
+		for gaps in [true, false] {
+			assert mapping_single_fit(w, codes, start, forward, 2, gaps) == (2, start, 0)
+			assert mapping_single_fit(w, codes, start, forward, 1, gaps).0 == NONE
+			let changed = codes.clone()
+			for i in 0..3u64 { mapping_change(mut changed, 20 + 25 * i) }
+			assert mapping_single_fit(w, changed, start, forward, 5, gaps) == (5, start, 0)
+		}
+	}
+}
+
+test "the 3' end of a single read may be left out" {
+	let state: u64 = 3
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let start = MAPPING_START + 300
+	let codes = w.piece(start, 100)
+	for i in 0..6u64 { mapping_change(mut codes, 80 + 3 * i) }
+	assert mapping_single_fit(w, codes, start, true, 8, false) == (3, start, 0)
+	assert mapping_single_fit(w, codes, start, false, 8, false) == (6, start, 0)
+}
+
+test "a single read may have a gap, which moves its start if its first base there is not the outer end" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let start = MAPPING_START + 300
+	let gap = 1 + seed % 4
+	let codes = mapping_gapped(w, mut state, start, 100, 50, gap, true, 0)
+	assert mapping_single_fit(w, codes, start, true, 8, true) == (gap, start, gap)
+	assert mapping_single_fit(w, codes, start + gap, true, 8, true) == (gap, start, gap)
+	assert mapping_single_fit(w, codes, start + gap, false, 8, true) == (gap, start + gap, gap)
+	assert mapping_single_fit(w, codes, start, false, 8, true) == (gap, start + gap, gap)
+}
+
+test "a single read lies inside its sequence" {
+	let state: u64 = 3
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	for (off, fits) in [(0u64, true), (900, true), (901, false)] {
+		let start = MAPPING_START + off
+		assert (mapping_single_fit(w, w.piece(start, 100), start, true, 8, true).0 == 0) == fits
+	}
+}
+
+test "a gap does not move a single read out of its sequence" {
+	let state: u64 = 3
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let start = MAPPING_START + 300
+	let codes = mapping_gapped(w, mut state, start, 100, 50, 3, true, 0)
+	w.lay.starts[0] = start + 1
+	assert mapping_single_fit(w, codes, start + 3, true, 100, true).0 > 10
+	w.lay.starts[0] = start
+	assert mapping_single_fit(w, codes, start + 3, true, 100, true) == (3, start, 3)
+}
+
+test "a single read is placed at the best of its places" {
+	let logs = Logs.new()
+	let (a, b) = (MAPPING_START + 300, MAPPING_START + 1300)
+	for (changed, quality) in [(0u64, 0u64), (3, 35)] {
+		let w = mapping_copies(changed)
+		for forward in [true, false] {
+			let p = mapping_alone(w.piece(b, 100), forward)
+			let seed = if forward { mapping_single(b, 0) } else { mapping_single(b + 100 - SEED_K, 1) }
+			for _i in 0..3u64 { p.seeds.add(seed, 0) }
+			p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [place_from(a, 100, forward), place_from(b, 100, forward)], false)
+			assert p.is_placed && (p.start, p.forward, p.errors, p.gap) == (if changed == 0 { a } else { b }, forward, 0, 0)
+			assert p.quality == quality
+		}
+	}
+}
+
+test "a single read is compared with gaps if it has more than three errors at its best place" {
+	let w = mapping_copies(0)
+	let state: u64 = 4
+	let start = MAPPING_START + 300
+	let logs = Logs.new()
+	for (cut, errors, gap) in [(98u64, 2u64, 0u64), (50, 2, 2)] {
+		let p = mapping_alone(mapping_gapped(w, mut state, start, 100, cut, 2, true, 0), true)
+		p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [start << 1], false)
+		assert p.is_placed && p.start == start && p.errors <= errors && p.gap == gap
+	}
+	let p = mapping_alone(mapping_bases(mut state, 100), true)
+	p.quality = 9
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [start << 1], false)
+	assert !p.is_placed && p.quality == 0
+}
+
+test "a single read is ambiguous from 108 points on, and from 100 on if only the last seeds gave its place" {
+	let logs = Logs.new()
+	for (changed, against, unlisted, late, quality) in [
+		(1u64, 3u64, 5u64, false, 0u64), (1, 2, 5, false, 30), (1, 2, 5, true, 0), (2, 1, 5, true, 0), (2, 1, 5, false, 30),
+		(2, 2, 3, true, 30),
+	] {
+		let w = mapping_copies(changed)
+		let (a, b) = (MAPPING_START + 300, MAPPING_START + 1300)
+		let p = mapping_alone(w.piece(b, 100), true)
+		for _i in 0..against { p.seeds.add(mapping_single(50000, 0), 0) }
+		for _i in 0..unlisted { p.seeds.add(MAPPING_COUNTLESS, 0) }
+		p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [a << 1, b << 1], late)
+		assert p.start == b && p.quality == quality
+	}
+}
+
+test "a read whose two seeds have the same only place is settled there with at most one error" {
+	let w = mapping_copies(0)
+	let start = MAPPING_START + 1000
+	for forward in [true, false] {
+		for (errors, votes, other, lists, settled) in [
+			(0u64, 2u64, 0u64, 0u64, true), (1, 2, 0, 0, true), (2, 2, 0, 0, false), (0, 1, 0, 0, false),
+			(0, 2, 9, 0, false), (0, 2, 0, 1, false),
+		] {
+			let codes = w.piece(start, 100)
+			for i in 0..errors { mapping_change(mut codes, 40 + 20 * i) }
+			let p = mapping_alone(codes, forward)
+			p.seeds = MateSeeds { place: place_from(start, 100, forward), votes, other, lists }
+			assert p.settle(w.d, w.ix, MAPPING_RULES, w.lay) == settled
+			assert p.is_placed == settled
+			if settled { assert (p.start, p.forward, p.errors, p.quality) == (start, forward, errors, 60) && p.gap == 0 }
+		}
+	}
+	let p = mapping_alone(w.piece(start, 100), true)
+	p.seeds = MateSeeds { place: start << 1, votes: 2 }
+	assert p.settle(w.d, w.ix, Rules { errors: 0, ..MAPPING_RULES }, w.lay)
+	let codes = w.piece(start, 100)
+	mapping_change(mut codes, 50)
+	p = mapping_alone(codes, true)
+	p.seeds = MateSeeds { place: start << 1, votes: 2 }
+	assert !p.settle(w.d, w.ix, Rules { errors: 0, ..MAPPING_RULES }, w.lay)
+	let state: u64 = 4
+	p = mapping_alone(mapping_gapped(w, mut state, start, 100, 40, 1, true, 0), true)
+	p.seeds = MateSeeds { place: start << 1, votes: 2 }
+	assert !p.settle(w.d, w.ix, MAPPING_RULES, w.lay)
+}
+
+test "seeds are looked up for their reads, each once" {
+	let w = mapping_copies(0)
+	w.add_seeds()
+	let z = SingleMapper {}
+	z.push(mapping_read(w.piece(MAPPING_START + 1000, 100)), 100, 5)
+	z.push(mapping_read(Vec.filled<u8>(100, 0)), 120, 6)
+	assert (z.reads[0].whole, z.reads[0].code, z.reads[1].whole, z.reads[1].code) == (100, 5, 120, 6)
+	for every in [true, false] {
+		for i in 0..2u64 {
+			z.seeds.push_near(z.reads[i].read, 0, i)
+			z.seeds.push_near(z.reads[i].read, 0, i)
+		}
+		z.look_up(w.d, w.ix, every)
+		assert z.seeds.keys.len() == 0
+		assert (z.reads[0].seeds.looked, z.reads[0].seeds.votes) == (1, 1)
+		assert z.reads[0].seeds.place == (MAPPING_START + 1000) << 1
+		assert z.reads[1].seeds.looked == if every { 0 } else { 1 }
+	}
+}
+
+test "single reads are mapped to where they come from" (seed: u64) {
+	let state = seed
+	let bases = mapping_bases(mut state, 6000)
+	for i in 0..400u64 { bases[5000 + i] = bases[1000 + i] }
+	let w = mapping_world(bases)
+	w.add_seeds()
+	let z = SingleMapper {}
+	let from: Vec<(u64, bool, u64)> = []
+	for i in 0..48u64 {
+		let len = [28u64, 32, 50, 76, 100, 150][i % 6]
+		let errors = if len < 50 { 0 } else { i / 6 % if len == 50 { 2 } else { 4 } }
+		let start = MAPPING_START + 1500 + mapping_random(mut state) % 3000
+		let forward = i % 4 < 2
+		let codes = w.piece(start, len)
+		for j in 0..errors { mapping_change(mut codes, 5 + (len - 8) * j / 4) }
+		z.push(mapping_alone(codes, forward).read, len, i)
+		from.push((start, forward, errors))
+	}
+	z.push(mapping_read(w.piece(MAPPING_START + 1100, 100)), 100, 0)
+	z.push(mapping_read(mapping_bases(mut state, 100)), 100, 0)
+	z.push(mapping_read(mapping_bases(mut state, 10)), 10, 0)
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	let (sure, short) = (0u64, 0u64)
+	for i in 0..from.len() {
+		let x = z.reads[i]
+		if x.whole == 28 && !x.is_placed { continue }
+		if x.whole == 28 { short += 1 }
+		assert (x.start, x.forward, x.errors) == from[i]
+		if x.quality >= 30 { sure += 1 }
+		if x.whole >= 50 && x.errors == 0 { assert x.quality == 60 }
+	}
+	assert short > 0 && sure >= 38
+	assert z.reads[48].is_placed && z.reads[48].quality == 0
+	assert !z.reads[49].is_placed && !z.reads[50].is_placed
+}
+
+test "a read with errors in its first seeds is placed by those between, and only the rest is tried with all k-mers" {
+	let state: u64 = 13
+	let w = mapping_world(mapping_bases(mut state, 4000))
+	w.add_seeds()
+	let z = SingleMapper {}
+	for round in 0..2u64 {
+		z.reads.clear()
+		let start = MAPPING_START + 1000 + 300 * round
+		let codes = w.piece(start, 100)
+		z.push(mapping_read(codes), 100, 0)
+		mapping_change(mut codes, 15)
+		mapping_change(mut codes, 48)
+		z.push(mapping_read(codes), 100, 0)
+		z.push(mapping_read(mapping_bases(mut state, 100)), 100, 0)
+		z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+		assert z.open == [2]
+		assert (z.reads[0].start, z.reads[0].quality, z.reads[1].start, z.reads[1].errors) == (start, 60, start, 2)
+		assert z.reads[1].quality >= 30 && !z.reads[2].is_placed
+	}
+	z.reads.clear()
+	z.push(mapping_read(w.piece(MAPPING_START + 2000, 100)), 100, 0)
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	assert z.reads[0].start == MAPPING_START + 2000 && z.open.len() == 0
+}
+
+test "a read with more than three errors is compared twice at its place, which is one place" {
+	let w = mapping_copies(0)
+	let state: u64 = 4
+	let start = MAPPING_START + 900
+	let logs = Logs.new()
+	let codes = w.piece(start, 100)
+	for i in 0..5u64 { mapping_change(mut codes, 10 + 18 * i) }
+	let gapped = mapping_gapped(w, mut state, start, 100, 40, 5, true, 0)
+	for (read, gap) in [(codes.clone(), 0u64), (gapped.clone(), 5)] {
+		let p = mapping_alone(read, true)
+		for _i in 0..3u64 { p.seeds.add(mapping_single(start, 0), 0) }
+		p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [start << 1], false)
+		assert (p.start, p.errors, p.gap) == (start, 5, gap)
+		assert p.quality >= 30
+	}
+}
+
+test "a single read is placed with as many errors as are allowed" {
+	let w = mapping_copies(0)
+	let start = MAPPING_START + 900
+	for (errors, fits) in [(8u64, true), (9, false)] {
+		let codes = w.piece(start, 100)
+		for i in 0..errors { mapping_change(mut codes, 4 + 11 * i) }
+		let p = mapping_alone(codes, true)
+		p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), [start << 1], false)
+		assert p.is_placed == fits
+	}
+}
+
+test "no gap is looked for in a single read with three errors" {
+	let state: u64 = 1
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	let at = MAPPING_START + 100
+	while mapping_mismatches(w, w.piece(at + 98, 3), at + 97, 0, 3) < 3 { at += 1 }
+	assert mapping_single_fit(w, mapping_gapped(w, mut state, at, 100, 97, 1, true, 0), at, true, 8, true) == (3, at, 0)
+}
+
+test "reads with an error in every window are placed by the k-mers between" {
+	let state: u64 = 17
+	let w = mapping_world(mapping_bases(mut state, 5000))
+	w.add_seeds()
+	let z = SingleMapper {}
+	for i in 0..30u64 {
+		let codes = w.piece(MAPPING_START + 200 + 140 * i, 110)
+		for at in [27u64, 55, 83] { mapping_change(mut codes, at) }
+		z.push(mapping_read(codes), 110, 0)
+	}
+	z.map(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new())
+	let placed: u64 = 0
+	for i in 0..30u64 {
+		if !z.reads[i].is_placed { continue }
+		placed += 1
+		assert (z.reads[i].start, z.reads[i].errors) == (MAPPING_START + 200 + 140 * i, 3)
+	}
+	assert placed >= 27
+}
+
+test "a gap near the cut of a single read moves its place" {
+	let state: u64 = 5
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let start = MAPPING_START + 300
+	for (cut, forward) in [(8u64, true), (92, false)] {
+		let read = mapping_alone(mapping_gapped(w, mut state, start, 100, cut, 1, true, 0), forward)
+		let placed = if forward { start + 1 } else { start }
+		read.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), [place_from(placed, 100, forward)], true)
+		assert read.is_placed && read.quality > 0
+		assert read.start == if forward { start } else { start + 1 }
+	}
+}

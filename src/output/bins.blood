@@ -1,0 +1,152 @@
+/// Fragments by genome bin: each thread keeps its own in small slabs, so that a bin can be sorted by any other.
+namespace bloodmap
+
+/// Bins with equal shares of the fragments.
+const BINS: u64 = 1024
+
+/// Bin borders, and for every PAD-sized page of the genome the first and last bin it touches, 16 bits each: the last bin that starts
+/// at or before the page, and the last that starts in it.
+struct Borders { bounds: Vec<u64>, spans: Vec<u32> }
+
+@overflow(wrap)
+fn Borders.new(move bounds: Vec<u64>, pages: u64) -> Borders {
+	let spans: Vec<u32> = []
+	let at: u64 = 0
+	for p in 0..pages + 1 {
+		while at + 1 < BINS && bounds[at + 1] <= (p * PAD) << 24 { at += 1 }
+		let last = at
+		while last + 1 < BINS && bounds[last + 1] < ((p + 1) * PAD) << 24 { last += 1 }
+		spans.push((at | last << 16).to_u32())
+	}
+	Borders { bounds, spans }
+}
+
+/// The bin of a fragment.
+@inline
+@overflow(wrap)
+fn Borders.find(b: Borders, x: u64) -> u64 {
+	let span = b.spans[(x >> 24) / PAD].to_u64()
+	let lo = span & 65535
+	let hi = span >> 16
+	while lo < hi {
+		let mid = (lo + hi + 1) >> 1
+		if b.bounds[mid] <= x { lo = mid } else { hi = mid - 1 }
+	}
+	lo
+}
+
+/// Words of a slab and of the blocks they are cut from. The first word of a slab names the bin's
+/// slab before it.
+const SLAB: u64 = 256
+
+const BLOCK_WORDS: u64 = 524288
+
+/// One thread's fragments by bin. Large blocks keep the allocator, and the page faults of its
+/// growing, out of the threads' way. For each bin `last` is one more than its last slab, `fill` the words used of that one, and
+/// `count` its slabs. `free` holds slabs to use again.
+struct Store { blocks: Vec<Vec<u64>>, slabs: u64, last: Vec<u32>, fill: Vec<u32>, count: Vec<u32>, free: Vec<u32> }
+
+fn Store.new() -> Store { Store { blocks: [], slabs: 0, last: [], fill: [], count: [], free: [] } }
+
+/// Makes room for `bins` bins.
+fn Store.widen(mut s: Store, bins: u64) {
+	while s.last.len() < bins { s.last.push(0); s.fill.push(SLAB.to_u32()); s.count.push(0) }
+}
+
+/// Gives a bin a new slab.
+@overflow(wrap)
+fn Store.grow(mut s: Store, bin: u64) {
+	let slab = s.slabs
+	if s.free.len() > 0 { slab = (s.free.pop() ?? 0).to_u64() }
+	else {
+		if slab == s.blocks.len() * (BLOCK_WORDS / SLAB) { s.blocks.push(Vec.filled<u64>(BLOCK_WORDS, 0)) }
+		s.slabs += 1
+	}
+	s.blocks[slab / (BLOCK_WORDS / SLAB)][slab % (BLOCK_WORDS / SLAB) * SLAB] = s.last[bin].to_u64()
+	s.last[bin] = (slab + 1).to_u32()
+	s.fill[bin] = 1
+	s.count[bin] += 1
+}
+
+/// Words of a bin in this store.
+@overflow(wrap)
+fn Store.words(s: Store, bin: u64, per: u64) -> u64 {
+	if bin >= s.last.len() || s.last[bin] == 0 { return 0 }
+	s.fill[bin].to_u64() - 1 + (s.count[bin].to_u64() - 1) * ((SLAB - 1) / per * per)
+}
+
+/// Appends a bin's words to `out`.
+@overflow(wrap)
+fn Store.collect(s: Store, bin: u64, per: u64, mut out: Vec<u64>) {
+	if bin >= s.last.len() { return }
+	let i = s.last[bin].to_u64()
+	let end = s.fill[bin].to_u64()
+	while i != 0 {
+		let at = (i - 1) % (BLOCK_WORDS / SLAB) * SLAB
+		let b = s.blocks[(i - 1) / (BLOCK_WORDS / SLAB)].view_of()
+		for j in at + 1..at + end { out.push(b[j]) }
+		i = b[at]
+		end = 1 + (SLAB - 1) / per * per
+	}
+}
+
+/// Bins of packed fragments and of those from a file: 2^20 bases each, over the whole axis.
+const EVEN: u64 = 4096
+
+/// A cell's fragment in one word: 20 bits for the start in its bin, 11 for the length, 32 for the
+/// barcode, and whether its quality passes. Their order is the output's.
+@inline(always)
+@overflow(wrap)
+fn pack_cell(x: u64, code: u64, quality: u64) -> u64 {
+	((x >> 24) << 44) | (((x >> 8) & 2047) << 33) | (code << 1) | (if quality_of(x) >= quality { 1 } else { 0 })
+}
+
+/// Sorts what has been mapped into the bins.
+@overflow(wrap)
+fn Worker.bin(mut k: Worker, b: Borders, s: Style) {
+	let per = s.width()
+	if k.store.last.len() == 0 { k.store.widen(s.bins()) }
+	let n = k.out.len()
+	for i in 0..n {
+		let x = k.out[i]
+		let lo = if s.packed || s.even { x >> 44 } else { b.find(x) }
+		let to = k.store.fill[lo].to_u64()
+		if to + per > SLAB {
+			k.store.grow(lo)
+			to = 1
+		}
+		let slab = (k.store.last[lo] - 1).to_u64()
+		let block = slab / (BLOCK_WORDS / SLAB)
+		let at = slab % (BLOCK_WORDS / SLAB) * SLAB + to
+		k.store.blocks[block][at] = if s.packed { pack_cell(x, k.out_bc[i], s.quality) } else { x }
+		if per > 1 { k.store.blocks[block][at + 1] = k.out_bc[i] }
+		k.store.fill[lo] = (to + per).to_u32()
+	}
+	k.out.clear()
+	k.out_bc.clear()
+	k.moved = 0
+}
+
+/// Moves new fragments to where their sequence lies in the output's order.
+@overflow(wrap)
+fn Worker.reorder(mut k: Worker, old: Layout, new: Layout) {
+	for i in k.moved..k.out.len() {
+		let x = k.out[i]
+		let s = old.page[(x >> 24) / PAD].to_u64()
+		k.out[i] = x + ((new.starts[s] - old.starts[s]) << 24)
+	}
+	k.moved = k.out.len()
+}
+
+/// Bin borders with equal shares of the fragments found so far. They are whole positions, so that duplicates never straddle one.
+fn choose_bounds(workers: [Worker]) -> Vec<u64> {
+	let all: Vec<u64> = []
+	for i in 0..workers.len() { all.append_copy(workers[i].out) }
+	all.sort_u64()
+	let b: Vec<u64> = [0]
+	for i in 1..BINS {
+		let x: u64 = if all.len() == 0 { NONE } else { all[i * all.len() / BINS] }
+		b.push(x >> 24 << 24)
+	}
+	b
+}

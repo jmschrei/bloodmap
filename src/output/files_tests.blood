@@ -1,0 +1,199 @@
+/// Tests of output files and of BGZF for small ones.
+namespace bloodmap
+
+/// What is wrong with outputs, given as option and path, or an empty string.
+fn files_objection(outputs: [(str, str)], inputs: [(str, str)]) -> str needs { std.sys.Fs } {
+	try { check_outputs(outputs, inputs)?; "" } catch { InputError { message } => message }
+}
+
+/// The names in a folder, sorted.
+fn files_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+	let out: Vec<str> = []
+	for x in std.sys.Fs.list(folder)? { out.push(x.name.clone()) }
+	out.sort()
+	out
+}
+
+test "the folder of a path" {
+	assert folder_of("a/b/c.bed") == "a/b/"
+	assert folder_of("/c.bed") == "/"
+	assert folder_of("c.bed") == ""
+	assert folder_of("a/") == "a/"
+}
+
+test "names of what is open already" {
+	for x in ["/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd/63", "/proc/self/fd/1"] { assert is_open_file(x) }
+	for x in ["/dev/null", "/dev/stdout2", "dev/fd/3", "x", ""] { assert !is_open_file(x) }
+}
+
+test "links are followed, from the folder that they lie in" {
+	provide { std.sys.Host } {
+		let t = std.r#test.TempDir.with_prefix("links")?
+		defer t.close_quiet()
+		let at = t.path()
+		std.sys.Fs.create_dir("$at/sub")?
+		std.sys.write_text("$at/sub/file", "x")?
+		std.sys.Fs.symlink("sub/two", "$at/one")?
+		std.sys.Fs.symlink("file", "$at/sub/two")?
+		std.sys.Fs.symlink("$at/sub/new", "$at/far")?
+		std.sys.Fs.symlink("loop", "$at/loop")?
+		std.sys.Fs.symlink("/dev/stdout", "$at/out")?
+		assert follow("$at/one") == "$at/sub/file"
+		assert follow("$at/sub/file") == "$at/sub/file"
+		assert follow("$at/far") == "$at/sub/new"
+		assert follow("$at/none") == "$at/none"
+		assert follow("$at/out") == "/dev/stdout"
+		assert follow("/dev/stdout") == "/dev/stdout"
+		assert follow("$at/loop") == "$at/loop"
+	}
+}
+
+test "a file has one identity whatever it is called" {
+	provide { std.sys.Host } {
+		let t = std.r#test.TempDir.with_prefix("identity")?
+		defer t.close_quiet()
+		let at = t.path()
+		std.sys.Fs.create_dir("$at/sub")?
+		std.sys.write_text("$at/a", "x")?
+		std.sys.write_text("$at/b", "x")?
+		std.sys.Fs.symlink("a", "$at/link")?
+		std.sys.Fs.symlink("sub", "$at/folder")?
+		assert identity("$at/a") == identity("$at/sub/../a") && identity("$at/a") == identity("$at/link")
+		assert identity("$at/a") != identity("$at/b")
+		std.sys.Fs.link_os(std.path.OsPath.from_str("$at/a"), std.path.OsPath.from_str("$at/sub/hard"))?
+		assert identity("$at/a") == identity("$at/sub/hard")
+		assert identity("$at/sub/new") == identity("$at/folder/new") && identity("$at/sub/new") != identity("$at/new")
+		assert identity("$at/sub/new") != identity("$at/sub/other")
+		assert identity("/dev/null") == "" && identity("/dev/stdout") == "/dev/stdout"
+		assert identity("$at/none/x") == "$at/none/x"
+		assert identity("new-file") == identity("./new-file") && identity("new-file") != "new-file"
+	}
+}
+
+test "regular and new files take bytes in any order" {
+	provide { std.sys.Host } {
+		let t = std.r#test.TempDir.with_prefix("order")?
+		defer t.close_quiet()
+		std.sys.write_text(t.join("a")?, "x")?
+		assert takes_any_order(t.join("a")?) && takes_any_order(t.join("new")?)
+		assert !takes_any_order(t.path()) && !takes_any_order("/dev/null") && !takes_any_order("/dev/fd/1")
+		assert is_folder(t.path()) && !is_folder(t.join("a")?) && !is_folder(t.join("new")?)
+	}
+}
+
+test "outputs that cannot be written or would replace a file of the run" {
+	provide { std.sys.Host } {
+		let t = std.r#test.TempDir.with_prefix("checks")?
+		defer t.close_quiet()
+		let at = t.path()
+		std.sys.write_text("$at/a", "text")?
+		std.sys.Fs.symlink("a", "$at/link")?
+		assert files_objection([("--output", "$at/new"), ("--qc", "$at/other"), ("--report", "$at/a")], [("-1", "$at/reads")]) == ""
+		assert files_names(at)? == ["a", "link"]
+		assert std.sys.Fs.read_text("$at/a")? == "text"
+		assert files_objection([("--output", "$at/link")], [("-1", "$at/a")]) == "--output and -1 name the same file, $at/link"
+		assert files_objection([("--output", "$at/n"), ("--qc", "$at/./n")], []) == "--qc and --output name the same file, $at/./n"
+		assert files_objection([("--output", "/dev/null"), ("--qc", "/dev/null")], []) == ""
+		assert files_objection([("--output", "/dev/stdout"), ("--qc", "/dev/stdout")], []) ==
+			"--qc and --output name the same file, /dev/stdout"
+		assert files_objection([("--output", at.clone())], []) == "--output: $at is a folder"
+		assert files_objection([("--output", "$at/new/")], []) == "--output: $at/new/ is a folder"
+		assert files_objection([("--output", "$at/none/x")], []) ==
+			"cannot write $at/none/x; its folder must exist, and you must be allowed to write there"
+		assert files_names(at)? == ["a", "link"]
+	}
+}
+
+test "files get their names when the run has succeeded, and keep their permissions" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.with_prefix("publish")?
+		defer t.close_quiet()
+		let at = t.path()
+		std.sys.write_text("$at/old", "before")?
+		let raw = std.os.into_raw(std.sys.Fs.open("$at/old", std.sys.OpenHow.Read)?)
+		std.os.fchmod(raw, 416)?
+		std.sys.Fs.close_quiet(std.os.from_raw(raw))
+		std.sys.Fs.symlink("old", "$at/link")?
+		let o = Outputs.new()
+		o.save("$at/link", ['n', 'e', 'w'])?
+		o.save("$at/x", ['x'])?
+		assert std.sys.Fs.read_text("$at/old")? == "before"
+		assert files_names(at)?.len() == 4 && !files_names(at)?.contains("x")
+		o.publish()?
+		assert files_names(at)? == ["link", "old", "x"] && o.parts.len() == 0
+		assert std.sys.Fs.read_text("$at/old")? == "new" && std.sys.Fs.read_text("$at/x")? == "x"
+		assert std.sys.Fs.lstat("$at/link")?.kind == std.sys.FileKind.Symlink
+		assert std.sys.Fs.stat("$at/old")?.mode & 511 == 416
+	}
+}
+
+test "a run that failed leaves the files as they were" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.with_prefix("abandon")?
+		defer t.close_quiet()
+		let at = t.path()
+		std.sys.write_text("$at/old", "before")?
+		let o = Outputs.new()
+		o.save("$at/old", ['n'])?
+		o.save("$at/x", ['x'])?
+		o.abandon()
+		assert files_names(at)? == ["old"] && std.sys.Fs.read_text("$at/old")? == "before"
+		assert o.parts.len() == 0
+		let said = try { o.save("$at/none/x", ['x'])?; "" } catch { InputError { message } => message }
+		assert said == "cannot write $at/none/x"
+		said = try { o.save("/dev/full", ['x'])?; "" } catch { InputError { message } => message }
+		assert said == "cannot write /dev/full"
+		o.save("$at/y", ['y'])?
+		std.sys.Fs.remove(o.parts[0].0)?
+		let part = o.parts[0].0.clone()
+		said = try { o.publish()?; "" } catch { InputError { message } => message }
+		assert said == "cannot give $part its name, $at/y"
+	}
+}
+
+test "pipes and devices are opened as they are" {
+	provide { std.sys.Host, std.os.Libc } {
+		let o = Outputs.new()
+		let out = o.open("/dev/stdout")?
+		assert out.raw == 1 && !out.seekable
+		out.close()
+		let none = o.open("/dev/null")?
+		assert none.raw > 2 && !none.seekable && o.parts.len() == 0
+		assert write_range(none.raw, 0, ['x'], false)
+		none.close()
+		assert write_range(1, 0, [], false)
+	}
+}
+
+test "small outputs are compressed if they are named so" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.with_prefix("small")?
+		defer t.close_quiet()
+		let o = Outputs.new()
+		o.save(t.join("x.gz")?, ['h', 'i'])?
+		o.save_bytes(t.join("y.gz")?, ['h', 'i'])?
+		let file = o.open(t.join("z")?)?
+		assert file.raw > 2 && file.seekable
+		file.close()
+		o.publish()?
+		assert files_unpacked(std.sys.Fs.read(t.join("x.gz")?)?, true) == ['h', 'i']
+		assert std.sys.Fs.read(t.join("y.gz")?)? == ['h', 'i']
+	}
+}
+
+test "BGZF of texts around the size of a block" {
+	provide { std.tasks.PoolTasks } {
+		let r = std.tape.fresh(7)
+		for (n, blocks) in [(0u64, 0u64), (1, 1), (65279, 1), (65280, 1), (65281, 2), (200000, 4)] {
+			let text: Vec<u8> = []
+			for _i in 0..n { text.push(r.pick(256).to_u8()) }
+			let d = bgzf(text)
+			assert files_unpacked(d, true) == text
+			assert bgzf_on(text, 3) == d
+			let (at, count) = (0u64, 0u64)
+			while at < d.len() { at += bgzf_size(d, at); count += 1 }
+			assert count == blocks + 1
+			assert std.compress.gzip.decompress(d, 1 << 20)? == text
+		}
+	}
+}

@@ -1,0 +1,284 @@
+/// Tests of the rounds in which the input is read.
+namespace bloodmap
+
+/// A stream of so many files whose first reads have names.
+fn run_files(n: u64, serial: bool) -> Stream {
+	let s = Stream { id: 0, names: [], serial }
+	for i in 0..n {
+		s.names.push("f$i")
+		s.heads.push(["r"])
+	}
+	s
+}
+
+/// Rounds over `lanes` lanes of `per` streams without files.
+fn run_rounds(lanes: u64, per: u64) -> Rounds {
+	let x = Rounds { streams: [], per, lanes: Vec.filled<Lane>(lanes, Lane {}) }
+	for i in 0..lanes * per { x.streams.push(Stream { id: i, names: ["s$i"] }) }
+	x
+}
+
+/// So many records as a decoded piece that ends its file.
+fn run_piece(stream: u64, order: u64, records: u64) -> DecodedPiece {
+	let text = ""
+	for i in 0..records { text.push(run_record("r$i", "ACGT")) }
+	let g = DecodedPiece.new(std.bytes.of_str(text), stream, order)
+	g.own = text.len()
+	g.end_of_file = true
+	g.count_lines()
+	g
+}
+
+test "files are read side by side only if some must be decoded in order and all streams have as many" {
+	assert lanes_match([run_files(2, true), run_files(2, false)]) && lanes_match([run_files(2, false), run_files(2, true)])
+	assert !lanes_match([run_files(2, false), run_files(2, false)])
+	assert !lanes_match([run_files(1, true), run_files(1, true)])
+	assert !lanes_match([run_files(2, true), run_files(3, true)])
+	let (pipe, blank) = (run_files(2, true), run_files(2, true))
+	pipe.pipe = true
+	blank.heads[1] = []
+	assert !lanes_match([run_files(2, true), pipe]) && !lanes_match([run_files(2, true), blank])
+}
+
+test "a note if plain gzip files keep threads waiting" {
+	provide { std.sys.Stdio.Capture } {
+		let pipe = run_files(1, true)
+		pipe.pipe = true
+		note_slow_files([run_files(1, true)], 1, 8)
+		note_slow_files([run_files(2, true)], 2, 16)
+		note_slow_files([run_files(1, false)], 1, 64)
+		note_slow_files([pipe], 1, 64)
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		note_slow_files([run_files(2, true)], 2, 17)
+		let says = "f0 is a plain gzip file, which only one thread can decode; more than about 16 threads hardly help."
+		assert std.sys.Stdio.Capture.stderr_text()? == "Note: $says Files compressed with bgzip are read by all threads.\n"
+	}
+}
+
+test "reads are packed where nothing is cut from them" {
+	let part = Piece { from: [0], to: [9], minus: false }
+	for (tail, cut1, cut2, packs) in [
+		(false, false, false, true), (true, false, false, false), (false, true, false, false), (false, false, true, false),
+	] {
+		let o = cli_map()
+		if cut1 { o.span1 = part.clone() }
+		if cut2 { o.span2 = part.clone() }
+		let x = run_rounds(2, 2)
+		x.choose_packing(o, tail)
+		for s in x.streams { assert s.packs == packs }
+	}
+}
+
+test "a lane with a file that is decoded in order is not packed" {
+	for slow in [0u64, 1] {
+		let x = run_rounds(2, 2)
+		x.streams[slow].serial = true
+		x.choose_packing(cli_map(), false)
+		assert !x.streams[0].packs && !x.streams[1].packs && x.streams[2].packs && x.streams[3].packs
+	}
+}
+
+test "barcodes are packed if they are used whole and without their qualities" {
+	for (single, listed, cut, slow, packs) in [
+		(false, false, false, false, true), (true, false, false, false, true), (false, true, false, false, false),
+		(false, false, true, false, false), (false, false, false, true, false),
+	] {
+		let o = cli_map()
+		o.cells.push("b")
+		o.single = single
+		if listed { o.whitelist.push("w") }
+		if cut { o.span_bc = Piece { from: [0], to: [9], minus: false } }
+		let mates: u64 = if single { 1 } else { 2 }
+		let x = run_rounds(1, mates + 1)
+		x.streams[mates].serial = slow
+		x.choose_packing(o, false)
+		assert x.streams[0].packs && x.streams[mates - 1].packs && x.streams[mates].packs == packs
+	}
+	let bare = run_rounds(1, 3)
+	bare.choose_packing(cli_map(), false)
+	assert !bare.streams[2].packs
+}
+
+test "a lane ends when its files are read and its records mapped" {
+	let x = run_rounds(3, 2)
+	assert x.open_lanes() == 3 && !x.lane_ended(0)
+	for i in 0..6 { x.streams[i].ended = true }
+	assert x.open_lanes() == 0 && x.lane_ended(2)
+	x.streams[0].ended = false
+	assert x.lane_ended(1) && !x.lane_ended(0)
+	x.streams[0].ended = true
+	x.lanes[1] = Lane { from: 2, to: 5 }
+	x.streams[4].ended = false
+	assert x.open_lanes() == 2 && x.lane_ended(0) && !x.lane_ended(1) && !x.lane_ended(2)
+	x.streams[4].ended = true
+	x.streams[5].ended = false
+	x.lanes[2] = Lane { from: 7, to: 7 }
+	assert !x.lane_ended(2) && x.records() == 12
+	assert x.of(1).len() == 2 && x.of(1)[0].id == 2 && x.of(2)[1].id == 5
+}
+
+test "the records of a round are shared out evenly among the open lanes" {
+	let x = run_rounds(3, 1)
+	x.lanes[0] = Lane { from: 100, to: 1124 }
+	x.lanes[2] = Lane { from: 5, to: 15 }
+	x.streams[1].ended = true
+	let parts = x.parts()
+	assert parts.len() == PARTS
+	assert parts[0].lane == 0 && parts[0].from == 100 && parts[0].to == 108 && parts[127].to == 1124
+	assert parts[128].lane == 2 && parts[128].from == 5 && parts[255].to == 15
+	for i in 1..parts.len() { if i != 128 { assert parts[i].from == parts[i - 1].to && parts[i].lane == parts[i - 1].lane } }
+}
+
+test "the first round asks for 4 jobs of each stream, and later ones for what the records seen so far need" {
+	let x = run_rounds(2, 1)
+	for i in 0..2 {
+		x.streams[i].fds.push(0)
+		x.streams[i].sizes.push(1000 * JOB_BYTES)
+		x.streams[i].bgzf.push(false)
+	}
+	let wants: Vec<u64> = []
+	let jobs = x.plan(mut wants)
+	assert wants == [4 * JOB_BYTES, 4 * JOB_BYTES] && jobs.len() == 8 && x.quota == ROUND / 2
+	assert jobs[0].stream == 0 && jobs[4].stream == 1 && jobs[3].from == 3 * JOB_BYTES && jobs[3].to == 4 * JOB_BYTES
+	x.streams[0].lines = 4 * 40960
+	x.streams[1].lines = 4 * ROUND
+	wants.clear()
+	assert x.plan(mut wants).len() == ((ROUND / 2 - 40960) * 103 + JOB_BYTES - 1) / JOB_BYTES
+	assert wants == [(ROUND / 2 - 40960) * 103, 0]
+	x.lanes[0].to = 40960
+	x.streams[0].serial = true
+	x.streams[0].text_bytes = 81920
+	wants.clear()
+	assert x.plan(mut wants).len() == 0 && wants == [ROUND / 2 * 3, 0]
+}
+
+test "a round has the records that all streams of a lane hold" {
+	let x = run_rounds(2, 2)
+	x.quota = 3
+	let w: Vec<Worker> = [Worker.new(), Worker.new()]
+	w[0].made = [run_piece(0, 1, 1), run_piece(3, 0, 2)]
+	w[1].made = [run_piece(1, 0, 2), run_piece(0, 0, 3), run_piece(2, 0, 9)]
+	let pool = std.sync.Mutex.new(Pool {})
+	assert x.advance(mut w, mut pool) == ""
+	assert x.lanes[0].from == 0 && x.lanes[0].to == 2 && x.lanes[1].to == 2 && x.streams[0].records() == 4
+	assert w[0].made.len() == 0 && w[1].made.len() == 0
+	w[0].made = [run_piece(1, 1, 8), run_piece(3, 1, 8)]
+	assert x.advance(mut w, mut pool) == ""
+	assert x.lanes[0].from == 2 && x.lanes[0].to == 4 && x.lanes[1].from == 2 && x.lanes[1].to == 5
+	assert x.advance(mut w, mut pool) == ""
+	assert x.lanes[0].from == 4 && x.lanes[0].to == 4 && x.lanes[1].to == 8
+	let left = std.sync.Mutex.into_inner(move pool)
+	assert left.free.len() > 0
+}
+
+test "what is wrong with a file is said with its name" {
+	let x = run_rounds(1, 2)
+	let w: Vec<Worker> = [Worker.new()]
+	let g = run_piece(1, 0, 1)
+	g.text = std.bytes.of_str("@r\nACGT\n")
+	g.own = 8
+	g.count_lines()
+	w[0].made.push(move g)
+	let pool = std.sync.Mutex.new(Pool {})
+	assert x.advance(mut w, mut pool) == "s1: an input file ends in the middle of a record"
+	let _ = std.sync.Mutex.into_inner(move pool)
+}
+
+test "all streams of a lane must hold as many records" {
+	provide { std.sys.MemFs, std.os.Libc } {
+		let x = run_rounds(2, 2)
+		x.lanes[1].to = 2
+		x.streams[2].lines = 8
+		x.streams[3].lines = 8
+		x.close()?
+		x.streams[3].lines = 12
+		assert cli_said(try x.close()) == "the input files hold different numbers of records"
+	}
+}
+
+test "files are opened, compared by their names, and split into lanes where they are gzip files" {
+	provide { std.sys.Host, std.os.Libc } { provide { std.sys.Stdio.Capture } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		for (name, read) in [("a", "r1/1"), ("b", "r1/2"), ("c", "q1/2")] {
+			std.sys.write_text("$at/$name.fq", run_record(read, "ACGT"))?
+			std.sys.Fs.write("$at/$name.gz", std.compress.gzip.compress(std.bytes.of_str(run_record(read, "ACGT"))))?
+		}
+		let o = cli_map()
+		o.threads = 1
+		o.reads1 = ["$at/a.gz", "$at/a.fq", "$at/a.gz"]
+		o.reads2 = ["$at/b.gz", "$at/b.gz", "$at/b.fq"]
+		let x = Rounds.open(o)?
+		assert x.per == 2 && x.lanes.len() == 3 && x.streams.len() == 6 && x.streams[3].id == 3 && x.streams[3].names == ["$at/b.gz"]
+		assert x.streams[4].names == ["$at/a.gz"] && x.streams[4].serial && !x.streams[2].serial
+		assert std.sys.Stdio.Capture.stderr_text()? == "Reading 3 lanes side by side.\n"
+		x.close()?
+		o.reads2 = ["$at/b.gz", "$at/c.gz", "$at/b.gz"]
+		let says = cli_said(try Rounds.open(o))
+		assert says.starts_with("read 1 has the name r1/1 in one file and q1/2 in the other ($at/a.fq and $at/c.gz)")
+		std.sys.Stdio.Capture.clear_stderr()
+		o.force = true
+		let y = Rounds.open(o)?
+		assert y.lanes.len() == 1 && y.streams.len() == 2 && y.streams[0].names.len() == 3 && y.streams[0].id == 0 && y.streams[1].id == 1
+		assert std.sys.Stdio.Capture.stderr_text()? == "Note: $says.\n"
+		y.close()?
+		let single = cli_map()
+		single.single = true
+		single.reads1 = ["$at/a.fq"]
+		single.cells = ["$at/b.fq"]
+		single.threads = 9
+		std.sys.Stdio.Capture.clear_stderr()
+		let z = Rounds.open(single)?
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		assert z.per == 2 && z.lanes.len() == 1 && z.streams[1].id == 1 && z.streams[1].names == ["$at/b.fq"]
+		z.close()?
+		single.cells = []
+		single.reads1 = ["$at/a.gz"]
+		let slow = Rounds.open(single)?
+		slow.close()?
+		assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Note: $at/a.gz is a plain gzip file")
+		for _i in 0..16u64 { single.reads1.push("$at/b.gz") }
+		let many = Rounds.open(single)?
+		assert many.lanes.len() == 16 && many.streams[0].names == ["$at/a.gz"] && many.streams[15].names == ["$at/b.gz", "$at/b.gz"]
+		many.close()?
+	} }
+}
+
+test "every stream of a lane goes by the records of that lane" {
+	let x = run_rounds(2, 2)
+	x.lanes[0].to = 10
+	x.lanes[1].to = 30
+	for i in 0..4 {
+		x.streams[i].serial = true
+		x.streams[i].lines = 4 * 40
+		x.streams[i].text_bytes = 80
+	}
+	let wants: Vec<u64> = []
+	let _ = x.plan(mut wants)
+	assert wants == [3 * (ROUND / 2 - 30), 3 * (ROUND / 2 - 30), 3 * (ROUND / 2 - 10), 3 * (ROUND / 2 - 10)]
+}
+
+test "a stream is decoded in order until there is enough of it, it ends, or it is damaged" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		let text = std.compress.gzip.compress(std.bytes.of_str(run_record("r", "ACGT")))
+		std.sys.Fs.write("$at/good", text.clone())?
+		std.sys.Fs.write("$at/bad", text.view_of()[0..text.len() - 9].to_vec())?
+		for (last, want, pieces, done) in [
+			("good", 1u64, 1u64, false), ("good", 16, 2, false), ("good", 999, 3, true), ("bad", 999, 3, false),
+		] {
+			let s = Stream.open(0, ["$at/good", "$at/good", "$at/$last"])?
+			let decoder = s.reader()
+			let k = Worker.new()
+			let pool = std.sync.Mutex.new(Pool {})
+			k.decode_in_order(mut decoder, want, pool)
+			let _ = std.sync.Mutex.into_inner(move pool)
+			assert k.made.len() == pieces && decoder.done == done && k.made[0].own == 15 && k.made[0].lines == 4
+			assert (k.problem.len() > 0) == (last == "bad") && k.problem.starts_with(if last == "bad" { "$at/bad: " } else { "" })
+			s.close()
+		}
+	}
+}

@@ -1,0 +1,424 @@
+/// Tests of reading fragments of earlier runs.
+namespace bloodmap
+
+/// The form of a line in the file `f`.
+fn run_form(line: str) -> FragmentForm fails { InputError } { FragmentForm.of("f", std.bytes.of_str(line), 0, line.len())? }
+
+/// A reader of files with lines of a form, over the sequences of `run_layout`.
+fn run_reader(form: FragmentForm, sources: [u64]) -> FragmentReader {
+	let lay = run_layout()
+	let r = FragmentReader {
+		paths: ["f0", "f1", "f2"], sources: sources.to_vec(), form, ranks: sequence_ranks(lay), lay, shift: Shift {}, seen: [],
+		unknown: std.sync.Atomic.new<u64>(0), outside: std.sync.Atomic.new<u64>(0),
+	}
+	for _i in 0..SEEN_PARTS { r.seen.push(std.sync.Mutex.new(SeenBarcodes.new())) }
+	r
+}
+
+/// Fragments without barcodes, and with barcodes and numbers of copies.
+fn run_bulk() -> FragmentForm { FragmentForm { cells: false, copies: NONE } }
+fn run_cells() -> FragmentForm { FragmentForm { cells: true, copies: CELL_COPIES } }
+
+/// Takes a reader apart and returns the barcodes that it met.
+fn run_seen(move r: FragmentReader) -> Vec<SeenBarcodes> {
+	let out: Vec<SeenBarcodes> = []
+	for x in move r.seen { out.push(std.sync.Mutex.into_inner(move x)) }
+	out
+}
+
+fn run_close(move r: FragmentReader) { let _ = run_seen(move r) }
+
+/// The word of a fragment of `run_layout`: its sequence, its start and end there, and its copies.
+fn run_word(seq: u64, start: u64, end: u64, copies: u64) -> u64 { (((1 + 2 * seq) * PAD + start) << 24) | ((end - start) << 8) | copies }
+
+/// Reads the lines of a text with a worker.
+fn run_lines(r: FragmentReader, text: str) -> Worker {
+	let k = Worker.new()
+	let recent = RecentBarcodes.new()
+	k.read_lines(r, mut recent, 0, std.bytes.of_str(text), 0, text.len())
+	k
+}
+
+/// Reads the lines of a text with a reader of its own.
+fn run_once(form: FragmentForm, text: str) -> Worker {
+	let r = run_reader(form, [])
+	defer run_close(move r)
+	run_lines(r, text)
+}
+
+/// How a run that reads fragments writes them.
+fn run_style(cells: bool) -> Style {
+	Style {
+		quality: 0, dedup: true, cells, packed: false, even: true, counted: true, copies_known: true, bc_len: 0,
+		names: Translation.none(), gz: false, tabix: "", marks: run_marks(),
+	}
+}
+
+test "the form of a line goes by its fields" {
+	assert run_form("chr1\t1\t2")? == run_bulk()
+	assert run_form("chr1\t1\t2\tname\t30\t+")? == run_bulk() && run_form("chr1\t1\t2\t\t\t-")? == run_bulk()
+	assert run_form("chr1\t1\t2\tname\t30\t.\t5")? == FragmentForm { cells: false, copies: BULK_COPIES }
+	assert run_form("chr1\t1\t2\tACGT")? == FragmentForm { cells: true, copies: NONE }
+	assert run_form("chr1\t1\t2\tACGT\t3")? == run_cells() && run_form("chr1\t1\t2\tACGT\t3\tx")? == run_cells()
+	assert run_form("chr1\t1\t2\tACGT\t3\t++")? == run_cells() && run_form("chr1\t1\t2\tACGT\t3\t")? == run_cells()
+}
+
+test "lines that are no fragments" {
+	let says = "f is not a fragment file: lines of a sequence, start, end and, for cells, a barcode and a count, cut by tabs"
+	for x in ["chr1", "chr1\t1", "chr1\tx\t2", "chr1\t1\tx", "chr1 1 2"] { assert cli_said(try run_form(x)) == says }
+	assert cli_said(try run_form("chr1\t1\t2\tACGT\tx"))
+		== "f is not a fragment file: its fifth column is not the number of copies of a fragment"
+}
+
+test "all files must have the form of the first" {
+	provide { std.sys.Host, std.os.Libc } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		std.sys.write_text("$at/cells", "# a comment\ntrack x\n\nchr1\t1\t2\tACGT\t3\r\nchr1\tx\n")?
+		std.sys.Fs.write("$at/cells.gz", std.compress.gzip.compress(b"#\nchr1\t1\t2\tACGT\t3\n"))?
+		std.sys.Fs.write("$at/cells.bgz", bgzf(b"chr1\t1\t2\tACGT\t3\n"))?
+		std.sys.write_text("$at/bulk", "chr1\t1\t2")?
+		std.sys.write_text("$at/header", "# a comment\n")?
+		assert look_at_fragments(["$at/cells", "$at/cells.gz", "$at/cells.bgz"])? == run_cells()
+		assert look_at_fragments(["$at/bulk"])? == run_bulk()
+		assert cli_said(try look_at_fragments(["$at/cells", "$at/bulk"])) == "$at/bulk and $at/cells have different columns"
+		assert cli_said(try look_at_fragments(["$at/header"])) == "$at/header holds no fragments"
+		assert cli_said(try look_at_fragments(["$at/none"])) == "cannot open $at/none: it does not exist"
+		assert cli_said(try look_at_fragments(["/dev/null"])) == "/dev/null is not a file; fragments cannot be read from a pipe"
+	}
+}
+
+test "barcodes get numbers in the order in which they come, however many there are" {
+	let s = SeenBarcodes.new()
+	for round in 0..2 {
+		for i in 0..1000u64 {
+			let name = std.bytes.of_str("cell$i")
+			assert s.number(name, mix_text(name)) == i
+		}
+	}
+	assert s.slots.len() == 2048 && text_of(s.name(0)) == "cell0" && text_of(s.name(999)) == "cell999"
+}
+
+test "names with the same hash are told apart" {
+	let s = SeenBarcodes.new()
+	assert s.number(b"a", 63) == 0 && s.number(b"b", 63) == 1 && s.number(b"c", 0) == 2 && s.number(b"b", 63) == 1 && s.number(b"c", 0) == 2
+}
+
+test "the hash of a text depends on every byte and on the length" {
+	let seen = std.Set.new<u64>()
+	let texts: u64 = 0
+	for len in 0..20u64 {
+		assert seen.insert(mix_text(Vec.filled<u8>(len, 65)))
+		texts += 1
+		for i in 0..len {
+			let d = Vec.filled<u8>(len, 65)
+			d[i] = 66
+			assert seen.insert(mix_text(d))
+			texts += 1
+		}
+	}
+	assert seen.len() == texts
+}
+
+test "the code of a barcode leads back to its text" (seed: u64) {
+	let r = run_reader(run_cells(), [])
+	let recent = RecentBarcodes.new()
+	let codes: Vec<u64> = []
+	let long = "a barcode with more than 32 characters in its name"
+	for i in 0..300u64 {
+		let name = if i % 3 == 0 { "$long$seed.$i" } else { "$seed.$i" }
+		codes.push(recent.code(std.bytes.of_str(name), r.seen))
+	}
+	let other = RecentBarcodes.new()
+	for i in 0..300u64 {
+		let name = if i % 3 == 0 { "$long$seed.$i" } else { "$seed.$i" }
+		assert recent.code(std.bytes.of_str(name), r.seen) == codes[i] && other.code(std.bytes.of_str(name), r.seen) == codes[i]
+	}
+	let seen = run_seen(move r)
+	for i in 0..300u64 { assert seen_barcode(seen, codes[i]) == (if i % 3 == 0 { "$long$seed.$i" } else { "$seed.$i" }) }
+}
+
+test "a barcode that begins another one of the same slot is told apart" {
+	let r = run_reader(run_cells(), [])
+	defer run_close(move r)
+	let recent = RecentBarcodes.new()
+	let n: u64 = 0
+	while (mix_text(std.bytes.of_str("x$n")) ^ mix_text(b"x")) >> 8 & (RECENT - 1) != 0 { n += 1 }
+	let long = recent.code(std.bytes.of_str("x$n"), r.seen)
+	let short = recent.code(b"x", r.seen)
+	assert short != long && recent.code(std.bytes.of_str("x$n"), r.seen) == long && recent.code(b"x", r.seen) == short
+}
+
+test "a field ends at a tab or with the line" {
+	let d = b"ab\tc"
+	assert tab_after(d, 0, 4) == 2 && tab_after(d, 2, 4) == 2 && tab_after(d, 3, 4) == 4 && tab_after(d, 0, 1) == 1
+	assert tab_after(d, 4, 4) == 4
+}
+
+test "lines become fragments, and headers and blank lines do not" {
+	let k = run_once(run_bulk(), "#x\nchr1\t0\t1000\n\nchr2\t7\t8\tname\r\ntrack\nchr1\t5\t9")
+	assert k.problem == "" && k.out == [run_word(0, 0, 1000, 1), run_word(1, 7, 8, 1), run_word(0, 5, 9, 1)] && k.out_bc.len() == 0
+}
+
+test "barcodes and copies of lines, of which at least 1 and at most 255 are kept" {
+	let r = run_reader(run_cells(), [])
+	defer run_close(move r)
+	let k = run_lines(r, "chr1\t1\t9\tAC\t3\nchr1\t1\t9\tGT\t0\tx\nchr1\t2\t9\tAC\t255\nchr1\t2\t9\tAC\t256\n")
+	assert k.problem == "" && k.out == [run_word(0, 1, 9, 3), run_word(0, 1, 9, 1), run_word(0, 2, 9, 255), run_word(0, 2, 9, 255)]
+	assert k.out_bc[0] == k.out_bc[2] && k.out_bc[0] == k.out_bc[3] && k.out_bc[0] != k.out_bc[1]
+	let recent = RecentBarcodes.new()
+	assert k.out_bc[0] == recent.code(b"AC", r.seen) && k.out_bc[1] == recent.code(b"GT", r.seen)
+	let plain = run_once(FragmentForm { cells: true, copies: NONE }, "chr1\t1\t9\tAC\nchr1\t1\t9\tAC\t7\n")
+	assert plain.out == [run_word(0, 1, 9, 1), run_word(0, 1, 9, 1)]
+}
+
+test "lines can end as on Windows" {
+	assert run_once(run_bulk(), "chr1\t1\t9\r\nchr1\t2\t9\r\n").out == [run_word(0, 1, 9, 1), run_word(0, 2, 9, 1)]
+	assert run_once(run_cells(), "chr1\t1\t9\tAC\t3\r\n").out == [run_word(0, 1, 9, 3)]
+}
+
+test "sequences can have names of one letter" {
+	let r = run_reader(run_bulk(), [])
+	defer run_close(move r)
+	r.ranks.insert("1", 1)
+	assert run_lines(r, "1\t1\t9\n").out == [run_word(1, 1, 9, 1)]
+}
+
+test "copies behind a strand" {
+	let r = run_reader(FragmentForm { cells: false, copies: BULK_COPIES }, [])
+	defer run_close(move r)
+	assert run_lines(r, "chr1\t1\t9\tn\t30\t+\t4\nchr1\t1\t9\t\t\t-\t5\tx\n").out == [run_word(0, 1, 9, 4), run_word(0, 1, 9, 5)]
+	assert run_lines(r, "chr1\t1\t9\tn\t30\t+\n").problem == "f0: not a line like the first one: chr1\t1\t9\tn\t30\t+"
+}
+
+test "lines unlike the first one are a problem" {
+	for x in ["chr1", "chr1\t1", "chr1\t\t9", "chr1\tx\t9", "chr1\t1\tx", "chr1\t9\t9", "chr1\t9\t1", "x y"] {
+		let k = run_once(run_bulk(), "chr1\t1\t9\n$x\nchr1\t2\t9\n")
+		assert k.problem == "f0: not a line like the first one: $x" && k.out.len() == 1
+	}
+	for x in ["chr1\t1\t9", "chr1\t1\t9\t", "chr1\t1\t9\t\t1", "chr1\t1\t9\tAC", "chr1\t1\t9\tAC\t", "chr1\t1\t9\tAC\tx"] {
+		assert run_once(run_cells(), "$x\n").problem == "f0: not a line like the first one: $x"
+	}
+	let long = "x"
+	for _i in 0..150u64 { long.push("y") }
+	assert run_once(run_bulk(), long).problem == "f0: not a line like the first one: ${long[0..100]}"
+}
+
+test "fragments on unknown sequences and over an end are counted and left out" {
+	let r = run_reader(run_bulk(), [])
+	defer run_close(move r)
+	let k = run_lines(r, "chr3\t1\t9\nchr3\t1\t9\nchr2\t0\t501\nchr2\t0\t500\nchr\t1\t2\nchr1\t0\t501\n")
+	assert k.problem == "" && k.out == [run_word(1, 0, 500, 1), run_word(0, 0, 501, 1)]
+	let _ = run_lines(r, "chr2\t0\t501\nchr2\t600\t601\nchr9\t1\t2\n")
+	assert r.unknown.load(std.sync.Ordering.Relaxed) == 4 && r.outside.load(std.sync.Ordering.Relaxed) == 3
+}
+
+test "ends are moved, and fragments without a base on their sequence are left out" {
+	let r = run_reader(run_bulk(), [])
+	defer run_close(move r)
+	r.shift = Shift { start: NONE - 3, end: 5 }
+	let k = run_lines(r, "chr1\t4\t995\nchr1\t3\t995\nchr1\t4\t996\n")
+	assert k.out == [run_word(0, 0, 1000, 1)] && k.stats.moved_out == 2 && r.outside.load(std.sync.Ordering.Relaxed) == 0
+}
+
+test "a fragment has at most 65535 bases" {
+	let r = run_reader(run_bulk(), [])
+	defer run_close(move r)
+	r.lay.lens[0] = 70000
+	assert run_lines(r, "chr1\t10\t65545\n").out == [run_word(0, 10, 65545, 1)]
+	assert run_lines(r, "chr1\t10\t65546\n").problem == "f0: a fragment has 65536 bases; is this a fragment file?"
+}
+
+test "barcodes of samples begin with two letters for the sample" {
+	let r = run_reader(run_cells(), [300, 5, 300])
+	defer run_close(move r)
+	let recent = RecentBarcodes.new()
+	let k = Worker.new()
+	for file in 0..3u64 { k.read_lines(r, mut recent, file, b"chr1\t1\t9\tAC\t1\nchr1\t1\t9\tG\t1\n", 0, 27) }
+	assert k.out_bc[0] == recent.code([2, 44, 65, 67], r.seen) && k.out_bc[1] == recent.code([2, 44, 71], r.seen)
+	assert k.out_bc[2] == recent.code([0, 5, 65, 67], r.seen) && k.out_bc[4] == k.out_bc[0] && k.out_bc[5] == k.out_bc[1]
+	let one = run_reader(run_bulk(), [5])
+	defer run_close(move one)
+	assert run_lines(one, "chr1\t1\t9\n").out_bc.len() == 1
+	let bulk = run_reader(run_bulk(), [300, 5, 300])
+	defer run_close(move bulk)
+	let b = Worker.new()
+	let more = RecentBarcodes.new()
+	for file in 0..3u64 { b.read_lines(bulk, mut more, file, b"chr1\t1\t9\n", 0, 9) }
+	assert b.out_bc[1] == recent.code([0, 5], bulk.seen) && b.out_bc[0] == b.out_bc[2] && b.out_bc[0] != b.out_bc[1]
+}
+
+test "however a file is cut into pieces, every line is read once" {
+	let text = "#head\nchr1\t1\t9\nchr2\t22\t333\n\nchr1\t100\t1000\nchr1\t5\t7"
+	let whole = run_once(run_bulk(), text)
+	let r = run_reader(run_bulk(), [])
+	defer run_close(move r)
+	for size in 1..text.len() + 2 {
+		let k = Worker.new()
+		let recent = RecentBarcodes.new()
+		let seams: Vec<Seam> = []
+		for file in 0..2u64 {
+			let at: u64 = 0
+			while at < text.len() {
+				let to = std.num.min(at + size, text.len())
+				let j = Job { stream: 0, file, order: seams.len(), fd: 0, from: at, to, size: text.len(), bgzf: false }
+				seams.insert(0, k.read_piece(r, mut recent, j, std.bytes.of_str(text).view_of()[at..to], at, to))?
+				at = to
+			}
+		}
+		k.join_seams(r, mut recent, move seams)
+		assert k.problem == "" && k.out.len() == 2 * whole.out.len()
+		k.out.sort()
+		let twice: Vec<u64> = []
+		for x in whole.out { twice.push(x); twice.push(x) }
+		twice.sort()
+		assert k.out == twice
+	}
+}
+
+test "a piece that does not begin where the last one ended is damaged" {
+	let r = run_reader(run_bulk(), [])
+	defer run_close(move r)
+	let recent = RecentBarcodes.new()
+	for (file, says) in [(0u64, "f0: damaged BGZF block"), (1, "")] {
+		let k = Worker.new()
+		k.join_seams(r, mut recent, [
+			Seam { file: 0, order: 0, from: 0, to: 10, inner: false }, Seam { file, order: 1, from: 11, to: 20, inner: false },
+		])
+		assert k.problem == says
+	}
+}
+
+test "plain gzip files are read in steps that end with a line" {
+	provide { std.sys.MemFs } {
+		let text = ""
+		for i in 0..90000u64 { text.push("chr1\t${i % 500}\t${501 + i % 499}\n") }
+		assert text.len() > JOB_BYTES
+		text.push("chr2\t1\t2")
+		std.sys.Fs.write("f0", std.compress.gzip.compress(std.bytes.of_str(text)))?
+		let (k, recent) = (Worker.new(), RecentBarcodes.new())
+		let r = run_reader(run_bulk(), [])
+		defer run_close(move r)
+		k.read_gzip(r, mut recent, 0)?
+		assert k.problem == "" && k.out == run_once(run_bulk(), text).out && k.out.len() == 90001
+		std.sys.Fs.write("f1", b"\x1f\x8bnothing".to_vec())?
+		assert cli_said(try k.read_gzip(r, mut recent, 1)) == "f1 is damaged"
+		assert cli_said(try k.read_gzip(r, mut recent, 2)) == "cannot read f2"
+	}
+}
+
+test "a note on fragments that were left out" {
+	provide { std.sys.Stdio.Capture } {
+		note_outside("f", 0)
+		assert std.sys.Stdio.Capture.stderr_text()? == ""
+		note_outside("f", 3)
+		let says = std.sys.Stdio.Capture.stderr_text()?
+		assert says.starts_with("Note: 3 fragments of f reach over an end of their sequence and were left out.")
+	}
+}
+
+test "files of all kinds are read by several threads" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		let o = Options.new()
+		let want: Vec<u64> = []
+		for kind in ["bed", "gz", "bgz"] {
+			let text = "chr9\t1\t2\tAC\t1\nchr2\t1\t501\tAC\t1\n"
+			for i in 0..70000u64 {
+				let (start, end) = (i % 500, 501 + i % 499)
+				text.push("chr1\t$start\t$end\t$kind${i % 7}\t${1 + i % 3}\n")
+				want.push(run_word(0, start, end, 1 + i % 3))
+			}
+			let d = std.bytes.of_str(text)
+			assert d.len() > JOB_BYTES
+			let file = if kind == "bed" { d.clone() } else if kind == "gz" { std.compress.gzip.compress(d) } else { bgzf(d) }
+			std.sys.Fs.write("$at/$kind", file)?
+			o.fragments.push("$at/$kind")
+		}
+		let workers: Vec<Worker> = [Worker.new(), Worker.new(), Worker.new()]
+		provide { std.sys.Stdio.Capture } {
+			let seen = read_fragments(o, run_cells(), run_style(true), mut workers, run_layout())?
+			assert std.sys.Stdio.Capture.stderr_text()?.starts_with(
+				"Note: 3 fragments are on sequences that are not in the index, and were left out.\nNote: 3 fragments of all files reach")
+			let (got, names) = (Vec.new<u64>(), std.Set.new<str>())
+			for k in workers {
+				let words: Vec<u64> = []
+				for bin in 0..EVEN { k.store.collect(bin, 2, mut words) }
+				for i in 0..words.len() / 2 {
+					got.push(words[2 * i])
+					names.insert(seen_barcode(seen, words[2 * i + 1]))
+				}
+			}
+			got.sort()
+			want.sort()
+			assert got == want && names.len() == 21 && names.contains("bgz6")
+		}
+	}
+}
+
+test "a problem in one of the files ends the reading" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		std.sys.write_text("$at/good", "chr1\t1\t2\n")?
+		std.sys.write_text("$at/bad", "chr1\t1\t2\nchr1\t1")?
+		std.sys.Fs.write("$at/cut.gz", std.compress.gzip.compress(b"chr1\t1\t2\n").view_of()[0..20].to_vec())?
+		std.sys.Fs.write("$at/bad.gz", std.compress.gzip.compress(b"chr1\t1\t2\nchr1\t1"))?
+		for (name, says) in [
+			("bad", "$at/bad: not a line like the first one: chr1\t1"), ("bad.gz", "$at/bad.gz: not a line like the first one: chr1\t1"),
+			("none", "cannot open $at/none"), ("cut.gz", "$at/cut.gz is damaged or truncated"),
+		] {
+			let o = Options.new()
+			o.fragments = ["$at/good", "$at/$name"]
+			let workers: Vec<Worker> = [Worker.new()]
+			assert cli_said(try read_fragments(o, run_bulk(), run_style(false), mut workers, run_layout())) == says
+		}
+	}
+}
+
+test "what was left out of a single file is said with its name, and nothing if nothing was" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		std.sys.write_text("$at/good", "chr1\t1\t2\n")?
+		std.sys.write_text("$at/odd", "chr1\t1\t2\nchr7\t1\t2\nchr2\t1\t900\n")?
+		provide { std.sys.Stdio.Capture } {
+			let o = Options.new()
+			let w: Vec<Worker> = [Worker.new()]
+			o.fragments = ["$at/good"]
+			let _ = read_fragments(o, run_bulk(), run_style(false), mut w, run_layout())?
+			assert std.sys.Stdio.Capture.stderr_text()? == ""
+			o.fragments = ["$at/odd"]
+			let _ = read_fragments(o, run_bulk(), run_style(false), mut w, run_layout())?
+			let says = std.sys.Stdio.Capture.stderr_text()?
+			assert says.starts_with("Note: 1 fragments are on sequences that are not in the index, and were left out.\n")
+			assert says.contains("Note: 1 fragments of $at/odd reach")
+		}
+	}
+}
+
+/// What `length_of_reads` says of a text of `n` lines, the first `same` of which have 36 bases.
+fn run_length(n: u64, same: u64) -> u64 fails { InputError } {
+	let d: Vec<u8> = std.bytes.of_str("# a comment\n")
+	for i in 0..n { d.push_bytes("chr1\t$i\t${i + if i < same { 36 } else { 100 + i }}\tN\t1000\t+\n") }
+	length_of_reads("f", d)?
+}
+
+test "lines of one length are told as single reads" {
+	assert run_length(100, 100)? == 36 && run_length(99, 99)? == 0
+	assert run_length(200, 101)? == 36 && run_length(200, 100)? == 0
+	assert run_length(0, 0)? == 0
+}
+
+test "pairs of mates are not fragments" {
+	let line = "chr1\t10\t60\tchr1\t200\t250\tname\t30\t+\t-\n"
+	let want = "f holds pairs of mates (BEDPE), not fragments: lines of a sequence, start and end from the first mate to the last"
+	assert cli_said(try length_of_reads("f", std.bytes.of_str(line))) == want
+	assert cli_said(try length_of_reads("f", std.bytes.of_str("chr1\t10\t60\tchr2\t200\t250\n$line"))) == want
+	assert length_of_reads("f", std.bytes.of_str("chr1\t10\t60\tchr1\t200\t+\nchr1\t10\t60\tACGT\t2\t3\n"))? == 0
+}

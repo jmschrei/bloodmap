@@ -1,0 +1,260 @@
+/// Tests of the comparison of replicates.
+namespace bloodmap
+
+test "every fragment is in one of two halves of about the same size, whatever half those near it are in" {
+	let first: u64 = 0
+	for i in 0..10000u64 {
+		assert half_of(i) != Half.Both
+		if half_of(i) == Half.First { first += 1 }
+	}
+	assert first > 4700 && first < 5300
+	for step in [1u64, 2, 3, 8, 64] {
+		let other: u64 = 0
+		for i in 0..10000u64 { if half_of(i) != half_of(i + step) { other += 1 } }
+		assert other > 4700 && other < 5300
+	}
+}
+
+fn cells_regions_of(places: [(u64, u64)]) -> Vec<Peak> {
+	let out: Vec<Peak> = []
+	for (start, end) in places { out.push(Peak { start, end, summit: start }) }
+	out
+}
+
+test "a peak is shared if half of it or half of the other overlaps" {
+	assert mark_shared(cells_regions_of([(100, 200)]), cells_regions_of([(150, 900)])) == [true]
+	assert mark_shared(cells_regions_of([(100, 200)]), cells_regions_of([(151, 900)])) == [false]
+	assert mark_shared(cells_regions_of([(100, 900)]), cells_regions_of([(850, 950)])) == [true]
+	assert mark_shared(cells_regions_of([(100, 900)]), cells_regions_of([(851, 951)])) == [false]
+	assert mark_shared(cells_regions_of([(100, 200)]), cells_regions_of([(0, 150)])) == [true]
+	assert mark_shared(cells_regions_of([(100, 200)]), cells_regions_of([(0, 149)])) == [false]
+	assert mark_shared(cells_regions_of([(100, 200)]), cells_regions_of([(200, 210), (90, 100)])) == [false]
+	assert mark_shared(cells_regions_of([(100, 200)]), []) == [false]
+	assert mark_shared([], cells_regions_of([(100, 200)])).len() == 0
+}
+
+/// Peaks that do not overlap, some of them there twice, as with two summits.
+fn cells_random_regions(mut state: u64) -> Vec<Peak> {
+	let out: Vec<Peak> = []
+	let at: u64 = 0
+	for _i in 0..100u64 {
+		at += cells_draw(mut state, 60)
+		let end = at + 1 + cells_draw(mut state, 100)
+		for _k in 0..1 + cells_draw(mut state, 2) { out.push(Peak { start: at, end, summit: at }) }
+		at = end
+	}
+	out
+}
+
+test "shared peaks are those that a comparison of all with all finds" (seed: u64) {
+	let state = seed + 300
+	let (peaks, others) = (cells_random_regions(mut state), cells_random_regions(mut state))
+	let want: Vec<bool> = []
+	for p in peaks {
+		let good = false
+		for q in others {
+			let both: u64 = 0
+			for x in p.start..p.end { if x >= q.start && x < q.end { both += 1 } }
+			if both > 0 && (2 * both >= p.end - p.start || 2 * both >= q.end - q.start) { good = true }
+		}
+		want.push(good)
+	}
+	assert mark_shared(peaks, others) == want
+}
+
+test "a peak has to be in both of two sets" {
+	let peaks = cells_regions_of([(0, 10), (20, 30), (40, 50), (60, 70)])
+	let out = shared_peaks(peaks, cells_regions_of([(0, 10), (20, 30)]), cells_regions_of([(20, 30), (40, 50)]))
+	assert out.len() == 1
+	assert out[0].start == 20 && out[0].end == 30
+}
+
+test "the ratio of two numbers of peaks is that of the larger to the smaller, which counts as 1 at least" {
+	assert fold(10, 4) == 2.5
+	assert fold(4, 10) == 2.5
+	assert fold(7, 0) == 7.0
+	assert fold(0, 0) == 0.0
+	assert fold(3, 3) == 1.0
+}
+
+test "fragments go to the replicate of their barcode, in the order of the bins" {
+	let tracks = CellTracks.none()
+	tracks.names = ["a", "b"]
+	tracks.slots.add(70, 1)
+	tracks.slots.add(80, 0)
+	let s = cells_settings()
+	let bins = [cells_bin(s, 0, [(100, 50, 70), (120, 60, 80)]), cells_bin(s, 1, [(2000000, 70, 80), (2000001, 80, 70)])]
+	provide { std.tasks.PoolTasks } {
+		let out = split_replicates(bins, tracks, 2)
+		assert out.len() == 2
+		assert out[0].starts == [120, 2000000] && out[0].lens == [60, 70]
+		assert out[1].starts == [100, 2000001] && out[1].lens == [50, 80]
+	}
+}
+
+test "a bin of cuts has the fragments of the chosen replicates and half that begin in it" {
+	let lay = cells_layout(["chr1"], [4000000])
+	let all = [Replicate {}, Replicate {}, Replicate {}]
+	for i in 0..60u64 {
+		for k in 0..3u64 { all[k].starts.push(1048576 - 300 + 20 * i + k); all[k].lens.push(100) }
+	}
+	for half in [Half.Both, Half.First, Half.Second] {
+		let w = Worker.new()
+		w.cut_replicates(all, [2, 0], half, 1, cells_settings(), lay)
+		let want: Vec<u64> = []
+		for i in 15..60u64 {
+			if half != Half.Both && half_of(i) != half { continue }
+			want.push(ORIGIN + 1048576 - 300 + 20 * i)
+			want.push(ORIGIN + 1048576 - 300 + 20 * i + 2)
+		}
+		assert w.cuts.done.len() == 1
+		assert w.cuts.done[0].bin == 1 << SPLIT_BITS && w.cuts.done[0].n == 2 * want.len()
+		let starts: Vec<u64> = []
+		take_steps(w.cuts.done[0].starts, w.cuts.done[0].low, 0, NONE, mut starts)
+		assert starts == want
+	}
+}
+
+test "the first fragment of all is in the first bin" {
+	let all = [Replicate { starts: [70000, 70010, 1048576], lens: [100, 100, 100] }]
+	let w = Worker.new()
+	w.cut_replicates(all, [0], Half.Both, 0, cells_settings(), cells_layout(["chr1"], [4000000]))
+	assert w.cuts.done[0].n == 4 && w.cuts.done[0].low == ORIGIN + 70000
+}
+
+/// Two replicates on two sequences, the second of which is chrM. `peaks` has the number of fragments of each in peaks that lie 20000 bases
+/// apart, where they begin one base apart; two peaks come from each, as the fragments have 2000 bases. On chrM each has 3000 fragments.
+fn cells_replicates(lay: Layout, peaks: [(u64, u64)]) -> Vec<Replicate> {
+	let out: Vec<Replicate> = [Replicate {}, Replicate {}]
+	for k in 0..2u64 {
+		for i in 0..peaks.len() {
+			let n = if k == 0 { peaks[i].0 } else { peaks[i].1 }
+			for j in 0..n { out[k].starts.push(lay.starts[0] + 20000 * (i + 1) + j); out[k].lens.push(2000) }
+		}
+		for j in 0..3000u64 { out[k].starts.push(lay.starts[1] + 1000 + j); out[k].lens.push(60) }
+	}
+	out
+}
+
+fn cells_replicate_settings() -> CutSettings {
+	let s = cells_settings()
+	s.mito = 1
+	s
+}
+
+test "peaks of replicates are called on their own cuts, without those on chrM and those of the call before" {
+	let lay = cells_layout(["chr1", "chrM"], [2000000, 10000])
+	let all = cells_replicates(lay, [(40, 0), (0, 40), (40, 40)])
+	let (o, s) = (Options.new(), cells_replicate_settings())
+	s.cells = false
+	o.genome_size = 2000000
+	let workers = cells_workers(2)
+	let outs = Outputs.new()
+	provide { std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc } {
+		for _i in 0..2u64 {
+			let (t, both) = call_replicates(mut outs, o, s, mut workers, lay, all, [0, 1], Half.Both)?
+			assert cells_near(t.genome_mean, 320.0 * 150.0 / 2000000.0, 0.000000001)
+			assert both.len() == 6
+			let (t, one) = call_replicates(mut outs, o, s, mut workers, lay, all, [1], Half.Both)?
+			assert cells_near(t.genome_mean, 160.0 * 150.0 / 2000000.0, 0.000000001)
+			assert one.len() == 4
+			assert one[0].start > lay.starts[0] + ORIGIN + 39000 && one[0].end < lay.starts[0] + ORIGIN + 41000
+		}
+	}
+}
+
+/// Compares the first replicates of `cells_replicates`, as many as there are names. Returns the peaks that are kept, the JSON and the log.
+fn cells_compare(peaks: [(u64, u64)], names: [str]) -> (u64, str, str)
+	needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError, std.Malformed }
+{
+	let lay = cells_layout(["chr1", "chrM"], [2000000, 10000])
+	let tracks = CellTracks.none()
+	for k in 0..names.len() { tracks.names.push(names[k].clone()); tracks.slots.add(k, k) }
+	let found: Vec<(u64, u64, u64)> = []
+	let all = cells_replicates(lay, peaks)
+	for k in 0..names.len() { for i in 0..all[k].starts.len() { found.push((all[k].starts[i], all[k].lens[i].to_u64(), k)) } }
+	found.sort_unstable()
+	let s = cells_replicate_settings()
+	let bins = cells_bins_of(s, found)
+	let o = Options.new()
+	o.genome_size = 2000000
+	o.signal = "x.fw"
+	o.bigwig = "x.bw"
+	let workers = cells_workers(2)
+	let outs = Outputs.new()
+	let (kept, text) = compare_replicates(mut outs, o, s, mut workers, lay, bins, tracks)?
+	let log = std.sys.Stdio.Capture.stderr_text()?
+	assert outs.parts.len() == 0
+	(kept.len(), text, log)
+}
+
+test "peaks of two replicates are held against those of random halves" {
+	provide { std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, std.sys.Stdio.Capture } {
+		let (kept, text, log) = cells_compare([(60, 60), (60, 60), (60, 60)], ["a", "b"])?
+		assert kept == 6
+		for (name, want) in [
+			("pooled_peaks", "6"), ("peaks_in_two_replicates", "6"), ("peaks_in_pooled_halves", "6"),
+			("written", "\"peaks_in_two_replicates\""),
+			("rescue_ratio", "1.0000"), ("self_consistency_ratio", "1.0000"),
+		] { assert json_entry(text, name) == want }
+		assert text.ends_with("\"reproducibility\": \"pass\"\n}\n")
+		assert text.contains("{\"name\": \"a\", \"fragments\": 3180, \"peaks\": 6, \"peaks_in_both_halves\": 6},")
+		assert text.contains("{\"name\": \"b\", \"fragments\": 3180, \"peaks\": 6, \"peaks_in_both_halves\": 6}\n\t],")
+		assert log.lines() == [
+			"a: 3180 fragments, 6 peaks, 6 in both halves.", "b: 3180 fragments, 6 peaks, 6 in both halves.",
+			"Of 6 pooled peaks, 6 are in two replicates and 6 in both halves.", "Kept the 6 that two replicates have.",
+		]
+	}
+}
+
+test "replicates that differ fail, and peaks of the halves are kept if there are more" {
+	provide { std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, std.sys.Stdio.Capture } {
+		let (kept, text, log) = cells_compare([(60, 60), (60, 0), (60, 0)], ["a", "b"])?
+		assert kept == 6
+		assert json_entry(text, "peaks_in_two_replicates") == "2" && json_entry(text, "written") == "\"peaks_in_pooled_halves\""
+		assert json_entry(text, "rescue_ratio") == "3.0000" && json_entry(text, "self_consistency_ratio") == "3.0000"
+		assert text.contains("\"reproducibility\": \"fail\"")
+		assert log.ends_with("Kept the 6 that both halves of the pooled fragments have.\n")
+	}
+}
+
+test "ratios of peak numbers pass up to 2" {
+	provide { std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, std.sys.Stdio.Capture } {
+		let two = cells_compare([(60, 60), (60, 0)], ["a", "b"])?.1
+		assert json_entry(two, "rescue_ratio") == "2.0000" && json_entry(two, "self_consistency_ratio") == "2.0000"
+		assert two.contains("\"reproducibility\": \"pass\"")
+		let places: Vec<(u64, u64)> = []
+		for i in 0..11u64 { places.push((60, if i < 5 { 60 } else { 0 })) }
+		let more = cells_compare(places, ["a", "b"])?.1
+		assert json_entry(more, "rescue_ratio") == "2.2000" && more.contains("\"reproducibility\": \"fail\"")
+	}
+}
+
+test "replicates of which one ratio is high are borderline" {
+	provide { std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, std.sys.Stdio.Capture } {
+		let consistent = cells_compare([(60, 60), (60, 0), (60, 0), (0, 60), (0, 60)], ["a", "b"])?.1
+		assert json_entry(consistent, "rescue_ratio") == "5.0000" && json_entry(consistent, "self_consistency_ratio") == "1.0000"
+		assert consistent.contains("\"reproducibility\": \"borderline\"")
+		let even = cells_compare([(60, 60), (60, 12), (60, 0), (60, 0)], ["a", "b"])?.1
+		assert json_entry(even, "rescue_ratio") == "2.0000" && json_entry(even, "self_consistency_ratio") == "4.0000"
+		assert even.contains("\"reproducibility\": \"borderline\"")
+		let twice = cells_compare([(60, 60), (60, 0), (60, 0), (60, 0), (0, 60)], ["a", "b"])?.1
+		assert json_entry(twice, "rescue_ratio") == "5.0000" && json_entry(twice, "self_consistency_ratio") == "2.0000"
+		assert twice.contains("\"reproducibility\": \"borderline\"")
+		let halved = cells_compare([(60, 60), (60, 12), (60, 12)], ["a", "b"])?.1
+		assert json_entry(halved, "rescue_ratio") == "1.0000" && json_entry(halved, "self_consistency_ratio") == "3.0000"
+		assert halved.contains("\"reproducibility\": \"borderline\"")
+	}
+}
+
+test "a single sample is held against its own halves, without ratios" {
+	provide { std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, std.sys.Stdio.Capture } {
+		let (kept, text, _log) = cells_compare([(60, 0), (60, 0)], ["a"])?
+		assert kept == 4
+		assert text.contains("\"peaks\": 4, \"peaks_in_both_halves\": 4}\n\t],")
+		assert json_entry(text, "peaks_in_pooled_halves") == "4" && json_entry(text, "written") == "\"peaks_in_pooled_halves\""
+		for name in ["peaks_in_two_replicates", "rescue_ratio", "self_consistency_ratio"] { assert text.contains("\"$name\": null,") }
+		assert text.contains("\"reproducibility\": null\n")
+		assert json_entry(cells_compare([], ["a"])?.1, "written") == "\"peaks_in_pooled_halves\""
+	}
+}

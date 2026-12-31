@@ -1,0 +1,891 @@
+/// Tests of a pair: its comparison at one place, the choice among several, and what decides whether more seeds are looked up.
+namespace bloodmap
+
+const MAPPING_RULES: Rules = Rules { errors: 8, max_insert: 1000, min_len: 30 }
+
+/// The bases of the mates of the fragment `[start, start + size)`, of `len` bases each. Behind a short fragment come bases that fit
+/// nowhere, the same number for both mates.
+fn mapping_mates(w: MappingWorld, start: u64, size: u64, len: u64) -> (Vec<u8>, Vec<u8>) {
+	let own = std.num.min(len, size)
+	let one = w.piece(start, own)
+	let two = mapping_turned(w.piece(start + size - own, own))
+	let state = start
+	one.push_bytes(mapping_bases(mut state, len - own))
+	two.push_bytes(mapping_bases(mut state, len - own))
+	(one, two)
+}
+
+/// A pair of these mates, the first of which is on the forward strand or not.
+fn mapping_pair(one: [u8], two: [u8], forward: bool) -> ReadPair {
+	let (a, b) = (mapping_read(one), mapping_read(two))
+	ReadPair { reads: if forward { [a, b] } else { [b, a] } }
+}
+
+/// Compares a pair, whose mates are given from the left one on, at a fragment.
+fn mapping_fit(w: MappingWorld, one: [u8], two: [u8], start: u64, size: u64, forward: bool, gaps: bool) -> Option<Placement> {
+	let p = mapping_pair(one, two, forward)
+	let (left, right) = (place_from(start, size, true), place_from(start, size, false))
+	let (place1, place2) = if forward { (left, right) } else { (right, left) }
+	let fits = p.place_at(w.d, w.ix, MAPPING_RULES, w.lay, place1, place2, mapping_read(mapping_turned(two)), gaps)
+	if fits { .Some(p.now.at) } else { .None }
+}
+
+/// A pair placed by lists, against which there are this many points.
+fn mapping_placed(points: u64) -> ReadPair {
+	let one: Vec<u8> = Vec.filled<u8>(100, 1)
+	let p = mapping_pair(one, one, true)
+	p.points = points
+	p.now = Placed { at: Placement { start: 5000, len: 300, forward: true }, by: PlacedBy.Lists, quality: 50 }
+	p
+}
+
+test "bases beyond a short fragment count as errors, also where a gap is looked for and none is found" {
+	let state: u64 = 11
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	for (size, errors) in [(99u64, 0u64), (96, 2), (92, 4), (90, 5)] {
+		let (one, two) = mapping_mates(w, MAPPING_START + 900, size, 100)
+		for i in 20..35 { two[i] = 4 }
+		for gaps in [false, true] {
+			let .Some(found) = mapping_fit(w, one, two, MAPPING_START + 900, size, true, gaps) else { assert false; return }
+			assert (found.errors[0], found.errors[1], found.gaps[0], found.gaps[1]) == (errors, errors + 3, 0, 0)
+		}
+	}
+}
+
+test "the result of a comparison keeps its content in one word" {
+	for (start, len) in [(100000u64, 30u64), (99992, 65000), (100008, 2000)] {
+		for forward in [true, false] {
+			let p = Placement { start, len, forward, errors: [3, 8], gaps: [0, 8] }
+			let q = unpacked(p.packed(true, 100000), 100000, forward)
+			assert (q.start, q.len, q.forward) == (start, len, forward)
+			assert (q.errors[0], q.errors[1], q.gaps[0], q.gaps[1]) == (3, 8, 0, 8)
+			let turned = Placement { errors: [255, 0], gaps: [7, 0], ..p }
+			q = unpacked(turned.packed(true, 100000), 100000, forward)
+			assert (q.errors[0], q.errors[1], q.gaps[0], q.gaps[1]) == (255, 0, 7, 0)
+			assert p.packed(false, 100000) == 1
+			assert p.packed(true, 100000) > 1
+		}
+	}
+}
+
+test "the errors of a pair are counted together and by mate" {
+	let t = PairTally.start(MAPPING_RULES)
+	assert (t.both.best, t.first.best, t.second.best) == (17, 9, 9)
+	t.add(Placement { errors: [2, 5] })
+	t.add(Placement { errors: [3, 1] })
+	assert (t.both.best, t.both.second) == (4, 7)
+	assert (t.first.best, t.first.second) == (2, 3)
+	assert (t.second.best, t.second.second) == (1, 5)
+}
+
+test "a mate is turned once" {
+	let state: u64 = 1
+	let (one, two) = (mapping_bases(mut state, 50), mapping_bases(mut state, 70))
+	let t = Turned { reads: [mapping_read(one), mapping_read(two)] }
+	t.make(1)
+	t.make(1)
+	assert t.reads[0].a == mapping_read(one).a
+	assert t.reads[1].a == mapping_read(mapping_turned(two)).a && t.reads[1].b == mapping_read(mapping_turned(two)).b
+}
+
+test "a pair without errors fits its fragment on either strand" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	for size in [30u64, 49, 50, 51, 99, 100, 101, 300, 1000] {
+		for forward in [true, false] {
+			let start = MAPPING_START + 100 + mapping_random(mut state) % 1000
+			let (one, two) = mapping_mates(w, start, size, 100)
+			let short = two.view_of()[0..60]
+			for gaps in [true, false] {
+				let .Some(x) = mapping_fit(w, one, short, start, size, forward, gaps) else { assert false; return }
+				assert (x.start, x.len, x.forward, x.sum()) == (start, size, forward, 0)
+				assert (x.gaps[0], x.gaps[1]) == (0, 0)
+			}
+			assert mapping_fit(w, one, short, start + 40, size, forward, true).is_none()
+		}
+	}
+}
+
+test "errors are counted for each mate, up to the most allowed" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 2000))
+	let start = MAPPING_START + 300
+	let (one, two) = mapping_mates(w, start, 400, 100)
+	for forward in [true, false] {
+		for (n, m) in [(1u64, 3u64), (3, 0), (8, 2), (2, 8), (9, 0), (0, 9)] {
+			let (a, b) = (one.clone(), two.clone())
+			for i in 0..n { mapping_change(mut a, 3 + 11 * i) }
+			for i in 0..m { mapping_change(mut b, 3 + 11 * i) }
+			let got = mapping_fit(w, a, b, start, 400, forward, seed % 2 == 0)
+			assert got.is_some() == (n <= 8 && m <= 8)
+			let .Some(x) = got else { continue }
+			let errors = if forward { (x.errors[0], x.errors[1]) } else { (x.errors[1], x.errors[0]) }
+			assert errors == (n, m)
+		}
+	}
+}
+
+test "ambiguous bases of either mate count a quarter" {
+	let state: u64 = 9
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let (one, two) = mapping_mates(w, MAPPING_START + 300, 300, 100)
+	for i in 10..18u64 { one[i] = 4 }
+	for i in 30..34u64 { two[i] = 4 }
+	for gaps in [true, false] {
+		let .Some(x) = mapping_fit(w, one, two, MAPPING_START + 300, 300, true, gaps) else { assert false; return }
+		assert (x.errors[0], x.errors[1]) == (2, 1)
+	}
+}
+
+test "a gap of either mate counts its bases and moves the outer end if the place came from beyond it" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 2000))
+	let start = MAPPING_START + 300
+	let end = start + 400
+	let gap = 1 + seed % 4
+	let one = mapping_gapped(w, mut state, start, 100, 38, gap, true, 0)
+	let two = mapping_turned(mapping_gapped(w, mut state, end - 100 - gap, 100, 62, gap, true, 0))
+	let (left, right) = (w.piece(start, 100), mapping_turned(w.piece(end - 100, 100)))
+	for forward in [true, false] {
+		let own: u64 = if forward { 0 } else { 1 }
+		for off in [0u64, gap] {
+			let .Some(x) = mapping_fit(w, one, right, start + off, 400 - off, forward, true) else { assert false; return }
+			assert (x.start, x.len, x.errors[own], x.gaps[own]) == (start, 400, gap, gap)
+			assert (x.errors[1 - own], x.gaps[1 - own]) == (0, 0)
+			let .Some(y) = mapping_fit(w, left, two, start, 400 - off, forward, true) else { assert false; return }
+			assert (y.start, y.len, y.errors[1 - own], y.gaps[1 - own]) == (start, 400, gap, gap)
+			assert (y.errors[own], y.gaps[own]) == (0, 0)
+			assert mapping_fit(w, one, two, start, 400, forward, false).is_none()
+		}
+	}
+}
+
+test "bases behind a short fragment count as errors, half of them, unless the mates agree over it" {
+	let state: u64 = 12
+	let w = mapping_world(mapping_bases(mut state, 2000))
+	let start = MAPPING_START + 300
+	let (one, two) = mapping_mates(w, start, 90, 100)
+	let .Some(x) = mapping_fit(w, one, two, start, 90, true, true) else { assert false; return }
+	assert (x.errors[0], x.errors[1]) == (0, 0)
+	let far = two.clone()
+	for i in 0..13u64 { far[40 + i] = 4 }
+	let .Some(y) = mapping_fit(w, one, far, start, 90, true, false) else { assert false; return }
+	assert (y.errors[0], y.errors[1]) == (5, 5 + 3)
+	far[80] = 4
+	far[81] = 4
+	far[82] = 4
+	assert mapping_fit(w, one, far, start, 90, true, true).is_none()
+}
+
+test "the mismatches of mates over a fragment are counted base by base" (seed: u64) {
+	let state = seed
+	let codes = mapping_bases(mut state, 600)
+	for turn in 0..40u64 {
+		let n = 20 + mapping_random(mut state) % 300
+		let (len1, len2) = (20 + mapping_random(mut state) % 236, 20 + mapping_random(mut state) % 236)
+		let from = 300 + n - len2
+		let a = codes.view_of()[300..300 + len1].to_vec()
+		let b: Vec<u8> = []
+		for i in from..from + len2 { b.push(if i < 600 { codes[i] } else { 0 }) }
+		for _i in 0..turn { a[mapping_random(mut state) % len1] = (mapping_random(mut state) % 5).to_u8() }
+		for _i in 0..turn { b[mapping_random(mut state) % len2] = (mapping_random(mut state) % 5).to_u8() }
+		let (sum, shared) = (0u64, 0u64)
+		for i in 0..std.num.min(len1, n) {
+			if i + len2 < n { continue }
+			shared += 1
+			if a[i] != b[i + len2 - n] { sum += 1 }
+		}
+		assert overlap_mismatches(mapping_read(a), mapping_read(b), n) == if shared < 20 { 99 } else { sum }
+	}
+}
+
+test "mates have to share 20 bases" {
+	let state: u64 = 20
+	let one = mapping_read(mapping_bases(mut state, 40))
+	assert overlap_mismatches(one, one, 60) < 99 && overlap_mismatches(one, one, 61) == 99
+	assert overlap_mismatches(one, one, 20) < 99 && overlap_mismatches(one, one, 19) == 99
+}
+
+test "mates agree up to one mismatch and one more for each 8 bases" {
+	let state: u64 = 21
+	let own = mapping_bases(mut state, 40)
+	let one = own.clone()
+	one.push_bytes(mapping_bases(mut state, 60))
+	for (errors, agree) in [(0u64, true), (6, true), (7, false)] {
+		let two = mapping_bases(mut state, 60)
+		two.push_bytes(own)
+		for i in 0..errors { mapping_change(mut two, 61 + 5 * i) }
+		let (left, right) = (40u64, 40u64)
+		assert agree_over_fragment(mapping_read(one), mapping_read(two), 40, 30, mut left, mut right) == agree
+		assert (left, right) == (40, 40)
+	}
+}
+
+test "a gap makes the bases that mates share up to 8 more or fewer than the fragment" {
+	let state: u64 = 22
+	let own = mapping_bases(mut state, 60)
+	let one = own.clone()
+	one.push_bytes(mapping_bases(mut state, 40))
+	let two = mapping_bases(mut state, 30)
+	two.push_bytes(own)
+	for (size, agree) in [(52u64, true), (59, true), (61, true), (68, true), (51, false), (69, false)] {
+		let (left, right) = (1u64, 2u64)
+		assert agree_over_fragment(mapping_read(one), mapping_read(two), size, 30, mut left, mut right) == agree
+		assert (left, right) == if agree { (60, 60) } else { (1, 2) }
+		assert !agree_over_fragment(mapping_read(one), mapping_read(two), std.num.max(size, 61), 61, mut left, mut right)
+	}
+	for (errors, agree) in [(8u64, true), (9, false)] {
+		let far = two.clone()
+		for i in 0..errors { mapping_change(mut far, 31 + 6 * i) }
+		let (left, right) = (1u64, 2u64)
+		assert agree_over_fragment(mapping_read(one), mapping_read(far), 61, 60, mut left, mut right) == agree
+	}
+	let (left, right) = (1u64, 2u64)
+	let short = own.view_of()[0..50]
+	assert agree_over_fragment(mapping_read(short), mapping_read(two), 58, 30, mut left, mut right)
+	assert (left, right) == (50, 60)
+	let (whole, part) = (mapping_read(own), mapping_read(own.view_of()[0..40]))
+	assert agree_over_fragment(whole, mapping_read(own.view_of()[20..60]), 55, 30, mut left, mut right)
+	assert (left, right) == (60, 40)
+	assert agree_over_fragment(part, whole, 55, 30, mut left, mut right)
+	assert (left, right) == (40, 60)
+}
+
+test "combinations are all places on opposite strands within the longest fragment" (seed: u64) {
+	let state = seed
+	for (n1, n2) in [(3u64, 12u64), (12, 3), (8, 8), (30, 2), (1, 9), (9, 1)] {
+		let x = MappingLists {}
+		let p = mapping_placed(0)
+		let all: Vec<Vec<u64>> = []
+		for (m, n) in [(0u64, n1), (1, n2)] {
+			let places: Vec<(u64, u64)> = []
+			let pos: u64 = 3000
+			for _i in 0..n {
+				pos += 20 + mapping_random(mut state) % 700
+				places.push((pos, mapping_random(mut state) & 1))
+			}
+			x.put(places)
+			p.seeds[m].add(x.seeds[m], 20)
+			all.push(mapping_loci(mapping_all_places(places, 20)))
+		}
+		let (own1, own2, out1, out2): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [7], [7])
+		p.combinations(x.d, 1000, mut own1, mut own2, mut out1, mut out2)
+		let (want1, want2): (Vec<u64>, Vec<u64>) = ([7], [7])
+		for u in all[0] {
+			for v in all[1] {
+				let (a, b) = (u >> 1, v >> 1)
+				if (u ^ v) & 1 == 1 && a <= b + 1000 && b <= a + 1000 { want1.push(u); want2.push(v) }
+			}
+		}
+		assert out1 == want1 && out2 == want2
+		assert !p.rival
+	}
+}
+
+test "there are no combinations if a mate has no places" {
+	let p = mapping_placed(0)
+	p.seeds[0].add(mapping_single(5000, 0), 0)
+	let (own1, own2, out1, out2): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+	p.combinations([], 1000, mut own1, mut own2, mut out1, mut out2)
+	p.seeds = [p.seeds[1], p.seeds[0]]
+	p.combinations([], 1000, mut own1, mut own2, mut out1, mut out2)
+	assert out1.len() == 0 && out2.len() == 0
+}
+
+test "a pair with more than 256 combinations has a rival" {
+	for (n, rival) in [(16u64, false), (17, true)] {
+		let x = MappingLists {}
+		let p = mapping_placed(0)
+		for m in 0..2u64 {
+			let places: Vec<(u64, u64)> = []
+			for i in 0..n { places.push((3000 + 20 * i, m)) }
+			x.put(places)
+			p.seeds[m].add(x.seeds[m], 0)
+		}
+		let (own1, own2, out1, out2): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+		p.combinations(x.d, 1000, mut own1, mut own2, mut out1, mut out2)
+		assert (out1.len(), out2.len(), p.rival) == (256, 256, rival)
+	}
+}
+
+/// A genome with two copies of 500 bases, at 300 and at 1300, the second with `changed` bases changed near its start.
+fn mapping_copies(changed: u64) -> MappingWorld {
+	let state: u64 = 77
+	let bases = mapping_bases(mut state, 2500)
+	for i in 0..500u64 { bases[1300 + i] = bases[300 + i] }
+	for i in 0..changed { mapping_change(mut bases, 1310 + 7 * i) }
+	mapping_world(bases)
+}
+
+/// The places of the mates of a fragment of 300 bases at the start of each copy.
+fn mapping_copy_places() -> (Vec<u64>, Vec<u64>) {
+	let (a, b) = (MAPPING_START + 300, MAPPING_START + 1300)
+	([place_from(a, 300, true), place_from(b, 300, true)], [place_from(a, 300, false), place_from(b, 300, false)])
+}
+
+test "a pair is placed at the best of its places, with the errors by which the next one is worse" {
+	let logs = Logs.new()
+	for (changed, quality) in [(1u64, 20u64), (4, 46), (0, 0)] {
+		let w = mapping_copies(changed)
+		let (one, two) = mapping_mates(w, MAPPING_START + 1300, 300, 100)
+		let p = mapping_pair(one, two, true)
+		let (places1, places2) = mapping_copy_places()
+		let compared: Vec<Compared> = []
+		p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, places1, places2, mut compared)
+		assert p.now.by == PlacedBy.Lists
+		assert (p.now.at.sum(), p.now.at.len, p.now.margin) == (0, 300, if changed == 0 { NO_RIVAL } else { changed })
+		assert p.now.at.start == MAPPING_START + if changed == 0 { 300 } else { 1300 }
+		assert (p.compared_from, p.compared_to, compared.len()) == (0, 2, 2)
+		assert p.now.quality == quality
+	}
+}
+
+test "a pair with too many places takes the first that fits" {
+	let w = mapping_copies(2)
+	let (one, two) = mapping_mates(w, MAPPING_START + 1300, 300, 100)
+	let p = mapping_pair(one, two, true)
+	p.rival = true
+	let (places1, places2) = mapping_copy_places()
+	let compared: Vec<Compared> = []
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), places1, places2, mut compared)
+	assert (p.now.at.start, p.now.at.sum()) == (MAPPING_START + 300, 2)
+}
+
+test "a pair that fits nowhere is not placed" {
+	let w = mapping_copies(0)
+	let state: u64 = 5
+	let p = mapping_pair(mapping_bases(mut state, 100), mapping_bases(mut state, 100), true)
+	let (places1, places2) = mapping_copy_places()
+	let compared: Vec<Compared> = []
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), places1, places2, mut compared)
+	assert p.now.by == PlacedBy.Nothing
+	assert compared[0].results == [1, 1] && compared[1].results == [1, 1]
+}
+
+test "places are compared with gaps if a mate has more than three errors without" {
+	let w = mapping_copies(0)
+	let state: u64 = 6
+	let start = MAPPING_START + 300
+	let (_one, two) = mapping_mates(w, start, 300, 100)
+	for forward in [true, false] {
+		let one = mapping_gapped(w, mut state, start, 100, 93, 2, true, 0)
+		let p = mapping_pair(one, two, forward)
+		let (left, right) = (place_from(start, 300, true), place_from(start, 300, false))
+		let compared: Vec<Compared> = []
+		let (place1, place2) = if forward { (left, right) } else { (right, left) }
+		p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), [place1], [place2], mut compared)
+		assert (p.now.at.sum(), p.now.at.start, p.now.at.len) == (2, start, 300)
+		one = mapping_gapped(w, mut state, start, 100, 38, 5, true, 0)
+		p = mapping_pair(one, two, forward)
+		p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), [place1], [place2], mut compared)
+		assert (p.now.at.sum(), p.now.at.start, p.now.at.forward) == (5, start, forward)
+		assert (p.now.at.gaps[0], p.now.at.gaps[1]) == if forward { (5, 0) } else { (0, 5) }
+		assert p.now.by == PlacedBy.Lists && p.now.quality > 0
+	}
+}
+
+test "places that were compared before are not compared again" {
+	let w = mapping_copies(2)
+	let (one, two) = mapping_mates(w, MAPPING_START + 1300, 300, 100)
+	let p = mapping_pair(one, two, true)
+	let (places1, places2) = mapping_copy_places()
+	let logs = Logs.new()
+	let compared: Vec<Compared> = [Compared { places: [1, 1] }]
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [places1[1]], [places2[1]], mut compared)
+	assert (p.compared_from, p.compared_to) == (1, 2)
+	let marked = Placement { start: MAPPING_START + 1300, len: 300, forward: true, errors: [0, 1] }
+	compared[1].results[0] = marked.packed(true, MAPPING_START + 1300)
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, places1, places2, mut compared)
+	assert (p.compared_from, p.compared_to, p.now.at.sum(), p.now.at.start) == (2, 4, 1, MAPPING_START + 1300)
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [places1[1], places1[1]], [places2[0], places2[1]], mut compared)
+	assert (p.compared_from, p.compared_to, p.now.at.sum()) == (4, 6, 1)
+}
+
+test "a mate is found beside the other one" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	let start = MAPPING_START + 800
+	let size = 100 + mapping_random(mut state) % 600
+	let (one, two) = mapping_mates(w, start, size, 80)
+	mapping_change(mut one, 30)
+	mapping_change(mut two, 40)
+	mapping_change(mut two, 60)
+	let window = SearchWindow.new()
+	for forward in [true, false] {
+		for mate in 0..2u64 {
+			let p = mapping_pair(one, two, forward)
+			let own = place_from(start, size, (mate == 0) == forward)
+			let places = [place_from(MAPPING_START + 50, 80, true), own]
+			p.place_beside(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), mate, places, 700, mut window)
+			assert p.now.by == PlacedBy.Partner && !p.rival
+			assert (p.now.at.start, p.now.at.len, p.now.at.forward) == (start, size, forward)
+			assert (p.now.at.errors[0], p.now.at.errors[1]) == if forward { (1, 2) } else { (2, 1) }
+			assert p.now.margin == NO_RIVAL && p.now.quality == 60
+		}
+	}
+}
+
+test "a mate found by a search has a rival if it fits elsewhere in the window with one error more" {
+	let logs = Logs.new()
+	for (changed, rival) in [(0u64, true), (1, true), (2, false)] {
+		let state: u64 = 8
+		let bases = mapping_bases(mut state, 2000)
+		for i in 0..80u64 { bases[900 + i] = bases[720 + i] }
+		for i in 0..changed { mapping_change(mut bases, 910 + 13 * i) }
+		let w = mapping_world(bases)
+		let (one, two) = mapping_mates(w, MAPPING_START + 300, 500, 80)
+		let p = mapping_pair(one, two, true)
+		let window = SearchWindow.new()
+		p.place_beside(w.d, w.ix, MAPPING_RULES, w.lay, logs, 0, [(MAPPING_START + 300) << 1], 900, mut window)
+		assert (p.now.at.len, p.rival) == (500, rival)
+	}
+}
+
+test "a pair is placed beside the best of several anchors, and not at all where nothing is found" {
+	let w = mapping_copies(2)
+	let logs = Logs.new()
+	let (one, two) = mapping_mates(w, MAPPING_START + 1300, 300, 100)
+	let window = SearchWindow.new()
+	let (places, _others) = mapping_copy_places()
+	for turned in [false, true] {
+		let p = mapping_pair(one, two, true)
+		let order = if turned { [places[1], places[0]] } else { [places[0], places[1]] }
+		p.place_beside(w.d, w.ix, MAPPING_RULES, w.lay, logs, 0, order, 600, mut window)
+		assert (p.now.at.start, p.now.at.sum(), p.now.margin) == (MAPPING_START + 1300, 0, 2)
+	}
+	let same = mapping_copies(0)
+	let p = mapping_pair(one, two, true)
+	p.place_beside(same.d, same.ix, MAPPING_RULES, same.lay, logs, 0, places, 600, mut window)
+	assert p.now.by == PlacedBy.Partner && p.now.quality == 0 && p.now.at.start == MAPPING_START + 300
+	let q = mapping_pair(one, Vec.filled<u8>(100, 4), true)
+	q.place_beside(w.d, w.ix, MAPPING_RULES, w.lay, logs, 0, places, 600, mut window)
+	assert q.now.by == PlacedBy.Nothing
+}
+
+test "a pair is compared at one place of each mate with gaps" {
+	let w = mapping_copies(0)
+	let state: u64 = 6
+	let start = MAPPING_START + 300
+	let (_one, two) = mapping_mates(w, start, 300, 100)
+	let one = mapping_gapped(w, mut state, start, 100, 50, 3, true, 0)
+	let (left, right) = (place_from(start, 300, true), place_from(start, 300, false))
+	let p = mapping_pair(one, two, true)
+	assert p.fits(w.d, w.ix, MAPPING_RULES, w.lay, left, right) && p.now.at.sum() == 3
+	let q = mapping_pair(one, two, false)
+	assert q.fits(w.d, w.ix, MAPPING_RULES, w.lay, right, left) && q.now.at.sum() == 3
+	assert !q.fits(w.d, w.ix, MAPPING_RULES, w.lay, left, right)
+}
+
+test "a pair with at most one error is clean" {
+	let p = mapping_placed(0)
+	p.now.at.errors = [1, 0]
+	assert p.is_clean()
+	p.now.at.errors = [1, 1]
+	assert !p.is_clean()
+}
+
+test "the points of a pair come from its errors, its gaps and the seeds of both mates" {
+	let p = mapping_placed(NONE)
+	p.seeds[0].add(mapping_single(5000, 0), 0)
+	p.seeds[0].add(mapping_single(9000, 0), 0)
+	p.seeds[1].add(mapping_single(5299 - SEED_K + 1, 0), 1)
+	p.now.at.errors = [4, 1]
+	p.now.at.gaps = [3, 0]
+	p.now.margin = 2
+	let (one, two) = (Votes { agree: 1, against: 1, unlisted: 0, fewest: 1 }, Votes { agree: 1, against: 0, unlisted: 0, fewest: 1 })
+	assert p.doubt([]) == doubt_points(200, 3, 3, 2, one, two, false)
+	p.now.by = PlacedBy.Partner
+	p.now.at.gaps = [0, 1]
+	assert p.doubt([]) == doubt_points(200, 5, 1, 2, one, two, true)
+	p.now.at.len = 60
+	assert p.doubt([]) == doubt_points(120, 5, 1, 2, one, Votes { agree: 0, against: 1, unlisted: 0, fewest: 1 }, true)
+	let q = mapping_placed(NONE)
+	q.now.at.forward = false
+	q.seeds[1].add(mapping_single(5000, 0), 0)
+	q.seeds[0].add(mapping_single(5299 - SEED_K + 1, 0), 1)
+	assert q.doubt([]) == doubt_points(200, 0, 0, NO_RIVAL, Votes { agree: 1, fewest: 1 }, Votes { agree: 1, fewest: 1 }, false)
+}
+
+test "a pair is ambiguous with a rival, without quality or from 100 points on" {
+	let p = mapping_placed(100)
+	assert p.is_ambiguous([], 0)
+	p.points = 99
+	assert !p.is_ambiguous([], 0) && p.is_ambiguous([], 1)
+	p.rival = true
+	assert p.is_ambiguous([], 0)
+	let q = mapping_placed(0)
+	q.now.quality = 0
+	assert q.is_ambiguous([], 0)
+	let r = mapping_placed(NONE)
+	r.reads[0] = mapping_read(Vec.filled<u8>(40, 1))
+	r.now.at.errors = [1, 0]
+	assert r.doubt([]) == doubt_points(140, 1, 0, NO_RIVAL, Votes {}, Votes {}, false)
+	assert !r.is_ambiguous([], 0) && r.points == r.doubt([])
+}
+
+test "a pair with a rival is hopeless if it has at most an error for each 50 bases" {
+	let p = mapping_placed(0)
+	assert !p.is_hopeless()
+	p.now.quality = 0
+	p.now.at.errors = [2, 2]
+	assert p.is_hopeless()
+	p.now.at.errors = [2, 3]
+	assert !p.is_hopeless()
+	p.now.at.errors = [1, 1]
+	p.now.at.len = 50
+	assert p.is_hopeless()
+	p.now.at.len = 49
+	assert !p.is_hopeless()
+	p.rival = true
+	assert p.is_hopeless()
+	p.now.by = PlacedBy.Partner
+	assert !p.is_hopeless()
+	p.now.at.len = 300
+	assert p.is_hopeless()
+	p.now.quality = 50
+	assert p.is_hopeless()
+	let q = mapping_placed(0)
+	q.now.by = PlacedBy.Nothing
+	q.now.quality = 0
+	assert !q.is_hopeless()
+	q.rival = true
+	assert q.is_hopeless()
+	let r = mapping_placed(0)
+	r.reads[0] = mapping_read(Vec.filled<u8>(40, 1))
+	r.now.quality = 0
+	r.now.at.errors = [1, 1]
+	assert r.is_hopeless()
+	r.now.at.errors = [2, 1]
+	assert !r.is_hopeless()
+}
+
+test "a pair without a place wants more seeds once, if none of its seeds has one place" {
+	let p = mapping_placed(0)
+	p.now.by = PlacedBy.Nothing
+	assert p.wants_seeds([], 1) && !p.wants_seeds([], 2)
+	p.rival = true
+	assert !p.wants_seeds([], 1)
+	for mate in 0..2u64 {
+		let q = mapping_placed(0)
+		q.now.by = PlacedBy.Nothing
+		q.seeds[mate].votes = 1
+		assert !q.wants_seeds([], 1)
+		q.seeds[1 - mate].votes = 1
+		assert !q.wants_seeds([], 1)
+	}
+}
+
+test "a placed pair wants more seeds from 88 points on, and from 112 on only once" {
+	for (points, first, second) in [(87u64, false, false), (88, true, true), (111, true, true), (112, true, false)] {
+		let p = mapping_placed(points)
+		assert (p.wants_seeds([], 1), p.wants_seeds([], 2)) == (first, second)
+		p.now.by = PlacedBy.Seeds
+		assert !p.wants_seeds([], 1)
+	}
+	let p = mapping_placed(NONE)
+	p.now.quality = 0
+	assert !p.wants_seeds([], 1)
+	p.now.at.errors = [4, 4]
+	assert p.wants_seeds([], 1) && p.wants_seeds([], 2)
+}
+
+test "a pair with new places is placed again and remembers where it was" {
+	let p = mapping_placed(90)
+	p.has_news = true
+	p.now.quality = 35
+	p.reopen()
+	assert p.is_open() && p.points == NONE && !p.is_tried && !p.was_tied
+	assert p.last.by == PlacedBy.Lists && p.last.quality == 35
+	p.reopen()
+	assert p.last.by == PlacedBy.Lists
+	for rival in [true, false] {
+		let q = mapping_placed(90)
+		q.has_news = true
+		q.rival = rival
+		if !rival { q.now.quality = 0 }
+		q.reopen()
+		assert q.was_tied && !q.rival
+	}
+}
+
+test "a pair without news keeps its place, or is not tried again" {
+	let p = mapping_placed(90)
+	p.rival = true
+	p.reopen()
+	assert p.now.by == PlacedBy.Lists && p.rival && !p.is_open() && !p.is_tried && p.points == NONE
+	p.now.by = PlacedBy.Nothing
+	assert p.is_open()
+	p.reopen()
+	assert p.is_tried && !p.is_open()
+}
+
+test "a pair that fits no new place gets its old one back" {
+	let p = mapping_placed(90)
+	p.last = Placed { at: Placement { start: 77 }, by: PlacedBy.Partner }
+	p.restore()
+	assert p.now.at.start == 5000
+	p.now.by = PlacedBy.Nothing
+	p.restore()
+	assert p.now.at.start == 77 && p.now.by == PlacedBy.Partner
+	let q = mapping_placed(90)
+	q.now.by = PlacedBy.Nothing
+	q.restore()
+	assert q.now.by == PlacedBy.Nothing && q.now.at.start == 5000
+}
+
+test "the quality of a pair placed by lists is 0 if it is ambiguous, and else 30 to 40" {
+	for (points, own, quality) in [(100u64, 50u64, 0u64), (99, 50, 40), (99, 35, 35), (99, 1, 30), (99, 0, 0)] {
+		let p = mapping_placed(points)
+		p.now.quality = own
+		p.rate([])
+		assert p.now.quality == quality
+	}
+	for by in [PlacedBy.Seeds, PlacedBy.Nothing] {
+		let p = mapping_placed(100)
+		p.now.by = by
+		p.rate([])
+		assert p.now.quality == 50
+	}
+}
+
+test "a pair that was ambiguous with fewer seeds stays so unless it has a better place now" {
+	for (tied, last, quality) in [(true, 2u64, 0u64), (true, 3, 40), (false, 2, 40), (true, 1, 0)] {
+		let p = mapping_placed(0)
+		p.now.at.errors = [1, 1]
+		p.was_tied = tied
+		p.last = Placed { at: Placement { errors: [last, 0] }, by: PlacedBy.Lists }
+		p.rate([])
+		assert p.now.quality == quality
+	}
+}
+
+test "of the results of earlier comparisons those of places that are gone are passed over" {
+	let w = mapping_copies(2)
+	let (one, two) = mapping_mates(w, MAPPING_START + 1300, 300, 100)
+	let p = mapping_pair(one, two, true)
+	let place = (MAPPING_START + 1300) << 1
+	let (near, right) = (place_from(MAPPING_START + 1300, 290, false), place_from(MAPPING_START + 1300, 300, false))
+	let compared: Vec<Compared> = []
+	let logs = Logs.new()
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [2100, place, place], [2301, near, right], mut compared)
+	assert (compared[1].results[0], p.now.at.sum()) == (1, 0)
+	let marked = Placement { start: MAPPING_START + 1300, len: 300, forward: true, errors: [0, 1] }
+	compared[2].results[0] = marked.packed(true, MAPPING_START + 1300)
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, logs, [place], [right], mut compared)
+	assert p.now.at.sum() == 1
+}
+
+test "a pair is as sure as the tallies, lengths and errors of its mates make it" {
+	let state: u64 = 1
+	let logs = Logs.new()
+	let p = mapping_pair(mapping_bases(mut state, 40), mapping_bases(mut state, 100), true)
+	let first = Tally { best: 1, best_count: 1, second: 2, second_count: 1 }
+	let second = Tally { best: 3, best_count: 1, second: 5, second_count: 0 }
+	let both = Tally { best: 4, best_count: 1, second: 4, second_count: 0 }
+	for turned in [false, true] {
+		if turned { p.reads = [p.reads[1], p.reads[0]] }
+		let (x, y) = (AlignedMate { tally: first, len: 40, errors: 1 }, AlignedMate { tally: second, len: 100, errors: 3 })
+		p.settle(
+			PlacedBy.Lists, Placement { errors: if turned { [3, 1] } else { [1, 3] } },
+			PairTally { both, first: if turned { second } else { first }, second: if turned { first } else { second } }, logs,
+		)
+		assert p.now.quality == pair_quality(logs, x, y, both) && p.now.quality == 27
+	}
+}
+
+test "a mate compared at one place counts as nine errors better than elsewhere" {
+	let t = only_place(3)
+	assert (t.best, t.best_count, t.second, t.second_count) == (3, 1, 9, 0)
+}
+
+test "a mate with a gap is found beside the other one" (seed: u64) {
+	let state = seed
+	let w = mapping_world(mapping_bases(mut state, 2000))
+	let start = MAPPING_START + 300
+	let (one, _two) = mapping_mates(w, start, 400, 100)
+	let two = mapping_turned(mapping_gapped(w, mut state, start + 297, 100, 60, 3, true, 0))
+	let p = mapping_pair(one, two, true)
+	let window = SearchWindow.new()
+	p.place_beside(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), 0, [start << 1], 700, mut window)
+	assert p.now.by == PlacedBy.Partner
+	assert (p.now.at.start, p.now.at.len, p.now.at.errors[1], p.now.at.gaps[1]) == (start, 400, 3, 3)
+}
+
+test "bases of one mate behind the fragment count though the other is shorter than it" {
+	let state: u64 = 12
+	let w = mapping_world(mapping_bases(mut state, 2000))
+	let start = MAPPING_START + 300
+	let (one, two) = mapping_mates(w, start, 94, 100)
+	let far = one.view_of()[0..80].to_vec()
+	for i in 0..15u64 { far[10 + 2 * i] = 4 }
+	let .Some(x) = mapping_fit(w, far, two, start, 94, true, false) else { assert false; return }
+	assert (x.errors[0], x.errors[1]) == (3, 3)
+	far = two.view_of()[0..80].to_vec()
+	for i in 0..15u64 { far[10 + 2 * i] = 4 }
+	let .Some(y) = mapping_fit(w, one, far, start, 94, true, false) else { assert false; return }
+	assert (y.errors[0], y.errors[1]) == (3, 3)
+}
+
+test "mates as long as their fragment may have errors and a gap though they disagree" {
+	let state: u64 = 12
+	let w = mapping_world(mapping_bases(mut state, 2000))
+	let start = MAPPING_START + 300
+	let one = mapping_gapped(w, mut state, start, 100, 38, 4, true, 0)
+	let (_one, two) = mapping_mates(w, start, 100, 100)
+	for i in 0..15u64 { one[2 + 2 * i] = 4 }
+	let .Some(x) = mapping_fit(w, one, two, start, 100, true, true) else { assert false; return }
+	assert (x.errors[0], x.errors[1], x.gaps[0]) == (7, 0, 4)
+	assert (x.start, x.len) == (start, 100)
+}
+
+test "no gap is looked for in a mate with three errors" {
+	let state: u64 = 1
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	let at = MAPPING_START + 100
+	while mapping_mismatches(w, w.piece(at, 3), at + 1, 0, 3) < 3 { at += 1 }
+	let left = mapping_gapped(w, mut state, at, 100, 3, 1, true, 0)
+	let (_one, two) = mapping_mates(w, at + 1, 300, 100)
+	let .Some(x) = mapping_fit(w, left, two, at + 1, 300, true, true) else { assert false; return }
+	assert (x.errors[0], x.start, x.len) == (3, at + 1, 300)
+	let end = at + 400
+	while mapping_mismatches(w, w.piece(end - 3, 3), end - 4, 0, 3) < 3 { end += 1 }
+	let right = mapping_turned(mapping_gapped(w, mut state, end - 101, 100, 97, 1, true, 0))
+	let (one, _two) = mapping_mates(w, end - 301, 300, 100)
+	let .Some(y) = mapping_fit(w, one, right, end - 301, 300, true, true) else { assert false; return }
+	assert (y.errors[1], y.start, y.len) == (3, end - 301, 300)
+}
+
+test "places as far apart as the longest fragment are combined, and none further" {
+	for (far, n) in [(1000u64, 1u64), (1001, 0)] {
+		for turned in [false, true] {
+			let p = mapping_placed(0)
+			let (u, v) = (mapping_single(5000, 0), mapping_single(5000 + far - SEED_K + 1, 1))
+			p.seeds[0].add(if turned { v } else { u }, 0)
+			p.seeds[1].add(if turned { u } else { v }, 0)
+			let (own1, own2, out1, out2): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+			p.combinations([], 1000, mut own1, mut own2, mut out1, mut out2)
+			assert (out1.len(), out2.len()) == (n, n)
+		}
+	}
+}
+
+test "two places with one error each do not hide a third one without" {
+	let state: u64 = 77
+	let bases = mapping_bases(mut state, 2500)
+	for copy in 0..2u64 {
+		for i in 0..400u64 { bases[300 + 500 * copy + i] = bases[1300 + i] }
+		mapping_change(mut bases, 340 + 500 * copy)
+	}
+	let w = mapping_world(bases)
+	let (places1, places2): (Vec<u64>, Vec<u64>) = ([], [])
+	for copy in 0..3u64 {
+		places1.push(place_from(MAPPING_START + 300 + 500 * copy, 300, true))
+		places2.push(place_from(MAPPING_START + 300 + 500 * copy, 300, false))
+	}
+	let (one, two) = mapping_mates(w, MAPPING_START + 1300, 300, 100)
+	let p = mapping_pair(one, two, true)
+	let compared: Vec<Compared> = []
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), places1, places2, mut compared)
+	assert (p.now.at.start, p.now.at.sum(), p.now.margin) == (MAPPING_START + 1300, 0, 1)
+}
+
+test "both mates may have the most errors when one is searched for" {
+	let state: u64 = 5
+	let w = mapping_world(mapping_bases(mut state, 2000))
+	let start = MAPPING_START + 300
+	let (one, two) = mapping_mates(w, start, 400, 100)
+	for i in [10u64, 13, 16, 19, 22, 25, 28, 40] {
+		mapping_change(mut one, i)
+		mapping_change(mut two, i)
+	}
+	let p = mapping_pair(one, two, true)
+	let window = SearchWindow.new()
+	p.place_beside(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), 0, [start << 1], 700, mut window)
+	assert p.now.by == PlacedBy.Partner
+	assert (p.now.at.start, p.now.at.len, p.now.at.errors[0], p.now.at.errors[1]) == (start, 400, 8, 8)
+}
+
+test "three errors at the inner end of a mate are no gap either" {
+	let state: u64 = 1
+	let w = mapping_world(mapping_bases(mut state, 3000))
+	let at = MAPPING_START + 400
+	while mapping_mismatches(w, w.piece(at + 98, 3), at + 97, 0, 3) < 3 { at += 1 }
+	let left = mapping_gapped(w, mut state, at, 100, 97, 1, true, 0)
+	let (_one, two) = mapping_mates(w, at, 300, 100)
+	let .Some(x) = mapping_fit(w, left, two, at, 300, true, true) else { assert false; return }
+	assert (x.errors[0], x.gaps[0], x.len) == (3, 0, 300)
+	while mapping_mismatches(w, w.piece(at, 3), at + 1, 0, 3) < 3 { at += 1 }
+	let right = mapping_turned(mapping_gapped(w, mut state, at, 100, 3, 1, true, 0))
+	let (one, _two) = mapping_mates(w, at - 199, 300, 100)
+	let .Some(y) = mapping_fit(w, one, right, at - 199, 300, true, true) else { assert false; return }
+	assert (y.errors[1], y.gaps[1], y.len) == (3, 0, 300)
+}
+
+test "a pair with more than three errors is compared twice at its place, which is one place" {
+	let w = mapping_copies(0)
+	let start = MAPPING_START + 900
+	let (one, two) = mapping_mates(w, start, 300, 100)
+	for i in 0..5u64 { mapping_change(mut one, 10 + 18 * i) }
+	let p = mapping_pair(one, two, true)
+	let compared: Vec<Compared> = []
+	let (places1, places2): (Vec<u64>, Vec<u64>) = ([place_from(start, 300, true)], [place_from(start, 300, false)])
+	p.place_at_best(w.d, w.ix, MAPPING_RULES, w.lay, Logs.new(), places1, places2, mut compared)
+	assert p.now.by == PlacedBy.Lists && p.now.at.errors[0] == 5 && p.now.quality > 0
+}
+
+/// The fragment `[MAPPING_START + 300, + 300)` after its ends are settled. The left mate has a gap of one base, which it lacks if
+/// `skips` and else has too many, behind its first `cut` bases, and was placed without it.
+fn mapping_settled_ends(forward: bool, cut: u64, skips: bool, size: u64) -> (u64, u64) {
+	let state: u64 = 5
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let start = MAPPING_START + 300
+	let (one, two) = mapping_mates(w, start, size, 100)
+	one = mapping_gapped(w, mut state, start, 100, cut, 1, skips, 0)
+	let p = mapping_pair(one, two, forward)
+	let found = if skips { start + 1 } else { start - 1 }
+	p.now = Placed { at: Placement { start: found, len: start + size - found, forward, errors: [5, 5] }, by: PlacedBy.Lists }
+	p.settle_ends(w.d, w.ix, w.lay)
+	(p.now.at.start, p.now.at.len)
+}
+
+test "a gap near an end of the fragment moves the end" {
+	let start = MAPPING_START + 300
+	for forward in [true, false] {
+		for cut in [8u64, 9, 10] {
+			for skips in [true, false] { assert mapping_settled_ends(forward, cut, skips, 300) == (start, 300) }
+		}
+	}
+	assert mapping_settled_ends(true, 8, true, 80) == (start + 1, 79)
+}
+
+test "an end moves only for mismatches near it and only within its sequence" {
+	let state: u64 = 5
+	let w = mapping_world(mapping_bases(mut state, 1000))
+	let start = MAPPING_START + 300
+	let clean = w.piece(start, 100)
+	assert moved_by_end_gap(w.d, w.ix, mapping_read(clean), start, true) == start
+	for at in [0u64, 3, 11] {
+		let codes = clean.clone()
+		mapping_change(mut codes, at)
+		mapping_change(mut codes, 40)
+		assert moved_by_end_gap(w.d, w.ix, mapping_read(codes), start, true) == start
+	}
+	let codes = mapping_gapped(w, mut state, start, 100, 8, 1, true, 0)
+	assert moved_by_end_gap(w.d, w.ix, mapping_read(codes), start + 1, true) == start
+	assert moved_by_end_gap(w.d, w.ix, mapping_read(codes[0..END_WINDOW]), start + 1, true) == start
+	assert moved_by_end_gap(w.d, w.ix, mapping_read(codes[0..END_WINDOW - 1]), start + 1, true) == start + 1
+	let right = w.piece(start, 92)
+	right.push_bytes(w.piece(start + 93, 8))
+	assert moved_by_end_gap(w.d, w.ix, mapping_read(right), start, false) == start + 1
+	let p = mapping_pair(codes, mapping_turned(w.piece(start + 200, 100)), true)
+	p.now = Placed { at: Placement { start: start + 1, len: 299, forward: true, errors: [5, 0] }, by: PlacedBy.Lists }
+	w.lay.starts[0] = start + 1
+	p.settle_ends(w.d, w.ix, w.lay)
+	assert p.now.at.start == start + 1 && p.now.at.len == 299
+	w.lay.starts[0] = start
+	for (errors, gaps, quality) in [([1u64, 0u64], [0u64, 0u64], 50u64), ([5, 0], [2, 0], 50), ([5, 0], [0, 0], 0)] {
+		p.now = Placed { at: Placement { start: start + 1, len: 299, forward: true, errors, gaps }, by: PlacedBy.Lists, quality }
+		p.settle_ends(w.d, w.ix, w.lay)
+		assert p.now.at.start == start + 1
+	}
+}

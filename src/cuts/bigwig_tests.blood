@@ -1,0 +1,279 @@
+/// Tests of bigWig files: what is written is read back by the rules of the format.
+namespace bloodmap
+
+/// The values of all bases from `from` on that the sections of `w` hold, after a check that each says what it covers, and that a run
+/// ends only where the value changes or a section is full.
+fn bigwig_values(w: EncodedRuns, seq: u64, from: u64) -> Vec<u64> {
+	let (out, at, last): (Vec<u64>, u64, u64) = ([], 0, NONE)
+	for x in w.sections {
+		let d = std.compress.deflate.inflate_zlib(w.bytes[at..at + x.size], std.compress.deflate.Options.default()) ?? []
+		at += x.size
+		let n = (d.len() - 24) / 12
+		assert n > 0 && n <= 1024 && d.len() == 24 + 12 * n && x.seq == seq && x.start == from + out.len()
+		assert figwig_numbers(d, 0, [4, 4, 4, 4, 4, 1, 1, 2]) == [seq, x.start, x.end, 0, 0, 1, 0, n]
+		for i in 0..n {
+			let (a, b) = (figwig_number(d, 24 + 12 * i, 4), figwig_number(d, 28 + 12 * i, 4))
+			assert a == from + out.len() && b > a
+			let v = f32.from_bits(figwig_number(d, 32 + 12 * i, 4).to_u32()).to_u64()
+			assert v != last
+			last = v
+			for _k in a..b { out.push(v) }
+		}
+		assert x.end == from + out.len()
+	}
+	assert at == w.bytes.len()
+	out
+}
+
+test "runs read back as the number of cuts at every base, with 0 where there is none" (seed: u64) {
+	let r = seed
+	let begin: u64 = 70000
+	let (from, to) = (begin + 2048, begin + 2048 + [1u64, 1024, 3000, 9000][seed % 4])
+	let m = CutCollector.new()
+	m.windows = signal_sorted(mut r, [0u64, 3000, 5, 20000][seed / 2], from - 50, to - from + 100)
+	m.windows.append_copy([to - 1, to - 1, to, to + 9])
+	m.windows.sort_u64()
+	let want = Vec.filled<u64>(to - from, 0)
+	for x in m.windows { if x >= from && x < to { want[x - from] += 1 } }
+	let w = EncodedRuns {}
+	m.chunk = [1, 2, 3]
+	m.put_all_runs(GenomeSpan { from, to, base: from, first_tile: 0 }, 3, begin, mut w)
+	assert bigwig_values(w, 3, 2048) == want
+	assert w.bins.len() == (to - from + 1023) / 1024
+	for i in 0..w.bins.len() {
+		let (low, high, sum, squares) = (NONE, 0u64, 0u64, 0u64)
+		for v in want[1024 * i..std.num.min(1024 * (i + 1), want.len())] {
+			low = std.num.min(low, v)
+			high = std.num.max(high, v)
+			sum += v
+			squares += v * v
+		}
+		let b = w.bins[i]
+		assert b.low.to_u64() == low && b.high.to_u64() == high && b.sum == sum && b.squares == squares
+	}
+}
+
+test "a section holds 1024 runs, and there is no empty one behind a full one" {
+	for (n, sections) in [(1024u64, 1u64), (1025, 2), (2048, 2)] {
+		let (m, w) = (CutCollector.new(), EncodedRuns {})
+		for i in 0..(n + 1) / 2 { m.windows.push(2 * i) }
+		m.put_all_runs(GenomeSpan { from: 0, to: n, base: 0, first_tile: 0 }, 0, 0, mut w)
+		assert w.sections.len() == sections && w.sections[0].end == 1024 && bigwig_values(w, 0, 0).len() == n
+	}
+}
+
+test "a tree has as many levels as its items need" {
+	assert tree_levels(1, 256) == [1] && tree_levels(256, 256) == [1] && tree_levels(257, 256) == [2, 1]
+	assert tree_levels(65536, 256) == [256, 1] && tree_levels(65537, 256) == [257, 2, 1] && tree_levels(1, 1) == [1]
+}
+
+/// Reads the node at `at` of a tree of names, and what is below it, into `out` as (name, number, length). `first` is the name above it.
+fn bigwig_names(d: [u8], at: u64, key: u64, first: str, mut out: Vec<(str, u64, u64)>) {
+	let head = figwig_numbers(d, at, [1, 1, 2])
+	assert head[1] == 0 && head[2] > 0
+	for i in 0..head[2] {
+		let item = at + 4 + (key + 8) * i
+		let end = item + key
+		while end > item && d[end - 1] == 0 { end -= 1 }
+		let name = std.text.from_utf8_lossy(d[item..end])
+		assert i > 0 || first == "" || first == name
+		if head[0] == 1 {
+			out.push((name, figwig_number(d, item + key, 4), figwig_number(d, item + key + 4, 4)))
+		} else { bigwig_names(d, figwig_number(d, item + key, 8), key, name, mut out) }
+	}
+}
+
+test "the tree of names has each sequence once, in the order of the names" {
+	for n in [1u64, 2, 256, 257, 700, 65537] {
+		let (names, lens): (Vec<str>, Vec<u64>) = ([], [])
+		for i in 0..n { names.push("${n - i}"); lens.push(i % 9 + 1) }
+		let lay = signal_layout(names, lens)
+		let d = Vec.filled<u8>(NAMES_AT, 9)
+		d.push_bytes(names_tree(lay))
+		let head = figwig_numbers(d, NAMES_AT, [4, 4, 4, 4, 8, 8])
+		assert head == [2026540177, std.num.min(n, 256), "$n".len(), 8, n, 0]
+		if n == 257 { assert d.len() == NAMES_AT + 32 + 3 * (4 + 256 * (3 + 8)) && d[d.len() - 1] == 0 }
+		let got: Vec<(str, u64, u64)> = []
+		bigwig_names(d, NAMES_AT + 32, head[2], "", mut got)
+		assert got.len() == n
+		for i in 0..n {
+			let (name, seq, len) = got[i]
+			assert name == names[seq] && len == lens[seq]
+			if i > 0 { assert got[i - 1].0 < name }
+		}
+	}
+}
+
+/// Reads the node at `at` of an index, which covers `extent`, and what is below it, into `out` as (extent, place, size).
+fn bigwig_leaves(d: [u8], at: u64, extent: [u64], mut out: Vec<(Vec<u64>, u64, u64)>) {
+	let head = figwig_numbers(d, at, [1, 1, 2])
+	let (n, first, last): (u64, Vec<u64>, Vec<u64>) = (head[2], [], [])
+	assert head[1] == 0 && n > 0 && n <= 256
+	for i in 0..n {
+		let item = at + 4 + i * (if head[0] == 1 { 32 } else { 24 })
+		let own = figwig_numbers(d, item, [4, 4, 4, 4])
+		if i == 0 { first = own.clone() }
+		last = own.clone()
+		let place = figwig_number(d, item + 16, 8)
+		if head[0] == 1 { out.push((move own, place, figwig_number(d, item + 24, 8))) } else { bigwig_leaves(d, place, own, mut out) }
+	}
+	assert extent == [first[0], first[1], last[2], last[3]]
+}
+
+/// The sections of the index at byte `at` of `d`, as `bigwig_leaves` has them.
+fn bigwig_index(d: [u8], at: u64, per_section: u64) -> Vec<(Vec<u64>, u64, u64)> {
+	let head = figwig_numbers(d, at, [4, 4, 8, 4, 4, 4, 4, 8, 4, 4])
+	assert head[0] == 610839776 && head[1] == 256 && head[7] == at && head[8] == per_section && head[9] == 0
+	let out: Vec<(Vec<u64>, u64, u64)> = []
+	bigwig_leaves(d, at + 48, head[3..7], mut out)
+	assert out.len() == head[2]
+	out
+}
+
+test "the index finds each section, whatever their number" {
+	for n in [1u64, 256, 257, 700, 65537] {
+		let sections: Vec<Section> = []
+		for i in 0..n { sections.push(Section { seq: i / 300, start: i % 300 * 10, end: i % 300 * 10 + 7, size: i % 5 + 1 }) }
+		let d = Vec.filled<u8>(1000, 9)
+		d.push_bytes(section_index(sections, 400, 1000, 6))
+		let (got, place) = (bigwig_index(d, 1000, 6), 400u64)
+		assert got.len() == n
+		for i in 0..n {
+			let x = sections[i]
+			assert got[i].0 == [x.seq, x.start, x.seq, x.end] && got[i].1 == place && got[i].2 == x.size
+			place += x.size
+		}
+	}
+}
+
+test "four bins make one of the next summary, fewer at the end of a sequence" {
+	let bins: Vec<Bin> = []
+	for i in 0..7u64 { bins.push(Bin { low: 10 - i.to_u32(), high: i.to_u32(), sum: 1u64 << i.to_u32(), squares: 1 }) }
+	let x = join_bins(signal_layout(["a", "b", "c"], [5000, 1024, 5]), bins, 4096)
+	assert x.len() == 4
+	assert x[0].low == 7 && x[0].high == 3 && x[0].sum == 15 && x[0].squares == 4
+	assert x[1].sum == 16 && x[2].sum == 32 && x[3].sum == 64 && x[3].low == 4 && x[3].high == 6
+}
+
+test "a genome has a longer sequence if any is longer" {
+	let lay = signal_layout(["a", "b"], [5, 9])
+	assert lay.has_longer(8) && !lay.has_longer(9)
+}
+
+/// The bytes of a bigWig file at `path` with a cut at each of `cuts`, counted from the first base of their sequence.
+fn bigwig_write(path: str, lay: Layout, cuts: [Vec<u64>]) -> Vec<u8>
+	needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError, std.sys.IoError }
+{
+	let outs = Outputs.new()
+	let f = BigWig.open(mut outs, path, lay)?
+	let workers: Vec<Worker> = [Worker.new(), Worker.new()]
+	for seq in 0..lay.lens.len() {
+		let begin = lay.starts[seq] + ORIGIN
+		workers[0].cuts.windows.clear()
+		for x in cuts[seq] { workers[0].cuts.windows.push(begin + x) }
+		let w = EncodedRuns {}
+		workers[0].cuts.put_all_runs(GenomeSpan { from: begin, to: begin + lay.lens[seq], base: begin, first_tile: 0 }, seq, begin, mut w)
+		f.append(w.bytes)
+		f.sections.append_copy(w.sections)
+		f.bins.append_copy(w.bins)
+	}
+	f.finish(mut workers, lay)?
+	outs.publish()?
+	std.sys.Fs.read(path)?
+}
+
+/// What a summary should say of the values `x`: how many, the least, the greatest, the sum and the sum of squares, as 32-bit numbers.
+fn bigwig_summary(x: [u64]) -> Vec<u64> {
+	let (low, high, sum, squares) = (x[0], 0u64, 0u64, 0u64)
+	for v in x { low = std.num.min(low, v); high = std.num.max(high, v); sum += v; squares += v * v }
+	let out: Vec<u64> = [x.len()]
+	for v in [low, high, sum, squares] { out.push(v.to_f32().to_bits().to_u64()) }
+	out
+}
+
+/// Checks a whole file: header, figures of the genome, and summaries of each size against the values of all bases.
+fn bigwig_check(lens: [u64], summaries: u64) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+	let r: u64 = 5
+	let (names, cuts, values): (Vec<str>, Vec<Vec<u64>>, Vec<Vec<u64>>) = ([], [], [])
+	for i in 0..lens.len() {
+		names.push("s$i")
+		cuts.push(signal_sorted(mut r, 300, 0, lens[i]))
+		let row = Vec.filled<u64>(lens[i], 0)
+		for x in cuts[i] { row[x] += 1 }
+		values.push(move row)
+	}
+	let dir = std.r#test.TempDir.with_prefix("bigwig")?
+	let d = bigwig_write(dir.join("x.bw") ?? "", signal_layout(names, lens), cuts) ?? []
+	dir.close()?
+	let head = figwig_numbers(d, 0, [4, 2, 2, 8, 8, 8, 2, 2, 8, 8, 4, 8])
+	assert head[0] == 2291137574 && head[1] == 4 && head[2] == summaries && head[6] == 0 && head[7] == 0 && head[8] == 0 && head[11] == 0
+	assert head[10] == 32768 && figwig_number(d, d.len() - 4, 4) == 2291137574
+	let got: Vec<(str, u64, u64)> = []
+	bigwig_names(d, head[3] + 32, figwig_number(d, head[3] + 8, 4), "", mut got)
+	assert got.len() == lens.len()
+	let sections = bigwig_index(d, head[5], 1)
+	assert figwig_number(d, head[4], 8) == sections.len() && sections[0].1 == head[4] + 8
+	let found = Vec.filled<EncodedRuns>(lens.len(), EncodedRuns {})
+	for (extent, place, size) in sections {
+		let w = found[extent[0]].clone()
+		w.sections.push(Section { seq: extent[0], start: extent[1], end: extent[3], size })
+		w.bytes.push_bytes(d[place..place + size])
+		found[extent[0]] = move w
+	}
+	for i in 0..lens.len() { assert bigwig_values(found[i], i, 0) == values[i] }
+	let (all, total) = (Vec.new<u64>(), figwig_numbers(d, head[9], [8, 8, 8, 8, 8]))
+	for row in values { all.append_copy(row) }
+	let (low, high, sum, squares) = (NONE, 0u64, 0u64, 0u64)
+	for v in all { low = std.num.min(low, v); high = std.num.max(high, v); sum += v; squares += v * v }
+	let want: Vec<u64> = [all.len()]
+	for v in [low, high, sum, squares] { want.push(v.to_f64().to_bits()) }
+	assert total == want
+	let bases: u64 = 1024
+	for i in 0..summaries {
+		let entry = figwig_numbers(d, 64 + 24 * i, [4, 4, 8, 8])
+		assert entry[0] == bases && entry[1] == 0
+		let blocks = bigwig_index(d, entry[3], 1024)
+		let (block, at, records) = (0u64, 0u64, Vec.new<u8>())
+		for (extent, place, size) in blocks {
+			let raw = std.compress.deflate.inflate_zlib(d[place..place + size], std.compress.deflate.Options.default()) ?? []
+			assert raw.len() <= 32768 && figwig_numbers(raw, 0, [4, 4]) == extent[0..2]
+			assert figwig_numbers(raw, raw.len() - 32, [4, 4, 4])[2] == extent[3]
+			records.push_bytes(raw)
+		}
+		assert blocks[0].1 == entry[2] + 4
+		for seq in 0..lens.len() {
+			let from: u64 = 0
+			while from < lens[seq] {
+				let to = std.num.min(from + bases, lens[seq])
+				assert figwig_numbers(records, at, [4, 4, 4]) == [seq, from, to]
+				assert figwig_numbers(records, at + 12, [4, 4, 4, 4, 4]) == bigwig_summary(values[seq][from..to])
+				at += 32
+				block += 1
+				from = to
+			}
+		}
+		assert at == records.len() && figwig_number(d, entry[2], 4) == block
+		bases *= 4
+	}
+	for i in 64 + 24 * summaries..232 { assert d[i] == 0 }
+}
+
+test "a write that fails is remembered" {
+	provide { std.os.Libc } {
+		let f = BigWig.none()
+		f.append([1])
+		assert !f.good
+	}
+}
+
+test "a whole file has the header, the summaries and the figures that its values give" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		bigwig_check([1024], 1)?
+		bigwig_check([500, 5000, 1025], 3)?
+		bigwig_check([4096, 3], 2)?
+	}
+}
+
+test "a summary has blocks of 1024 bins, and there are at most seven summaries" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { bigwig_check([1048577, 4194305], 7)? }
+}

@@ -1,0 +1,461 @@
+/// The web page of --report: the main figures of --qc as tables, and plots, all in one file.
+namespace bloodmap
+
+/// An axis of a plot, linear or with a logarithmic scale.
+struct Axis { from: f64, to: f64, log: bool = false, label: str }
+
+/// How far along the axis `x` lies, from 0 to 1.
+fn Axis.share(a: Axis, x: f64) -> f64 {
+	let y = if a.log { std.f64.log10(std.num.max(x, a.from) / a.from) / std.f64.log10(a.to / a.from) }
+		else { (x - a.from) / (a.to - a.from) }
+	std.num.min(std.num.max(y, 0.0), 1.0)
+}
+
+/// Where the axis has numbers: at powers of ten, or at four to nine multiples of 1, 2 or 5 times one.
+fn Axis.ticks(a: Axis) -> Vec<f64> {
+	let out: Vec<f64> = []
+	if a.log {
+		let x = a.from
+		while x <= a.to * 1.001 { out.push(x); x = x * 10.0 }
+		return out
+	}
+	let step = 0.0001
+	let k: u64 = 0
+	while (a.to - a.from) / step > 9.0 {
+		step = step * (if k % 3 == 1 { 2.5 } else { 2.0 })
+		k += 1
+	}
+	let i: u64 = 0
+	while a.from + i.to_f64() * step <= a.to + step * 0.001 { out.push(a.from + i.to_f64() * step); i += 1 }
+	out
+}
+
+/// A number with a sign and without needless zeros, and with commas between thousands.
+fn short_number(x: f64) -> str {
+	if x < 0.0 { return "-${short_number(0.0 - x)}" }
+	let parts = (x * 10000.0 + 0.5).to_u64()
+	if parts % 10000 == 0 { return thousands(parts / 10000) }
+	let text = decimal(x, 4)
+	let n = text.len()
+	while std.bytes.of_str(text)[n - 1] == '0' { n -= 1 }
+	text[0..n].clone()
+}
+
+fn thousands(x: u64) -> str {
+	let digits = "$x"
+	let out = ""
+	for i in 0..digits.len() {
+		if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+		out.push(digits[i..i + 1])
+	}
+	out
+}
+
+/// A text with the signs that HTML gives a meaning written out.
+fn html_text(x: str) -> str { x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// The size of a plot and where its axes meet.
+const PLOT_WIDE: f64 = 480.0
+const PLOT_HIGH: f64 = 300.0
+const PLOT_LEFT: f64 = 64.0
+const PLOT_BOTTOM: f64 = 252.0
+const PLOT_RIGHT: f64 = 452.0
+const PLOT_TOP: f64 = 12.0
+
+/// A plot that is being drawn.
+struct Plot { x: Axis, y: Axis, body: str = "" }
+
+fn Plot.left(p: Plot, x: f64) -> str { decimal(PLOT_LEFT + p.x.share(x) * (PLOT_RIGHT - PLOT_LEFT), 1) }
+fn Plot.top(p: Plot, y: f64) -> str { decimal(PLOT_BOTTOM - p.y.share(y) * (PLOT_BOTTOM - PLOT_TOP), 1) }
+
+/// Draws a line through points, in the style of `class`.
+fn Plot.line(mut p: Plot, points: [(f64, f64)], class: str) {
+	if points.len() == 0 { return }
+	let text = ""
+	for (x, y) in points { text.push("${p.left(x)},${p.top(y)} ") }
+	p.body.push("<polyline class=\"$class\" points=\"$text\"/>\n")
+}
+
+/// The plot below its title and above a caption. `tracked` ones show the values of the line under the pointer.
+fn Plot.finish(p: Plot, title: str, caption: str, tracked: bool) -> str {
+	let (left, bottom) = (decimal(PLOT_LEFT, 1), decimal(PLOT_BOTTOM, 1))
+	let axes = ""
+	for v in p.y.ticks() {
+		let at = p.top(v)
+		axes.push("<line class=\"grid\" x1=\"$left\" x2=\"${decimal(PLOT_RIGHT, 1)}\" y1=\"$at\" y2=\"$at\"/>")
+		axes.push("<text class=\"end\" x=\"${decimal(PLOT_LEFT - 8.0, 1)}\" y=\"$at\" dy=\"4\">${short_number(v)}</text>\n")
+	}
+	for v in p.x.ticks() {
+		let at = p.left(v)
+		axes.push("<line class=\"axis\" x1=\"$at\" x2=\"$at\" y1=\"$bottom\" y2=\"${decimal(PLOT_BOTTOM + 4.0, 1)}\"/>")
+		axes.push("<text class=\"mid\" x=\"$at\" y=\"${decimal(PLOT_BOTTOM + 18.0, 1)}\">${short_number(v)}</text>\n")
+	}
+	let hover = if !tracked { "" } else {
+		let (x, y) = (p.x.clone(), p.y.clone())
+		let ends = "${short_number(x.from)}|${short_number(x.to)}|${x.log}|${short_number(y.from)}|${short_number(y.to)}|${y.log}"
+		" data-axes=\"$ends\" tabindex=\"0\""
+	}
+	let middle = decimal((PLOT_TOP + PLOT_BOTTOM) / 2.0, 1)
+	"<figure><h2>$title</h2>
+<svg viewBox=\"0 0 ${decimal(PLOT_WIDE, 1)} ${decimal(PLOT_HIGH, 1)}\" role=\"img\" aria-label=\"$title\"$hover>
+$axes<line class=\"axis\" x1=\"$left\" x2=\"${decimal(PLOT_RIGHT, 1)}\" y1=\"$bottom\" y2=\"$bottom\"/>
+${p.body}<text class=\"mid\" x=\"${decimal((PLOT_LEFT + PLOT_RIGHT) / 2.0, 1)}\" y=\"${decimal(PLOT_HIGH - 8.0, 1)}\">${p.x.label}</text>
+<text class=\"mid\" transform=\"translate(14,$middle) rotate(-90)\">${p.y.label}</text>
+</svg><figcaption>$caption</figcaption></figure>
+"
+}
+
+/// Longest fragment in the plot of lengths.
+const LONGEST_SHOWN: u64 = 1000
+
+/// The share of fragments of each length.
+fn draw_lengths(t: QualityCounts, single: bool) -> str {
+	let all: u64 = 0
+	let points: Vec<(f64, f64)> = []
+	for x in t.lens { all += x }
+	let (last, top) = (0u64, 0u64)
+	for i in 0..std.num.min(LONGEST_SHOWN + 1, t.lens.len()) { if t.lens[i] > 0 { last = i; top = std.num.max(top, t.lens[i]) } }
+	if last == 0 { return "" }
+	for i in 1..last + 1 { points.push((i.to_f64(), 100.0 * t.lens[i].to_f64() / all.to_f64())) }
+	let what = if single { "reads" } else { "fragments" }
+	let p = Plot {
+		x: Axis { from: 0.0, to: std.num.max(last, 100).to_f64(), label: "Length of ${if single { "read" } else { "fragment" }} (bases)" },
+		y: Axis { from: 0.0, to: 105.0 * top.to_f64() / all.to_f64(), label: "Share of $what (%)" },
+	}
+	p.line(points, "series")
+	let caption = if single { "Lengths of the reads as they were mapped." } else {
+		one_line("Fragments shorter than about 150 bases come from open DNA; a second rise near 200 is from fragments that hold one
+			nucleosome, and further ones from more. Those longer than ${thousands(LONGEST_SHOWN)} bases are not drawn.")
+	}
+	p.finish(if single { "Read lengths" } else { "Fragment lengths" }, caption, true)
+}
+
+/// Cuts around start sites, over those in the flanks.
+fn draw_start_sites(around: [u64]) -> str {
+	let middle = around.len() / 2
+	let sums: Vec<f64> = []
+	for b in 0..PROFILE_BINS {
+		let n: u64 = 0
+		for i in 0..PROFILE_BIN { n += around[middle - TSS_REACH + b * PROFILE_BIN + i] }
+		sums.push(n.to_f64())
+	}
+	let flanks = 0.0
+	for b in 0..PROFILE_FLANK { flanks = flanks + sums[b] + sums[PROFILE_BINS - 1 - b] }
+	if flanks <= 0.0 { return "" }
+	let points: Vec<(f64, f64)> = []
+	let top = 1.0
+	for b in 0..PROFILE_BINS {
+		let y = sums[b] * (2 * PROFILE_FLANK).to_f64() / flanks
+		points.push(((b * PROFILE_BIN + PROFILE_BIN / 2).to_f64() - TSS_REACH.to_f64(), y))
+		top = std.num.max(top, y)
+	}
+	let reach = TSS_REACH.to_f64()
+	let p = Plot {
+		x: Axis { from: 0.0 - reach, to: reach, label: "Distance from start site (bases)" },
+		y: Axis { from: 0.0, to: top * 1.05, label: "Cuts over background" },
+	}
+	p.line(points, "series")
+	p.finish("Transcription start sites", one_line("Cuts in bins of $PROFILE_BIN bases around all start sites, in the direction
+		of the genes. The background is the mean of the outermost ${PROFILE_FLANK * PROFILE_BIN} bases on both sides."), true)
+}
+
+/// Ranks at which the curve of barcodes is drawn, per power of ten.
+const RANKS_PER_TEN: f64 = 60.0
+
+/// The next power of ten.
+fn ten_above(x: u64) -> f64 {
+	let out = 10.0
+	while out < x.to_f64() { out = out * 10.0 }
+	out
+}
+
+/// Fragments per barcode, the largest first; the part of the curve where most barcodes are cells has a color.
+fn draw_ranks(fragments: [u64], called: [bool]) -> str {
+	let order: Vec<(u64, u64)> = []
+	for i in 0..fragments.len() { order.push((NONE - fragments[i], if called[i] { 0 } else { 1 })) }
+	order.sort()
+	let n = order.len()
+	if n < 2 { return "" }
+	let p = Plot {
+		x: Axis { from: 1.0, to: ten_above(n), log: true, label: "Rank of barcode" },
+		y: Axis { from: LEAST_CELL.to_f64(), to: ten_above(NONE - order[0].0), log: true, label: "Fragments" },
+	}
+	let part: Vec<(f64, f64)> = []
+	let (at, k, colored) = (0u64, 0u64, false)
+	while at < n {
+		let next = std.num.max(at + 1, std.f64.exp((k + 1).to_f64() * std.f64.ln(10.0) / RANKS_PER_TEN).to_u64())
+		let to = std.num.min(next, n)
+		let cells: u64 = 0
+		for i in at..to { if order[i].1 == 0 { cells += 1 } }
+		let here = 2 * cells >= to - at
+		let point = ((at + 1).to_f64(), (NONE - order[at].0).to_f64())
+		if here != colored && part.len() > 0 {
+			part.push(point)
+			p.line(part, if colored { "series" } else { "series other" })
+			part.clear()
+		}
+		colored = here
+		part.push(point)
+		at = to
+		k += 1
+	}
+	part.push((n.to_f64(), (NONE - order[n - 1].0).to_f64()))
+	p.line(part, if colored { "series" } else { "series other" })
+	p.finish("Barcode ranks", "${legend("cells", "other barcodes")} Barcodes with $LEAST_CELL fragments or more.", true)
+}
+
+fn legend(one: str, two: str) -> str {
+	"<span class=\"key\"></span>${one.clone()} <span class=\"key other\"></span>${two.clone()}."
+}
+
+/// Cells of the grid of the plot of enrichment, in each direction.
+const GRID_WIDE: u64 = 67
+const GRID_HIGH: u64 = 40
+
+/// How many barcodes have so many fragments and such a TSS enrichment, as a grid whose darker cells hold more.
+fn draw_enrichment(fragments: [u64], places: [CellPlaces], called: [bool]) -> str {
+	let (most, rises): (u64, Vec<f64>) = (0, [])
+	for i in 0..fragments.len() {
+		let c = places[i].cuts
+		most = std.num.max(most, fragments[i])
+		rises.push(
+			c.near_tss.to_f64() * (2 * TSS_FLANK).to_f64() / (std.num.max(c.in_flanks, TSS_FLOOR) * (2 * TSS_NEAR + 1)).to_f64(),
+		)
+	}
+	let of_cells: Vec<f64> = []
+	for i in 0..rises.len() { if called[i] { of_cells.push(rises[i]) } }
+	if of_cells.len() == 0 { return "" }
+	of_cells.sort_by({ a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } })
+	let top = std.num.max(of_cells[(of_cells.len() - 1) * 99 / 100] * 1.3, 5.0)
+	let p = Plot {
+		x: Axis { from: LEAST_CELL.to_f64(), to: ten_above(most), log: true, label: "Fragments" },
+		y: Axis { from: 0.0, to: top, label: "TSS enrichment" },
+	}
+	let counts = Vec.filled<(u64, u64)>(GRID_WIDE * GRID_HIGH, (0, 0))
+	let largest: u64 = 0
+	for i in 0..rises.len() {
+		let a = std.num.min((p.x.share(fragments[i].to_f64()) * GRID_WIDE.to_f64()).to_u64(), GRID_WIDE - 1)
+		let b = std.num.min((p.y.share(rises[i]) * GRID_HIGH.to_f64()).to_u64(), GRID_HIGH - 1)
+		let (cells, others) = counts[a * GRID_HIGH + b]
+		counts[a * GRID_HIGH + b] = if called[i] { (cells + 1, others) } else { (cells, others + 1) }
+		largest = std.num.max(largest, cells + others + 1)
+	}
+	let (wide, high) = ((PLOT_RIGHT - PLOT_LEFT) / GRID_WIDE.to_f64(), (PLOT_BOTTOM - PLOT_TOP) / GRID_HIGH.to_f64())
+	for a in 0..GRID_WIDE {
+		for b in 0..GRID_HIGH {
+			let (cells, others) = counts[a * GRID_HIGH + b]
+			if cells + others == 0 { continue }
+			let shade = 0.25 + 0.75 * std.f64.log10((cells + others).to_f64()) / std.f64.log10(std.num.max(largest, 10).to_f64())
+			let (x, y) = (PLOT_LEFT + wide * a.to_f64(), PLOT_BOTTOM - high * (b + 1).to_f64())
+			let class = if cells >= others { "cell" } else { "cell other" }
+			p.body.push("<rect class=\"$class\" x=\"${decimal(x, 1)}\" y=\"${decimal(y, 1)}\" width=\"${decimal(wide, 1)}\" ")
+			p.body.push("height=\"${decimal(high, 1)}\" opacity=\"${decimal(shade, 2)}\">")
+			p.body.push("<title>${thousands(cells)} cells, ${thousands(others)} other barcodes</title></rect>\n")
+		}
+	}
+	p.finish("Cells by fragments and TSS enrichment", one_line("${legend("mostly cells", "mostly other barcodes")} Darker squares hold more
+		barcodes, up to ${thousands(largest)}. The highest row also has those above it."), false)
+}
+
+/// The value of an entry of a JSON object that `JsonObject` wrote; empty if it is missing or null.
+fn json_entry(text: str, name: str) -> str {
+	let key = "\n\t\"$name\": "
+	let found = std.text.find(text, key) ?? NONE
+	if found == NONE { return "" }
+	let at = found + key.len()
+	let to = at
+	let d = std.bytes.of_str(text)
+	while to < d.len() && d[to] != '\n' { to += 1 }
+	if d[to - 1] == ',' { to -= 1 }
+	if text[at..to] == "null" { "" } else { text[at..to].clone() }
+}
+
+/// How the value of an entry is shown.
+@derive(Copy, Eq)
+enum Shown { Count, Percent, Number }
+
+const FIGURES: [(str, str, Shown); 16] = [
+	("reads", "Reads", Shown.Count),
+	("mapped_reads", "Mapped reads, with duplicates", Shown.Count),
+	("fragments", "Fragments written or read", Shown.Count),
+	("duplicate_rate", "Duplicates", Shown.Percent),
+	("estimated_library_size", "Estimated size of the library", Shown.Count),
+	("mitochondrial_fraction", "On the mitochondrial sequence", Shown.Percent),
+	("excluded_fragments", "In excluded regions", Shown.Count),
+	("peaks", "Peaks", Shown.Count),
+	("fraction_in_peaks", "Cuts in peaks", Shown.Percent),
+	("tss_enrichment", "TSS enrichment, mean at the site", Shown.Number),
+	("tss_enrichment_encode", "TSS enrichment as in ENCODE", Shown.Number),
+	("nucleosome_free_fraction", "Fragments below 150 bases", Shown.Percent),
+	("nucleosome_free_per_mononucleosomal", "Fragments below 150 bases per one of 151 to 300", Shown.Number),
+	("nrf", "Distinct fragments per copy (NRF)", Shown.Number),
+	("pbc1", "Share of them seen once (PBC1)", Shown.Number),
+	("pbc2", "Seen once per one seen twice (PBC2)", Shown.Number),
+]
+
+/// The table of the library's figures, from the text of --qc.
+fn figures_table(qc: str, checks: EncodeChecks) -> str {
+	let out = "<table><tr><th>Figure</th><th>Value</th>${if checks.known { "<th>ENCODE</th>" } else { "" }}</tr>\n"
+	for (name, title, shown) in FIGURES {
+		let value = json_entry(qc, name)
+		if value.len() == 0 { continue }
+		let x = std.num.parse_f64(value) ?? 0.0
+		let text = match shown {
+			.Count => thousands(x.to_u64()),
+			.Percent => "${decimal(100.0 * x, 1)}%",
+			.Number => decimal(x, 2),
+		}
+		let verdict = ""
+		for r in checks.rows {
+			if r.name == name && r.value != "null" {
+				let sign = if r.verdict == "pass" { "&#10003;" } else if r.verdict == "low" { "&#10007;" } else { "&#126;" }
+				verdict = "<span class=\"${r.verdict}\">$sign</span> ${r.verdict}"
+			}
+		}
+		out.push("<tr><td>$title</td><td class=\"num\">$text</td>${if checks.known { "<td>$verdict</td>" } else { "" }}</tr>\n")
+	}
+	out.push("</table>\n")
+	out
+}
+
+/// The middle one of numbers, 0 if there are none.
+fn middle_of(move x: Vec<u64>) -> u64 {
+	x.sort_u64()
+	if x.len() == 0 { 0 } else { x[x.len() / 2] }
+}
+
+/// The sample of each track of a cell; NONE if none of its barcodes was seen, or there are no samples.
+fn CellTracks.samples_of(c: CellTracks, s: Style) -> Vec<u64> {
+	let out: Vec<u64> = Vec.filled<u64>(c.names.len(), NONE)
+	if s.samples.len() == 0 { return out }
+	for j in 0..c.slots.keys.len() { if c.slots.keys[j] != NONE { out[c.slots.counts[j]] = s.sample_of(c.slots.keys[j]) } }
+	out
+}
+
+/// The table of cells, with a line per sample if there are any. `which` is the sample of each cell.
+fn cells_table(s: Style, cells: CellTracks, called: [bool], which: [u64]) -> str {
+	let sizes: Vec<Vec<u64>> = [[]]
+	let titles: Vec<str> = ["All"]
+	for x in s.samples { sizes.push([]); titles.push(x.clone()) }
+	for i in 0..called.len() {
+		if !called[i] { continue }
+		sizes[0].push(cells.fragments[i])
+		if which[i] != NONE { sizes[which[i] + 1].push(cells.fragments[i]) }
+	}
+	let first = if s.samples.len() > 0 { "Sample" } else { "Barcodes" }
+	let out = "<table><tr><th>$first</th><th>Cells</th><th>Median fragments per cell</th></tr>\n"
+	for k in 0..sizes.len() {
+		let n = sizes[k].len()
+		out.push("<tr><td>${html_text(titles[k])}</td><td class=\"num\">${thousands(n)}</td>")
+		out.push("<td class=\"num\">${thousands(middle_of(sizes[k].clone()))}</td></tr>\n")
+	}
+	out.push("</table>\n")
+	out
+}
+
+/// The table of replicates or of samples without barcodes.
+fn samples_table(groups: CellTracks) -> str {
+	let out = "<table><tr><th>Sample</th><th>Fragments</th></tr>\n"
+	for i in 0..groups.names.len() {
+		out.push("<tr><td>${html_text(groups.names[i])}</td><td class=\"num\">${thousands(groups.fragments[i])}</td></tr>\n")
+	}
+	out.push("</table>\n")
+	out
+}
+
+const REPORT_STYLE: str = "
+:root { color-scheme: light dark; --page: #ffffff; --ink: #191919; --soft: #666666; --grid: #e4e4e4; --one: #257de0; --two: #8a8a8a;
+	--good: #0a7d1a; --fair: #9a6700; --bad: #c62f30; }
+@media (prefers-color-scheme: dark) { :root { --page: #191919; --ink: #efefef; --soft: #a8a8a8; --grid: #383838; --one: #338ced;
+	--two: #8a8a8a; --good: #0aac23; --fair: #fbb315; --bad: #eb6263; } }
+body { font: 15px/1.45 system-ui, sans-serif; background: var(--page); color: var(--ink);
+	max-width: 1080px; margin: 0 auto; padding: 24px 16px; }
+h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 16px; margin: 0 0 6px; } p { color: var(--soft); margin: 0 0 20px; }
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 28px 32px; margin-top: 28px; }
+.tables { display: flex; flex-wrap: wrap; gap: 24px 40px; align-items: flex-start; }
+figure { margin: 0; position: relative; min-width: 0; } figcaption { font-size: 13px; color: var(--soft); }
+svg { width: 100%; height: auto; display: block; } svg text { font-size: 12px; fill: var(--soft); }
+.mid { text-anchor: middle; } .end { text-anchor: end; } .grid { stroke: var(--grid); } .axis { stroke: var(--soft); }
+.series { fill: none; stroke: var(--one); stroke-width: 2; stroke-linejoin: round; } .series.other { stroke: var(--two); }
+.series.guess { stroke-dasharray: 6 4; }
+.cell { fill: var(--one); } .cell.other { fill: var(--two); } .cell:hover { stroke: var(--ink); }
+.key { display: inline-block; width: 12px; height: 12px; border-radius: 2px; background: var(--one); margin: 0 5px -1px 0; }
+.key.other { background: var(--two); margin-left: 8px; }
+table { border-collapse: collapse; font-size: 14px; display: block; max-width: 100%; overflow-x: auto; }
+th { text-align: left; font-weight: 600; } td, th { padding: 4px 18px 4px 0; }
+tr { border-bottom: 1px solid var(--grid); } .num { text-align: right; font-variant-numeric: tabular-nums; }
+.pass { color: var(--good); } .acceptable { color: var(--fair); } .low { color: var(--bad); }
+.tip { position: absolute; pointer-events: none; background: var(--page); border: 1px solid var(--soft); border-radius: 4px;
+	padding: 2px 8px; font-size: 13px; max-width: 240px; }
+"
+
+const REPORT_SCRIPT: str = "
+for (const svg of document.querySelectorAll('svg[data-axes]')) {
+	const a = svg.dataset.axes.split('|').map(x => x === 'true' ? true : x === 'false' ? false : +x.replaceAll(',', ''));
+	const points = [...svg.querySelectorAll('polyline')].flatMap(
+		l => l.getAttribute('points').trim().split(' ').map(p => p.split(',').map(Number)));
+	const value = (s, lo, hi, log) => log ? lo * (hi / lo) ** s : lo + s * (hi - lo);
+	const text = v => Math.abs(v) >= 100 ? Math.round(v).toLocaleString('en') : +v.toPrecision(3) + '';
+	const names = [...svg.querySelectorAll('text')].slice(-2).map(x => x.textContent);
+	const tip = document.createElement('div'), mark = document.createElementNS(svg.namespaceURI, 'circle');
+	tip.className = 'tip'; tip.hidden = true; mark.setAttribute('r', 4); mark.style.fill = 'var(--one)'; mark.style.display = 'none';
+	svg.parentNode.append(tip); svg.append(mark);
+	let at = 0;
+	const show = i => {
+		at = Math.max(0, Math.min(points.length - 1, i));
+		const [x, y] = points[at], box = svg.getBoundingClientRect(), k = box.width / 480;
+		mark.setAttribute('cx', x); mark.setAttribute('cy', y); mark.style.display = ''; tip.hidden = false;
+		tip.textContent = names[1] + ': ' + text(value((252 - y) / 240, a[3], a[4], a[5])) + ' at ' + names[0].toLowerCase() + ' '
+			+ text(value((x - 64) / 388, a[0], a[1], a[2]));
+		tip.style.left = Math.max(0, Math.min(x * k + 10, box.width - tip.offsetWidth)) + 'px';
+		tip.style.top = box.top - svg.parentNode.getBoundingClientRect().top + Math.max(0, y * k - 34) + 'px';
+	};
+	const hide = () => { tip.hidden = true; mark.style.display = 'none'; };
+	svg.addEventListener('pointermove', e => {
+		const box = svg.getBoundingClientRect(), x = (e.clientX - box.left) * 480 / box.width;
+		let best = 0;
+		points.forEach((p, i) => { if (Math.abs(p[0] - x) < Math.abs(points[best][0] - x)) best = i; });
+		show(best);
+	});
+	svg.addEventListener('pointerleave', hide); svg.addEventListener('blur', hide); svg.addEventListener('focus', () => show(at));
+	svg.addEventListener('keydown', e => {
+		const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+		if (d) { show(at + d); e.preventDefault(); }
+	});
+}
+"
+
+/// The page. `cells` are the barcodes with LEAST_CELL fragments or more, of which `called` are cells, `groups` the samples, and
+/// `more` what deeper sequencing would give.
+fn report_page(
+	o: Options, s: Style, t: QualityCounts, places: CutPlaces, qc: str, checks: EncodeChecks, cells: CellTracks, called: [bool],
+	groups: CellTracks, more: Option<Saturation>,
+) -> str {
+	let inputs = ""
+	for x in if o.command == PEAKS { o.fragments.clone() } else { o.reads1.clone() } {
+		inputs.push(if inputs.len() > 0 { ", $x" } else { x })
+	}
+	let genome = json_entry(qc, "encode_genome")
+	let note = if checks.known { " Verdicts are by ENCODE's limits for ${genome.replace("\"", "")}." } else { "" }
+	let tables = figures_table(qc, checks)
+	if o.barcoded { tables.push(cells_table(s, cells, called, cells.samples_of(s))) }
+	else if s.samples.len() > 0 { tables.push(samples_table(groups)) }
+	let plots = draw_lengths(t, s.marks.single)
+	if s.marks.tss.len() > 0 { plots.push(draw_start_sites(places.around_tss)) }
+	if o.barcoded {
+		plots.push(draw_ranks(cells.fragments, called))
+		if s.marks.tss.len() > 0 { plots.push(draw_enrichment(cells.fragments, places.cells, called)) }
+	}
+	match more {
+		Some(x) => { tables.push(x.table()); plots.push(x.plots()) }
+		None => {}
+	}
+	"<!DOCTYPE html>
+<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>bloodmap report</title><style>$REPORT_STYLE</style></head><body>
+<h1>bloodmap report</h1><p>${html_text(inputs)}. bloodmap $VERSION.$note</p>
+<div class=\"tables\">$tables</div>
+<main>$plots</main>
+<script>$REPORT_SCRIPT</script></body></html>
+"
+}

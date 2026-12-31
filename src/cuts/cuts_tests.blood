@@ -1,0 +1,333 @@
+/// Tests of the cuts, with helpers for the other files on signal and regions.
+namespace bloodmap
+
+/// The next of a row of random numbers, below `n`.
+@overflow(wrap)
+fn signal_random(mut state: u64, n: u64) -> u64 {
+	state = mix(state + 11400714819323198485) + 1
+	(state >> 8) % n
+}
+
+/// Sequences of these lengths, placed as in an index.
+fn signal_layout(names: [str], lens: [u64]) -> Layout {
+	let lay = Layout { starts: [], lens: lens.to_vec(), names: [], page: [] }
+	let at = PAD
+	for i in 0..lens.len() {
+		lay.starts.push(at)
+		lay.names.push(std.bytes.of_str(names[i]))
+		while lay.page.len() < at / PAD { lay.page.push(NO_SEQ) }
+		while lay.page.len() < (at + lens[i] - 1) / PAD + 1 { lay.page.push(i.to_u32()) }
+		at += lens[i] + PAD
+	}
+	lay
+}
+
+/// Settings for pairs without barcodes whose cuts are the first and the last base of a fragment.
+fn signal_settings() -> CutSettings {
+	CutSettings {
+		on: true, cells: false, single: false, shift: Shift {}, quality: false, mito: NONE, cell_list: CellList.none(),
+	}
+}
+
+/// Sorted random numbers from `low` on, each below `low + range`.
+fn signal_sorted(mut state: u64, n: u64, low: u64, range: u64) -> Vec<u64> {
+	let out: Vec<u64> = []
+	for _i in 0..n { out.push(low + signal_random(mut state, range)) }
+	out.sort_u64()
+	out
+}
+
+test "a table of barcodes adds up numbers as a map does" (seed: u64) {
+	let r = seed
+	let (c, want) = (BarcodeCounts.new(4), std.Map.new<u64, u64>())
+	for _i in 0..500u64 {
+		let (key, n) = (signal_random(mut r, 200), signal_random(mut r, 9))
+		c.add(key, n)
+		want.insert(key, (want.lookup(key) ?? 0) + n)
+	}
+	assert c.size == want.len()
+	for key in 0..200u64 {
+		let at = c.find(key)
+		match want.lookup(key) {
+			.Some(n) => { assert c.keys[at] == key && c.counts[at] == n }
+			.None => { assert c.keys[at] == NONE }
+		}
+	}
+}
+
+test "a table of barcodes becomes four times as large when it is half full" {
+	let c = BarcodeCounts.new(8)
+	for key in 0..4u64 { c.add(key, 1) }
+	assert c.keys.len() == 8 && c.counts.len() == 8 && c.mask == 7
+	c.add(3, 1)
+	assert c.keys.len() == 8 && c.size == 4
+	c.add(4, 1)
+	assert c.keys.len() == 32 && c.counts.len() == 32 && c.mask == 31 && c.size == 5
+}
+
+test "a renamed table has the numbers of the old one under new keys" {
+	let c = BarcodeCounts.new(8)
+	c.add(0, 5)
+	c.add(2, 7)
+	let x = c.renamed([12, 11, 10])
+	assert x.size == 2 && x.keys.len() == 8
+	assert x.counts[x.find(12)] == 5 && x.counts[x.find(10)] == 7 && x.keys[x.find(11)] == NONE
+}
+
+test "a cut is excluded if an area holds it, whatever was asked before" (seed: u64) {
+	let r = seed
+	let edges = signal_sorted(mut r, 20, 5, 300)
+	edges.dedup()
+	if edges.len() % 2 == 1 { edges.truncate(edges.len() - 1) }
+	let a = Areas {}
+	for i in 0..edges.len() / 2 { a.starts.push(edges[2 * i]); a.ends.push(edges[2 * i + 1]) }
+	let m = CutCollector.new()
+	for _i in 0..500u64 {
+		let x = signal_random(mut r, 320)
+		let want = false
+		for i in 0..a.starts.len() { if x >= a.starts[i] && x < a.ends[i] { want = true } }
+		assert m.is_excluded(a, x) == want
+		assert x >= m.area_low && x < m.area_high
+	}
+}
+
+test "long barcodes are numbered as they are met" {
+	let m = CutCollector.new()
+	assert m.number(900) == 0 && m.number(7) == 1 && m.number(900) == 0 && m.number(0) == 2 && m.number(7) == 1
+	assert m.long_codes == [900, 7, 0]
+}
+
+test "all threads get the same numbers for long barcodes, in the order of the barcodes" {
+	let workers: Vec<Worker> = [Worker.new(), Worker.new()]
+	let codes: [[u64; 3]; 2] = [[50, 20, 50], [40, 20, 10]]
+	for t in 0..2u64 {
+		for code in codes[t] {
+			let own = workers[t].cuts.number(code)
+			workers[t].cuts.codes.push(own.to_u32())
+			workers[t].cuts.fragments.add(own, 1)
+			workers[t].cuts.quality.cell_duplicates.add(own, 2)
+			workers[t].cuts.quality.cell_mito.add(own, 3)
+			workers[t].cuts.quality.cell_excluded.add(own, 4)
+		}
+		let c = Cuts { bin: t, n: 0 }
+		c.codes.append_copy(workers[t].cuts.codes)
+		workers[t].cuts.done.push(move c)
+	}
+	provide { std.tasks.PoolTasks } { assert number_barcodes(mut workers) == [10, 20, 40, 50] }
+	assert workers[0].cuts.done[0].codes == [3, 1, 3]
+	assert workers[1].cuts.done[0].codes == [2, 1, 0]
+	let q = workers[0].cuts.quality
+	let f = workers[0].cuts.fragments
+	assert f.counts[f.find(3)] == 2 && f.counts[f.find(1)] == 1
+	assert q.cell_duplicates.counts[q.cell_duplicates.find(3)] == 4
+	assert q.cell_mito.counts[q.cell_mito.find(3)] == 6
+	assert q.cell_excluded.counts[q.cell_excluded.find(3)] == 8
+}
+
+/// The cuts at starts and at ends, from the first base of the second sequence, that fragments `(start, length)` there give.
+fn signal_cuts_of(s: CutSettings, fragments: [(u64, u64)], forward: bool) -> (Vec<u64>, Vec<u64>, CutCollector) {
+	let lay = signal_layout(["a", "b"], [500, 1000])
+	let m = CutCollector.new()
+	for (start, len) in fragments { m.add_fragment(s, 1, pack_record(lay.starts[1] + start, len, 60, forward), 77, 1) }
+	let base = lay.starts[1] + ORIGIN
+	let (a, b): (Vec<u64>, Vec<u64>) = ([], [])
+	for x in m.starts { a.push(x - base) }
+	for x in m.ends { b.push(x - base) }
+	(a, b, move m)
+}
+
+test "a fragment is cut at its first and its last base" {
+	let (a, b, m) = signal_cuts_of(signal_settings(), [(0, 40), (960, 40)], false)
+	assert a == [0, 960] && b == [39, 999]
+	assert m.mito_cuts == 0 && m.places.len() == 0 && m.quality.fragments == 0 && m.fragments.size == 0
+}
+
+test "a single read gives one cut, at its own end of the fragment" {
+	let s = signal_settings()
+	s.single = true
+	s.cells = true
+	let (a, b, m) = signal_cuts_of(s, [(10, 40)], true)
+	assert a == [10] && b.len() == 0 && m.lens == [0]
+	let (c, d, k) = signal_cuts_of(s, [(10, 40)], false)
+	assert c.len() == 0 && d == [49] && k.lens == [40]
+}
+
+test "with cells a fragment is kept with its place, length and barcode" {
+	let s = signal_settings()
+	s.cells = true
+	let (a, _b, m) = signal_cuts_of(s, [(3, 40), (8, 41)], true)
+	assert a == [3, 8]
+	let start = signal_layout(["a", "b"], [500, 1000]).starts[1].to_u32()
+	assert m.places == [start + 3, start + 8] && m.lens == [40, 41] && m.codes == [77, 77]
+	assert m.fragments.size == 1 && m.fragments.counts[m.fragments.find(77)] == 2
+	s.long = true
+	let (_c, _d, k) = signal_cuts_of(s, [(3, 40)], true)
+	assert k.codes == [0] && k.long_codes == [77] && k.fragments.counts[k.fragments.find(0)] == 1
+}
+
+test "a fragment with either cut in an excluded area gives none, but counts for the quality" {
+	let s = signal_settings()
+	let base = signal_layout(["a", "b"], [500, 1000]).starts[1] + ORIGIN
+	s.excluded = Areas { starts: [base + 100], ends: [base + 110] }
+	s.quality = true
+	let (a, b, m) = signal_cuts_of(s, [(60, 40), (61, 40), (90, 100), (105, 50), (109, 50), (110, 50)], true)
+	assert a == [60, 90, 110] && b == [99, 189, 159]
+	assert m.quality.fragments == 6 && m.quality.excluded == 3
+	s.single = true
+	let (c, _d, _m) = signal_cuts_of(s, [(61, 40), (105, 50)], true)
+	assert c == [61]
+	let (_c, d, _k) = signal_cuts_of(s, [(61, 40), (105, 50)], false)
+	assert d == [154]
+}
+
+test "only cuts that lie on the mitochondrial sequence are counted for it" {
+	let s = signal_settings()
+	s.mito = 1
+	assert signal_cuts_of(s, [(0, 40), (960, 40), (900, 30)], true).2.mito_cuts == 6
+	s.single = true
+	assert signal_cuts_of(s, [(0, 40)], true).2.mito_cuts == 1
+	s.single = false
+	s.mito = 0
+	let (_c, _d, k) = signal_cuts_of(s, [(0, 40)], true)
+	assert k.mito_cuts == 0
+}
+
+test "differences take seven bits to a byte" {
+	let out: Vec<u8> = []
+	put_steps([10, 10, 137, 265, 16649], 10, mut out)
+	assert out == [0, 0, 127, 128, 1, 128, 128, 1]
+	let back: Vec<u64> = []
+	take_steps(out, 10, 0, NONE, mut back)
+	assert back == [10, 10, 137, 265, 16649]
+}
+
+test "numbers are taken from differences as if by comparing each" (seed: u64) {
+	let r = seed
+	let xs = signal_sorted(mut r, 300, 1000, if seed < 4 { 400 } else { 9000000 })
+	let d: Vec<u8> = []
+	put_steps(xs, 900, mut d)
+	for _i in 0..50u64 {
+		let from = xs[signal_random(mut r, 300)]
+		let to = xs[signal_random(mut r, 300)] + signal_random(mut r, 2)
+		let (got, want): (Vec<u64>, Vec<u64>) = ([5], [5])
+		take_steps(d, 900, from, to, mut got)
+		for x in xs { if x >= from && x < to { want.push(x) } }
+		assert got == want
+	}
+}
+
+test "packed cuts know their number, the least and the greatest" {
+	let ends: Vec<u64> = [90, 70, 80]
+	let c = Cuts.pack(3, [50, 60], mut ends)
+	assert c.bin == 3 && c.n == 5 && c.low == 50 && c.high == 90
+	assert c.starts == [0, 10] && c.ends == [20, 10, 10]
+	let early: Vec<u64> = [40, 45]
+	let d = Cuts.pack(0, [50, 60], mut early)
+	assert d.low == 40 && d.high == 60 && d.starts == [10, 10] && d.ends == [0, 5]
+	let none: Vec<u64> = []
+	let s = Cuts.pack(0, [50, 60], mut none)
+	assert s.n == 2 && s.low == 50 && s.high == 60 && s.ends.len() == 0
+	let e = Cuts.pack(0, [], mut early)
+	assert e.n == 2 && e.low == 40 && e.high == 45 && e.starts.len() == 0
+}
+
+test "closing a bin packs its cuts and leaves room for the next; a bin without any is left out" {
+	let k = Worker.new()
+	k.close_cuts(1)
+	assert k.cuts.done.len() == 0
+	k.cuts.starts.push(50)
+	k.cuts.ends.push(60)
+	k.cuts.places.push(5)
+	k.cuts.lens.push(6)
+	k.cuts.codes.push(7)
+	k.close_cuts(2)
+	k.close_cuts(3)
+	k.cuts.ends.push(70)
+	k.close_cuts(4)
+	k.cuts.places.push(9)
+	k.close_cuts(5)
+	assert k.cuts.done.len() == 3
+	let (a, b, c) = (k.cuts.done[0].clone(), k.cuts.done[1].clone(), k.cuts.done[2].clone())
+	assert a.bin == 2 && a.n == 2 && a.places == [5] && a.lens == [6] && a.codes == [7]
+	assert b.bin == 4 && b.n == 1 && b.low == 70 && b.places.len() == 0
+	assert c.bin == 5 && c.n == 0 && c.places == [9]
+	assert k.cuts.starts.len() + k.cuts.ends.len() + k.cuts.places.len() + k.cuts.lens.len() + k.cuts.codes.len() == 0
+}
+
+/// Bins of 1000 bases with random fragments, and all their starts and ends.
+fn signal_bins(mut state: u64, n: u64) -> (Vec<Cuts>, Vec<u64>, Vec<u64>) {
+	let (bins, all_starts, all_ends): (Vec<Cuts>, Vec<u64>, Vec<u64>) = ([], signal_sorted(mut state, n, 5000, 6000), [])
+	for bin in 0..7u64 {
+		let (starts, ends): (Vec<u64>, Vec<u64>) = ([], [])
+		for x in all_starts { if x / 1000 == bin + 5 { starts.push(x); ends.push(x + 20 + signal_random(mut state, 400)) } }
+		all_ends.append_copy(ends)
+		bins.push(Cuts.pack(bin, starts, mut ends))
+	}
+	all_ends.sort_u64()
+	(bins, all_starts, all_ends)
+}
+
+test "cuts of a stretch are gathered from all bins in order" (seed: u64) {
+	let r = seed
+	let (bins, starts, ends) = signal_bins(mut r, if seed < 4 { 40 } else { 900 })
+	let m = CutCollector.new()
+	for _i in 0..40u64 {
+		let from = 4900 + signal_random(mut r, 6000)
+		let to = from + signal_random(mut r, 4000)
+		m.gather(bins, from, to)
+		let (a, b): (Vec<u64>, Vec<u64>) = ([], [])
+		for x in starts { if x >= from && x < to { a.push(x) } }
+		for x in ends { if x >= from && x < to { b.push(x) } }
+		assert m.starts == a && m.ends == b
+	}
+}
+
+test "the first and the last cut of a bin are gathered at the borders of a stretch" {
+	let ends: Vec<u64> = [200]
+	let bins: Vec<Cuts> = [Cuts.pack(0, [100], mut ends)]
+	let m = CutCollector.new()
+	m.gather(bins, 200, 300)
+	assert m.starts.len() == 0 && m.ends == [200]
+	m.gather(bins, 50, 101)
+	assert m.starts == [100] && m.ends.len() == 0
+	m.gather(bins, 50, 100)
+	assert m.starts.len() == 0
+	let one: Vec<u64> = [70]
+	m.gather([Cuts.pack(0, [], mut one)], 50, 100)
+	assert m.ends == [70]
+}
+
+test "a window is centred on its cut; an odd base out lies on the fragment's side" {
+	assert bases_before(1) == (0, 0)
+	assert bases_before(2) == (1, 0)
+	assert bases_before(150) == (75, 74)
+	assert bases_before(151) == (75, 75)
+}
+
+test "windows of all cuts are sorted by their first base" (seed: u64) {
+	let r = seed
+	let m = CutCollector.new()
+	for width in [1u64, 2, 150, 151] {
+		m.starts = signal_sorted(mut r, signal_random(mut r, 30), 1000, 500)
+		m.ends = signal_sorted(mut r, signal_random(mut r, 30), 1000, 500)
+		let want: Vec<u64> = []
+		for x in m.starts { want.push(x - width / 2) }
+		for x in m.ends { want.push(x + 1 + width / 2 - width) }
+		want.sort_u64()
+		m.widen(width)
+		assert m.windows == want
+		m.split_strands()
+		assert m.windows == m.starts && m.end_windows == m.ends
+	}
+}
+
+test "the cuts of a kept fragment are those that it was counted with" {
+	let s = signal_settings()
+	let c = Cuts { bin: 0, n: 0, places: [1000, 1000, 1000], lens: [40, 0, 1] }
+	assert c.of_fragment(s, 0) == (ORIGIN + 1000, ORIGIN + 1039, true, true)
+	assert c.of_fragment(s, 1).2 && c.of_fragment(s, 1).3
+	s.single = true
+	assert c.of_fragment(s, 0) == (ORIGIN + 1000, ORIGIN + 1039, false, true)
+	let (at, _down, one, two) = c.of_fragment(s, 1)
+	assert at == ORIGIN + 1000 && one && !two && !c.of_fragment(s, 2).2 && c.of_fragment(s, 2).3
+}

@@ -1,0 +1,141 @@
+/// `bloodmap skill`: prints the skill for coding agents that the program holds, or installs it for one of them.
+namespace bloodmap
+
+/// An agent that loads skills. Its folder for them is `folder` in the one that the variable `moved` names, or in `usual` of the
+/// home folder. `sign` is a variable that the agent sets for the programs it runs.
+struct Agent { name: str, title: str, moved: str, usual: str, folder: str, sign: str }
+
+/// Every agent that --agent knows, the usual one first.
+const AGENTS: [Agent; 1] = [
+	Agent { name: "claude-code", title: "Claude Code", moved: "CLAUDE_CONFIG_DIR", usual: ".claude", folder: "skills", sign: "CLAUDECODE" },
+]
+
+/// What `bloodmap skill` is asked for. Without a folder that of the agent is used.
+struct SkillRequest { help: bool = false, install: bool = false, topic: str = "", agent: u64 = 0, folder: str = "" }
+
+fn SkillRequest.parse(a: [str]) -> SkillRequest fails { InputError } {
+	let q = SkillRequest {}
+	let agent_given = false
+	let i: u64 = 0
+	while i < a.len() {
+		let x = a[i].clone()
+		i += 1
+		if x == "--help" || x == "-h" { q.help = true; continue }
+		if x == "--install" { q.install = true; continue }
+		if x == "--agent" || x == "--to" {
+			if i == a.len() { fail wrong("option $x needs a value") }
+			if x == "--to" { q.folder = folder_name(a[i]) } else { q.agent = agent_named(a[i])?; agent_given = true }
+			i += 1
+			continue
+		}
+		if x.starts_with("-") { fail wrong("unknown option $x; see bloodmap skill --help") }
+		if q.topic.len() > 0 { fail wrong("bloodmap skill prints one topic at a time") }
+		q.topic = move x
+	}
+	if q.help { return q }
+	if q.install && q.topic.len() > 0 { fail wrong("bloodmap skill prints a topic or installs the skill, not both") }
+	if !q.install && (agent_given || q.folder.len() > 0) { fail wrong("--agent and --to need --install") }
+	if agent_given && q.folder.len() > 0 { fail wrong("--agent and --to both say where the skill goes; give one") }
+	q
+}
+
+/// Where an agent stands in the table by its name.
+fn agent_named(name: str) -> u64 fails { InputError } {
+	let known = ""
+	for i in 0..AGENTS.len() {
+		if AGENTS[i].name == name { return i }
+		known.push("${if i > 0 { ", " } else { "" }}${AGENTS[i].name}")
+	}
+	fail wrong("--agent knows $known, not '$name'; --to FOLDER installs for any other")
+}
+
+/// The folder where an agent looks for skills; empty if there is no home folder.
+fn Agent.skills(g: Agent) -> str needs { std.sys.Env } {
+	let moved = std.sys.Env.var_non_empty(g.moved) ?? ""
+	if moved.len() > 0 { return "${folder_name(moved)}/${g.folder}" }
+	let home = std.sys.Env.var_non_empty("HOME") ?? ""
+	if home.len() == 0 { "" } else { "${folder_name(home)}/${g.usual}/${g.folder}" }
+}
+
+/// The names of the topics, cut by commas.
+fn skill_topics() -> str {
+	let out = ""
+	for f in SKILL { if f.path != "SKILL.md" { out.push("${if out.len() > 0 { ", " } else { "" }}${topic_of(f.path)}") } }
+	out
+}
+
+/// `shift` for `references/shift.md`.
+fn topic_of(path: str) -> str { path[folder_of(path).len()..path.len() - 3].clone() }
+
+/// The file on a topic, or without one the first file.
+fn skill_text(topic: str) -> str fails { InputError } {
+	for f in SKILL { if topic_of(f.path) == (if topic.len() == 0 { "SKILL" } else { topic }) { return f.text.clone() } }
+	fail wrong("the skill has no topic '$topic'; there are ${skill_topics()}")
+}
+
+/// Whether a folder holds exactly the skill of this program.
+fn skill_is_current(folder: str) -> bool needs { std.sys.Fs } {
+	for f in SKILL {
+		let there = try { std.sys.Fs.read("$folder/${f.path}")? } catch { _ => return false }
+		if there[0..there.len()] != std.bytes.of_str(f.text) { return false }
+	}
+	true
+}
+
+/// Writes the skill as `bloodmap` into a folder of skills, and returns where it is. It only replaces an earlier copy of itself.
+fn install_skill(skills: str) -> str needs { std.sys.Fs } fails { InputError } {
+	let folder = "$skills/bloodmap"
+	if std.sys.Fs.exists(folder) ?? false {
+		let st = try { std.sys.Fs.stat(folder)? } catch { _ => fail wrong("cannot read $folder") }
+		if st.kind == std.sys.FileKind.Symlink { fail wrong("$folder is a link, which is left as it is") }
+		let first = try { std.sys.Fs.read_text("$folder/SKILL.md")? } catch { _ => "" }
+		if !first.starts_with("---\nname: bloodmap\n") { fail wrong("$folder exists and is not this skill; move it away first") }
+	}
+	try {
+		std.sys.Fs.make_dir_all("$folder/references")?
+		for f in SKILL {
+			let fd = std.sys.Fs.open("$folder/${f.path}", std.sys.OpenHow.Truncate)?
+			defer std.sys.Fs.close_quiet(fd)
+			std.sys.Fs.write_all(fd, std.bytes.of_str(f.text))?
+		}
+	} catch { _ => fail wrong("cannot write the skill to $folder") }
+	folder
+}
+
+/// Does what `bloodmap skill` was asked for.
+fn run_skill(a: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, InputError } {
+	let q = SkillRequest.parse(a)?
+	if q.help { return std.sys.Stdio.write_out(skill_usage())? }
+	if !q.install { return std.sys.Stdio.write_out(skill_text(q.topic)?)? }
+	let skills = if q.folder.len() > 0 { q.folder.clone() } else { AGENTS[q.agent].skills() }
+	if skills.len() == 0 { fail wrong("there is no home folder to install the skill in; --to names another") }
+	let folder = install_skill(skills)?
+	let whom = if q.folder.len() > 0 { "" } else { " for ${AGENTS[q.agent].title}" }
+	std.sys.Stdio.eprintln("Installed the bloodmap skill$whom in $folder.")
+}
+
+/// Tells an agent that runs the program if the skill installed for it is that of another version.
+fn note_old_skill() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+	for g in AGENTS {
+		if (std.sys.Env.var_non_empty(g.sign) ?? "").len() == 0 { continue }
+		let folder = "${g.skills()}/bloodmap"
+		if !(std.sys.Fs.exists("$folder/SKILL.md") ?? false) || skill_is_current(folder) { continue }
+		std.sys.Stdio.eprintln("Note: the skill in $folder is not that of this bloodmap; replace it with: bloodmap skill --install")
+	}
+}
+
+/// The help of `bloodmap skill`.
+fn skill_usage() -> str {
+	let out = "bloodmap skill: instructions for coding agents, which this program holds
+
+  bloodmap skill              print the overview
+  bloodmap skill TOPIC        print one topic: ${skill_topics()}
+  bloodmap skill --install    install all of it as a skill
+
+"
+	let known = ""
+	for g in AGENTS { known.push("${if known.len() > 0 { ", " } else { "" }}${g.name}") }
+	put_help(mut out, left_side("agent", "", "NAME"), "the agent to install it for: $known [${AGENTS[0].name}]")
+	put_help(mut out, left_side("to", "", "FOLDER"), "a folder of skills to install it in instead, as FOLDER/bloodmap, for any other agent")
+	out
+}

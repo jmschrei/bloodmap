@@ -1,0 +1,184 @@
+/// Tests of the peaks of groups.
+namespace bloodmap
+
+/// Cuts of fragments with barcodes that were shifted by 4 and -4 before, and no chrM.
+fn cells_settings() -> CutSettings {
+	CutSettings {
+		on: true, cells: true, single: false, shift: Shift { start: 4, end: 0u64.wrapping_sub(4) }, quality: false, mito: NONE,
+		cell_list: CellList.none(),
+	}
+}
+
+/// A bin with these fragments, as place, length and barcode.
+fn cells_bin(s: CutSettings, bin: u64, fragments: [(u64, u64, u64)]) -> Cuts {
+	let (starts, ends): (Vec<u64>, Vec<u64>) = ([], [])
+	for (place, len, _code) in fragments {
+		if !s.single || len == 0 { starts.push(place + ORIGIN) }
+		if !s.single || len > 0 { ends.push(place + ORIGIN + len - 1) }
+	}
+	let c = Cuts.pack(bin, starts, mut ends)
+	for (place, len, code) in fragments {
+		c.places.push(place.to_u32())
+		c.lens.push(len.to_u16())
+		c.codes.push(code.to_u32())
+	}
+	c
+}
+
+/// Two groups: `a` with the barcodes 5 and 6, and `b` with 7.
+fn cells_two_groups() -> CellTracks {
+	let g = CellTracks.none()
+	g.names = ["a", "b"]
+	g.slots.add(5, 0)
+	g.slots.add(6, 0)
+	g.slots.add(7, 1)
+	g
+}
+
+test "cuts are dealt to the group of their barcode" {
+	let lay = cells_layout(["chr1", "chrM"], [1000, 500])
+	let (one, two) = (lay.starts[0], lay.starts[1])
+	let s = cells_settings()
+	s.mito = 1
+	let c = cells_bin(s, 0, [
+		(one + 10, 100, 5), (one + 20, 100, 7), (one + 30, 100, 99), (one + 996, 4, 6), (one, 1, 6), (two + 50, 60, 7),
+	])
+	let (starts, ends): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([[], []], [[], []])
+	let used: Vec<u64> = [0, 100]
+	c.deal(s, lay, cells_two_groups().slots, mut starts, mut ends, mut used)
+	let (p, q) = (one + ORIGIN, two + ORIGIN)
+	assert starts[0] == [p + 10, p + 996, p]
+	assert ends[0] == [p + 109, p + 999, p]
+	assert starts[1] == [p + 20, q + 50]
+	assert ends[1] == [p + 119, q + 109]
+	assert used == [6, 102]
+}
+
+test "a single read has one cut to deal" {
+	let lay = cells_layout(["chr1"], [1000])
+	let s = cells_settings()
+	s.single = true
+	let c = cells_bin(s, 0, [(lay.starts[0] + 10, 0, 5), (lay.starts[0] + 20, 40, 5)])
+	let (starts, ends): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([[], []], [[], []])
+	let used: Vec<u64> = [0, 0]
+	c.deal(s, lay, cells_two_groups().slots, mut starts, mut ends, mut used)
+	assert starts[0] == [lay.starts[0] + ORIGIN + 10]
+	assert ends[0] == [lay.starts[0] + ORIGIN + 59]
+	assert used == [2, 0]
+}
+
+test "the bins of each group are in the order of the genome, without empty ones" {
+	let lay = cells_layout(["chr1"], [9000000])
+	let s = cells_settings()
+	let bins: Vec<Cuts> = []
+	for i in 0..8u64 { bins.push(cells_bin(s, i, [(1048576 * i + 70000, 100, 5 + i % 3)])) }
+	let workers: Vec<Worker> = [Worker.new(), Worker.new(), Worker.new()]
+	provide { std.tasks.PoolTasks } {
+		let out = split_cuts(s, mut workers, lay, bins, cells_two_groups())
+		assert out.len() == 2
+		assert out[0].used == 12 && out[1].used == 4
+		let (a, b): (Vec<u64>, Vec<u64>) = ([], [])
+		for c in out[0].bins { a.push(c.bin) }
+		for c in out[1].bins { b.push(c.bin) }
+		assert a == [0, 1, 3, 4, 6, 7]
+		assert b == [2, 5]
+		assert out[1].bins[1].n == 2 && out[1].bins[1].low == 1048576 * 5 + 70000 + ORIGIN
+	}
+}
+
+fn cells_group_peak(start: u64, end: u64, share: f64, name: str) -> GroupPeak {
+	let peak = Peak { start, end, summit: start + 1, depth: 3, local: 4 }
+	GroupPeak { called: ScoredPeak { peak, name: name.clone(), score: 100.0 - share, fold: 2.0 }, share }
+}
+
+test "peaks of groups that overlap or touch become one with the summit and name of the best" {
+	let out = join_peaks([
+		cells_group_peak(500, 600, 0.1, "e"), cells_group_peak(100, 200, 0.2, "a"), cells_group_peak(200, 260, 0.5, "b"),
+		cells_group_peak(210, 220, 0.4, "c"), cells_group_peak(261, 300, 0.1, "d"),
+	])
+	assert out.len() == 3
+	assert out[0].peak.start == 100 && out[0].peak.end == 260 && out[0].peak.summit == 201
+	assert out[0].name == "b" && out[0].score == 99.5
+	assert out[1].peak.start == 261 && out[1].peak.end == 300 && out[1].name == "d"
+	assert out[2].peak.start == 500 && out[2].name == "e"
+	assert join_peaks([]).len() == 0
+}
+
+test "the first of equally good peaks gives the name, and a new peak begins with its own share" {
+	let out = join_peaks([
+		cells_group_peak(100, 200, 0.5, "a"), cells_group_peak(150, 250, 0.5, "b"),
+		cells_group_peak(400, 500, 0.1, "c"), cells_group_peak(450, 480, 0.2, "d"),
+	])
+	assert out.len() == 2
+	assert out[0].name == "a" && out[0].peak.end == 250
+	assert out[1].name == "d" && out[1].peak.start == 400 && out[1].peak.end == 500
+}
+
+test "a group's name in a file name keeps letters, digits, dots, hyphens and what is not ASCII" {
+	assert file_name("azAZ09.-") == "azAZ09.-"
+	assert file_name("CD4+ T/B cell_1") == "CD4__T_B_cell_1"
+	assert file_name("/:@[`{") == "______"
+	assert file_name("Zürich À") == "Zürich_À"
+	assert file_name("") == ""
+}
+
+test "each group has its own file" {
+	assert group_files("out", ["a", "b c"])? == ["out/a.narrowPeak", "out/b_c.narrowPeak"]
+	let said = try { group_files("out", ["b c", "x", "b_c"])?; "" } catch { InputError { message } => message.clone() }
+	assert said.contains("--group-peaks: two of the names would both be written to out/b_c.narrowPeak")
+}
+
+test "cuts at the first and the last base of a sequence" {
+	let lay = cells_layout(["chr1"], [1000])
+	let (s, one) = (cells_settings(), lay.starts[0])
+	let (starts, ends): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([[], []], [[], []])
+	let used: Vec<u64> = [0, 0]
+	cells_bin(s, 0, [(one, 100, 5), (one + 900, 100, 5)]).deal(s, lay, cells_two_groups().slots, mut starts, mut ends, mut used)
+	assert starts[0] == [one + ORIGIN, one + ORIGIN + 900] && ends[0] == [one + ORIGIN + 99, one + ORIGIN + 999]
+	assert used == [4, 0]
+}
+
+test "a merged peak is that of the group in whose scores it has the larger share" {
+	let lay = cells_layout(["chr1"], [2000000])
+	let all: Vec<(u64, u64, u64)> = []
+	for i in 0..5u64 { for j in 0..80u64 { all.push((lay.starts[0] + 20000 * (i + 1) + j, 2000, 5)) } }
+	for j in 0..30u64 { all.push((lay.starts[0] + 20100 + j, 2000, 7)) }
+	all.sort_unstable()
+	let s = cells_settings()
+	let groups = cells_two_groups()
+	groups.fragments = [400, 30]
+	let bins = cells_bins_of(s, all)
+	let workers = cells_workers(2)
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.with_prefix("cells")?
+		defer std.r#test.TempDir.close_quiet(move t)
+		let o = Options.new()
+		o.genome_size = 2000000
+		o.group_peaks = t.join("g")?
+		o.peaks = t.join("all.narrowPeak")?
+		o.bigwig = t.join("x.bw")?
+		o.signal = t.join("x.fw")?
+		let outs = Outputs.new()
+		provide { std.sys.Stdio.Capture } {
+			assert call_groups(mut outs, o, s, mut workers, lay, bins, groups, "group")?.len() == 10
+			let log = std.sys.Stdio.Capture.stderr_text()?
+			assert log.starts_with("a: 400 fragments, 10 peaks.\nb: 30 fragments, 2 peaks.\nMerged the peaks of 2 groups into 10 in ")
+		}
+		assert outs.parts.len() == 3
+		outs.publish()?
+		let more = o.clone()
+		more.summits = true
+		more.peaks = ""
+		provide { std.sys.Stdio.Capture } {
+			assert call_groups(mut outs, more, s, mut workers, lay, bins, groups, "group")?.len() == 10
+			assert std.sys.Stdio.Capture.stderr_text()?.starts_with("a: 400 fragments, 10 summits.\n")
+		}
+		assert outs.parts.len() == 2
+		outs.abandon()
+		let lines = std.sys.Fs.read_text(o.peaks)?.lines()
+		assert lines.len() == 10
+		assert lines[0].contains("\tb_peak_1\t") && lines[1].contains("\tb_peak_2\t") && lines[2].contains("\ta_peak_3\t")
+		assert std.sys.Fs.read_text(t.join("g/a.narrowPeak")?)?.lines().len() == 10
+		assert std.sys.Fs.read_text(t.join("g/b.narrowPeak")?)?.lines().len() == 2
+	}
+}

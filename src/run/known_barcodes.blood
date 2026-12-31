@@ -1,0 +1,171 @@
+/// What has to be known of the barcodes before the run: their length, and how often each listed one was read.
+namespace bloodmap
+
+/// Known barcodes to count at least, unless the input ends before.
+const ENOUGH_BARCODES: u64 = 20000000
+
+/// Decodes the next part of the barcodes. False at the end of the input.
+fn Stream.next_part(
+	mut s: Stream, mut decoder: InOrderDecoder, mut workers: Vec<Worker>,
+) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let jobs: Vec<Job> = []
+	if s.serial {
+		for _j in 0..16u64 {
+			if decoder.done || workers[0].problem.len() > 0 { break }
+			let _n = workers[0].decode_next(mut decoder, [])
+		}
+		s.ended = decoder.done
+	} else { s.plan(64 * JOB_BYTES, mut jobs) }
+	let next = std.sync.Atomic.new<u64>(0)
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let i: u64 = 0
+		while ws[0].claim(next, jobs.len(), mut i) {
+			ws[0].decode(jobs[i], s, DecodedPiece.new([], 0, jobs[i].order))
+		}
+	})
+	check_workers(workers)?
+	let made: Vec<DecodedPiece> = []
+	for i in 0..workers.len() {
+		for g in move std.mem.take(mut workers[i].made) { made.push(move g) }
+	}
+	if made.len() == 0 { return false }
+	let bad = s.receive(move made)
+	if bad.len() > 0 { fail wrong("${s.label()}: $bad") }
+	true
+}
+
+/// Above the place of a barcode in its table, the number of the list.
+const LIST_AT: u64 = 48
+
+/// Notes in `keys` where in the tables the pieces of the barcodes `[from, to)` are, if all of them are known. Those with an N or of
+/// another length are passed over.
+@overflow(wrap)
+fn Worker.look_up(mut k: Worker, s: Stream, from: u64, to: u64, span: Piece, lists: [Whitelist], len: u64) {
+	if from == to { return }
+	let part: Vec<u8> = []
+	let c = s.find(from)
+	for _j in from..to {
+		let g = c.seg
+		let x = next_record(s.segs, mut c)
+		if !x.good {
+			k.problem = "malformed barcode record"
+			return
+		}
+		if !span.plain() { cut_record(span, s.segs[g].text, mut x, mut part) }
+		let d = if span.plain() { s.segs[g].text.view_of() } else { part.view_of() }
+		if x.len != len { continue }
+		let clean = true
+		for i in x.seq..x.seq + x.len { if is_n(d[i]) { clean = false } }
+		if !clean { continue }
+		let code = barcode_code(d, x.seq, len, len)
+		let before = k.keys.len()
+		for i in 0..lists.len() {
+			let slot = lists[i].find(lists[i].piece(code))
+			if slot == NONE { k.keys.truncate(before); break }
+			k.keys.push((i << LIST_AT) | slot)
+		}
+	}
+}
+
+/// Finds the barcodes `[from, to)` in the list on all threads, see `look_up`. Returns how many are known.
+fn find_known(mut workers: Vec<Worker>, s: Stream, from: u64, to: u64, span: Piece, lists: [Whitelist], len: u64) -> u64
+	needs { std.tasks.Tasks } fails { InputError }
+{
+	let turn = std.sync.Atomic.new<u64>(0)
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		ws[0].keys.clear()
+		let i: u64 = 0
+		while ws[0].claim(turn, PARTS, mut i) {
+			ws[0].look_up(s, from + i * (to - from) / PARTS, from + (i + 1) * (to - from) / PARTS, span, lists, len)
+		}
+	})
+	check_workers(workers)?
+	let hits: u64 = 0
+	for i in 0..workers.len() { hits += workers[i].keys.len() }
+	hits / lists.len()
+}
+
+/// Counts in `lists` how often each known barcode was read, from the first barcodes of the input. If few of them are known but
+/// enough of their reverse complements, which some sequencers write, `span` is turned round.
+fn count_barcodes(o: Options, mut span: Piece, mut lists: Vec<Whitelist>, mut workers: Vec<Worker>, len: u64)
+	needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError }
+{
+	let s = Stream.open(0, o.cells)?
+	if s.pipe { fail wrong("barcodes must come from files if there is a whitelist or a translation, as they are read twice") }
+	let decoder = s.reader()
+	let seen: u64 = 0
+	let hits: u64 = 0
+	while hits < ENOUGH_BARCODES && !s.ended && s.next_part(mut decoder, mut workers)? {
+		let to = s.records()
+		let found = find_known(mut workers, s, seen, to, span, lists, len)?
+		if seen == 0 && found * 20 < to {
+			span.minus = !span.minus
+			let turned = find_known(mut workers, s, seen, to, span, lists, len)?
+			if turned * 20 >= to {
+				found = turned
+				std.sys.Stdio.eprintln("Note: the barcodes match the whitelist as reverse complements, and are read so.")
+			} else if o.force {
+				span.minus = !span.minus
+				found = find_known(mut workers, s, seen, to, span, lists, len)?
+				std.sys.Stdio.eprintln("Note: less than 5% of the barcodes are in the whitelist.")
+			} else {
+				fail wrong(one_line("less than 5% of the barcodes are in the whitelist, also as reverse complements; check that both have
+					the same length, or use --force"))
+			}
+		}
+		hits += found
+		for i in 0..workers.len() { for x in workers[i].keys { lists[x >> LIST_AT].counts[x & ((1 << LIST_AT) - 1)] += 1 } }
+		seen = to
+		let free: Vec<Vec<u8>> = []
+		s.release(seen, mut free)
+	}
+	s.close()
+	for i in 0..workers.len() { workers[i].keys.clear() }
+	std.sys.Stdio.eprintln("Counted known barcodes among $seen reads: $hits.")
+}
+
+/// Stops if barcodes of this length cannot be used, or if there is none as the first record is malformed.
+fn Options.check_barcode_length(o: Options, len: u64) fails { InputError } {
+	if len == NONE { fail wrong("malformed record near number 1") }
+	if len == 0 || len > 32 { fail wrong("barcodes must be 1 to 32 bases long") }
+	if o.kit_len != 0 && len != o.kit_len {
+		fail wrong("the reads of -b are too short for ${o.kit}: the first gives $len bases of a barcode, not ${o.kit_len}")
+	}
+}
+
+/// The length of the barcodes, before the run begins.
+fn barcode_length(o: Options) -> u64 needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let s = Stream.open(0, [o.cells[0].clone()])?
+	if s.pipe { fail wrong("barcodes must come from files if there is a whitelist or a translation, as they are read twice") }
+	let g = DecodedPiece.new([], 0, 0)
+	let first = s.reader()
+	let bad = first.fill(1, mut g)
+	s.close()
+	if bad.len() > 0 { fail InputError { message: bad } }
+	g.text.resize_u8(g.own + SPARE_BYTES, 0)
+	s.segs.push(move g)
+	let n = s.first_length(o.span_bc)
+	if n == NONE { fail wrong("cannot read the first barcode of ${o.cells[0]}") }
+	n
+}
+
+/// The files about barcodes, with a list for each piece, the part of their reads to use, and their length; 0 if that is not known before
+/// the run.
+struct Barcodes { span: Piece, len: u64, lists: Vec<Whitelist>, names: Translation }
+
+/// Reads the whitelist and the translation table, and counts how often each known barcode was read. Only for these the length
+/// is found beforehand, as a pipe can be read only once.
+fn Barcodes.prepare(o: Options, mut workers: Vec<Worker>) -> Barcodes
+	needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError }
+{
+	let b = Barcodes { span: o.span_bc.clone(), len: 0, lists: [], names: Translation.none() }
+	if o.cells.len() == 0 || o.whitelist.len() + o.translate.len() == 0 { return b }
+	b.len = barcode_length(o)?
+	if o.whitelist.len() > 0 {
+		o.check_barcode_length(b.len)?
+		b.lists = load_whitelists(o.whitelist, b.len)?
+		count_barcodes(o, mut b.span, mut b.lists, mut workers, b.len)?
+	}
+	if o.translate.len() > 0 { b.names = Translation.load(o.translate, b.len)? }
+	b
+}

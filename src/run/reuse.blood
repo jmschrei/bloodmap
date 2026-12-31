@@ -1,0 +1,451 @@
+/// Runs that take the fragments of earlier runs in place of reads. Of the index only the names and lengths of the sequences are used.
+///
+/// The files are cut into pieces that any thread reads, and the fragments go into the same bins as those that were just mapped, so
+/// that every step after them is the same.
+namespace bloodmap
+
+/// What the lines of a fragment file hold: a barcode if `cells`, and in the field `copies`, counted from 0, how often the fragment
+/// was seen; NONE if they do not say.
+@derive(Copy, Eq)
+struct FragmentForm { cells: bool, copies: u64 }
+
+/// The fields of the number of copies: behind a barcode, and where the fourth field is a name, behind a quality and a strand.
+const CELL_COPIES: u64 = 4
+const BULK_COPIES: u64 = 6
+
+/// The form of the line `d[from..to]`. A line with a strand is of a library without barcodes, as one with three fields is.
+fn FragmentForm.of(path: str, d: [u8], from: u64, to: u64) -> FragmentForm fails { InputError } {
+	let (f, n) = bed_fields(d, from, to)
+	if n < 3 || digits(d, f[1]) == NONE || digits(d, f[2]) == NONE {
+		fail wrong("$path is not a fragment file: lines of a sequence, start, end and, for cells, a barcode and a count, cut by tabs")
+	}
+	let strand = n == BED_FIELDS && f[5].1 == f[5].0 + 1 && (d[f[5].0] == '+' || d[f[5].0] == '-' || d[f[5].0] == '.')
+	if n == 3 || strand {
+		let more = strand && f[5].1 < to
+		return FragmentForm { cells: false, copies: if more { BULK_COPIES } else { NONE } }
+	}
+	if n > CELL_COPIES && digits(d, f[CELL_COPIES]) == NONE {
+		fail wrong("$path is not a fragment file: its fifth column is not the number of copies of a fragment")
+	}
+	FragmentForm { cells: true, copies: if n > CELL_COPIES { CELL_COPIES } else { NONE } }
+}
+
+/// Lines that are enough to tell single reads by their lengths.
+const ENOUGH_LINES: u64 = 100
+
+/// Refuses a text of pairs of mates, as in BEDPE files, whose fourth field is the sequence of the second mate. Returns the length that
+/// more than half of the lines have, as single reads do, or 0.
+fn length_of_reads(path: str, text: [u8]) -> u64 fails { InputError } {
+	let lens: Vec<u64> = []
+	let l = Lines {}
+	while l.step(text) {
+		if is_bed_header(text, l.from, l.to) { continue }
+		let (f, n) = bed_fields(text, l.from, l.to)
+		if n == BED_FIELDS && same_text(text, f[0], f[3]) && digits(text, f[4]) != NONE && digits(text, f[5]) != NONE {
+			fail wrong(one_line("$path holds pairs of mates (BEDPE), not fragments: lines of a sequence, start and end from the first
+				mate to the last"))
+		}
+		let (start, end) = (digits(text, f[1]), digits(text, f[2]))
+		if n >= 3 && start != NONE && end != NONE && end > start { lens.push(end - start) }
+	}
+	if lens.len() < ENOUGH_LINES { return 0 }
+	lens.sort_unstable()
+	let middle = lens[lens.len() / 2]
+	let same: u64 = 0
+	for x in lens { if x == middle { same += 1 } }
+	if 2 * same > lens.len() { middle } else { 0 }
+}
+
+/// Says which files look like single reads.
+fn note_single_reads(paths: [str]) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { InputError } {
+	for path in paths {
+		let len = length_of_reads(path, first_lines(path)?)?
+		if len == 0 { continue }
+		std.sys.Stdio.eprintln(one_line("Note: most lines of $path have $len bases, so they look like single reads, as in tagAlign files,
+			and not like fragments. Both ends of a line count as cuts, but only one end of a read is a cut. Give the reads to bloodmap
+			instead."))
+	}
+}
+
+/// The text at the start of a file of fragments.
+fn first_lines(path: str) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+		std.sys.IoError { kind, .. } => fail wrong("cannot open $path${reason(kind)}")
+	}
+	let kind = try { std.sys.Fs.stat_fd(fd)?.kind } catch { _ => std.sys.FileKind.Other }
+	let head: Vec<u8> = Vec.filled<u8>(BGZF_BLOCK, 0)
+	let got = fd.pread(mut head.view_of_mut(), 0) ?? 0
+	std.sys.Fs.close_quiet(move fd)
+	if kind != std.sys.FileKind.File { fail wrong("$path is not a file; fragments cannot be read from a pipe") }
+	head.truncate(got)
+	first_text(head)
+}
+
+/// Finds the form of the first line of each file, which must be the same in all.
+fn look_at_fragments(paths: [str]) -> FragmentForm needs { std.sys.Fs, std.os.Libc } fails { InputError } {
+	let form = FragmentForm { cells: false, copies: NONE }
+	for i in 0..paths.len() {
+		let path = paths[i]
+		let text = first_lines(path)?
+		let l = Lines {}
+		let found = false
+		while !found && l.step(text) { found = !is_bed_header(text, l.from, l.to) }
+		if !found { fail wrong("$path holds no fragments") }
+		let own = FragmentForm.of(path, text, l.from, l.to)?
+		let _ = length_of_reads(path, text)?
+		if i > 0 && own != form { fail wrong("$path and ${paths[0]} have different columns") }
+		form = own
+	}
+	form
+}
+
+/// Barcodes by number, a part of all that were seen. `starts` has where each begins in `text`, and where the last ends; `slots` is a
+/// hash table of numbers, each one more than the barcode's.
+struct SeenBarcodes { text: Vec<u8> = [], starts: Vec<u32> = [0], slots: Vec<u32> }
+
+/// The parts, a power of two, each used by one thread at a time; and the bits of a code that say which part it is in.
+const SEEN_PARTS: u64 = 1024
+const SEEN_BITS: u64 = 10
+
+/// Barcodes in a part at most, so that a code fits 32 bits.
+const MOST_SEEN: u64 = 4194303
+
+fn SeenBarcodes.new() -> SeenBarcodes { SeenBarcodes { slots: Vec.filled<u32>(64, 0) } }
+
+fn SeenBarcodes.name(s: SeenBarcodes, i: u64) -> [u8] { s.text.view_of()[s.starts[i].to_u64()..s.starts[i + 1].to_u64()] }
+
+/// Spreads a text over 64 bits.
+@inline
+@overflow(wrap)
+fn mix_text(d: [u8]) -> u64 {
+	let (h, at) = (d.len(), 0u64)
+	while at + 8 <= d.len() { h = mix(h ^ std.bytes.load_u64_le(d, at)); at += 8 }
+	while at < d.len() { h = mix(h ^ d[at].to_u64()); at += 1 }
+	mix(h)
+}
+
+/// The number of a barcode, which is added if it is new; NONE if there is no room for it. `hash` is that of `mix_text`.
+@overflow(wrap)
+fn SeenBarcodes.number(mut s: SeenBarcodes, name: [u8], hash: u64) -> u64 {
+	let mask = s.slots.len() - 1
+	let i = hash & mask
+	while s.slots[i] != 0 {
+		let x = s.slots[i].to_u64() - 1
+		if s.name(x) == name { return x }
+		i = (i + 1) & mask
+	}
+	let n = s.starts.len() - 1
+	if n == MOST_SEEN || s.text.len() + name.len() > 4294967295 { return NONE }
+	s.text.push_bytes(name)
+	s.starts.push(s.text.len().to_u32())
+	s.slots[i] = (n + 1).to_u32()
+	if 2 * (n + 1) > mask { s.grow() }
+	n
+}
+
+/// Doubles the hash table.
+@overflow(wrap)
+fn SeenBarcodes.grow(mut s: SeenBarcodes) {
+	let mask = 2 * s.slots.len() - 1
+	let slots: Vec<u32> = Vec.filled<u32>(mask + 1, 0)
+	for x in 0..s.starts.len() - 1 {
+		let i = mix_text(s.name(x)) & mask
+		while slots[i] != 0 { i = (i + 1) & mask }
+		slots[i] = (x + 1).to_u32()
+	}
+	s.slots = move slots
+}
+
+/// A thread's own copy of the barcodes that it met last, as the shared ones are slow to reach while other threads use them. A barcode has
+/// one place, which its hash gives, with room for `RECENT_BYTES`; longer ones are not kept.
+struct RecentBarcodes { text: Vec<u8>, lens: Vec<u8>, codes: Vec<u64> }
+
+const RECENT: u64 = 32768
+const RECENT_BYTES: u64 = 32
+
+fn RecentBarcodes.new() -> RecentBarcodes {
+	RecentBarcodes { text: Vec.filled<u8>(RECENT * RECENT_BYTES, 0), lens: Vec.filled<u8>(RECENT, 0), codes: Vec.filled<u64>(RECENT, 0) }
+}
+
+/// The code of a barcode, which is not empty; NONE if there are too many.
+@overflow(wrap)
+fn RecentBarcodes.code(mut c: RecentBarcodes, name: [u8], seen: [std.sync.Mutex<SeenBarcodes>]) -> u64 {
+	let hash = mix_text(name)
+	let slot = (hash >> 8) & (RECENT - 1)
+	let at = slot * RECENT_BYTES
+	let len = name.len()
+	if c.lens[slot].to_u64() == len && c.text.view_of()[at..at + len] == name { return c.codes[slot] }
+	let part = hash >> (64 - SEEN_BITS)
+	let n = seen[part].with({ mut s => s.number(name, hash) })
+	if n == NONE { return NONE }
+	let code = (n << SEEN_BITS) | part
+	if len <= RECENT_BYTES {
+		for i in 0..len { c.text[at + i] = name[i] }
+		c.lens[slot] = len.to_u8()
+		c.codes[slot] = code
+	}
+	code
+}
+
+/// The text of the barcode with this code.
+fn seen_barcode(seen: [SeenBarcodes], code: u64) -> str { text_of(seen[code & (SEEN_PARTS - 1)].name(code >> SEEN_BITS)) }
+
+/// Samples at most: their numbers are written as two letters of seven bits.
+const MOST_SAMPLES: u64 = 16384
+
+/// What all threads need to read fragments: the files and the sample of each, if there are any, the form of the lines, the sequences,
+/// how to move the ends, the barcodes so far, and the numbers of fragments that were left out as their sequence
+/// is not in the index or they reach over its end.
+struct FragmentReader {
+	paths: Vec<str>, sources: Vec<u64>,
+	form: FragmentForm, lay: Layout, ranks: std.Map<str, u64>, shift: Shift, seen: Vec<std.sync.Mutex<SeenBarcodes>>,
+	unknown: std.sync.Atomic<u64>, outside: std.sync.Atomic<u64>,
+}
+
+/// Where the field that begins at `from` ends.
+@inline(always)
+fn tab_after(d: [u8], from: u64, to: u64) -> u64 {
+	let at = from
+	while at < to && d[at] != TAB { at += 1 }
+	at
+}
+
+/// Takes the fragments of the lines `d[from..to]`. The record of a fragment has its number of copies, at most 255, in the place of its
+/// quality and strand.
+@overflow(wrap)
+fn Worker.read_lines(mut k: Worker, r: FragmentReader, mut recent: RecentBarcodes, file: u64, d: [u8], from: u64, to: u64) {
+	let path = r.paths[file].clone()
+	let own: Vec<u8> = []
+	if r.sources.len() > 0 { own.push((r.sources[file] >> 7).to_u8()); own.push((r.sources[file] & 127).to_u8()) }
+	let whole = if own.len() > 0 { recent.code(own, r.seen) } else { 0 }
+	let last: (u64, u64) = (0, 0)
+	let (seq, unknown, outside) = (NONE, 0u64, 0u64)
+	let at = from
+	while at < to {
+		let end = std.bytes.find_byte(d, at, to, NEWLINE)
+		let begin = at
+		at = end + 1
+		if end > begin && d[end - 1] == '\r' { end -= 1 }
+		if is_bed_header(d, begin, end) { continue }
+		let a = tab_after(d, begin, end)
+		let b = tab_after(d, std.num.min(a + 1, end), end)
+		let c = tab_after(d, std.num.min(b + 1, end), end)
+		let start = if b < end { digits(d, (a + 1, b)) } else { NONE }
+		let stop = if b < end { digits(d, (b + 1, c)) } else { NONE }
+		let code = whole
+		let copies: u64 = 1
+		let bad = start == NONE || stop == NONE || stop <= start
+		if !bad && r.form.cells {
+			let e = tab_after(d, std.num.min(c + 1, end), end)
+			bad = c == end || e == c + 1
+			if !bad {
+				if own.len() > 0 {
+					own.truncate(2)
+					own.push_bytes(d[c + 1..e])
+				}
+				code = recent.code(if own.len() > 0 { own.view_of() } else { d[c + 1..e] }, r.seen)
+				if code == NONE { k.problem = "$path holds more barcodes than can be told apart"; return }
+				if r.form.copies != NONE { copies = if e < end { digits(d, (e + 1, tab_after(d, e + 1, end))) } else { NONE } }
+			}
+		} else if !bad && r.form.copies != NONE {
+			for _i in 0..BULK_COPIES - 3 { c = tab_after(d, std.num.min(c + 1, end), end) }
+			copies = if c < end { digits(d, (c + 1, tab_after(d, c + 1, end))) } else { NONE }
+		}
+		if bad || copies == NONE {
+			k.problem = "$path: not a line like the first one: ${text_of(d[begin..std.num.min(end, begin + 100)])}"
+			return
+		}
+		if !same_text(d, (begin, a), last) {
+			last = (begin, a)
+			seq = r.ranks.lookup(text_of(d[begin..a])) ?? NONE
+		}
+		if seq == NONE { unknown += 1; continue }
+		k.stats.mapped += 1
+		if stop > r.lay.lens[seq] { outside += 1; continue }
+		let (first, len) = r.shift.move_ends(r.lay, seq, r.lay.starts[seq] + start, stop - start, false, true)
+		if len == 0 { k.stats.moved_out += 1; continue }
+		if len > 65535 { k.problem = "$path: a fragment has $len bases; is this a fragment file?"; return }
+		k.out.push((first << 24) | (len << 8) | std.num.min(std.num.max(copies, 1), MOST_COPIES))
+		if r.form.cells || own.len() > 0 { k.out_bc.push(code) }
+	}
+	let _ = r.unknown.fetch_add(unknown, std.sync.Ordering.Relaxed)
+	let _ = r.outside.fetch_add(outside, std.sync.Ordering.Relaxed)
+}
+
+/// What a piece of a file holds beside whole lines: the end of a line that began before it, and the start of one that goes on behind it.
+/// If `inner`, it has no end of a line, and all of it is `head`. `from` and `to` are the bytes that it was made from.
+struct Seam { file: u64, order: u64, from: u64, to: u64, inner: bool, head: Vec<u8> = [], tail: Vec<u8> = [] }
+
+/// Takes the fragments of a text, which begins a file if `first`, and returns the seam.
+@overflow(wrap)
+fn Worker.read_piece(
+	mut k: Worker, r: FragmentReader, mut recent: RecentBarcodes, j: Job, text: [u8], from: u64, to: u64,
+) -> Seam {
+	let s = Seam { file: j.file, order: j.order, from, to, inner: false }
+	let begin: u64 = 0
+	if j.from > 0 {
+		begin = std.bytes.find_byte(text, 0, text.len(), NEWLINE) + 1
+		if begin > text.len() {
+			s.head.push_bytes(text)
+			s.inner = true
+			return s
+		}
+		s.head.push_bytes(text[0..begin])
+	}
+	let end = text.len()
+	while end > begin && text[end - 1] != NEWLINE { end -= 1 }
+	s.tail.push_bytes(text[end..text.len()])
+	k.read_lines(r, mut recent, j.file, text, begin, end)
+	s
+}
+
+/// Reads a plain gzip file, which only one thread can.
+fn Worker.read_gzip(mut k: Worker, r: FragmentReader, mut recent: RecentBarcodes, file: u64) needs { std.sys.Fs } fails { InputError } {
+	let path = r.paths[file].clone()
+	let d = try { std.sys.Fs.read(path)? } catch { _ => fail wrong("cannot read $path") }
+	let dec = gzip_decoder()
+	let text: Vec<u8> = []
+	let at: u64 = 0
+	loop {
+		let ends = at == d.len()
+		if ends { gunzip_rest(mut dec, mut text, path)? } else { gunzip_step(mut dec, d, mut at, mut text, path)? }
+		if !ends && text.len() < JOB_BYTES { continue }
+		let end = text.len()
+		if !ends { while end > 0 && text[end - 1] != NEWLINE { end -= 1 } }
+		k.read_lines(r, mut recent, file, text, 0, end)
+		if ends || k.problem.len() > 0 { return }
+		let rest = text.view_of()[end..text.len()].to_vec()
+		text.clear()
+		text.push_bytes(rest)
+	}
+}
+
+/// Takes the lines that were cut in two, and checks that each piece begins where the one before it ended.
+fn Worker.join_seams(mut k: Worker, r: FragmentReader, mut recent: RecentBarcodes, move seams: Vec<Seam>) {
+	seams.sort_by_key({ s => s.order })
+	let line: Vec<u8> = []
+	for i in 0..seams.len() {
+		let file = seams[i].file
+		let first = i == 0 || seams[i - 1].file != seams[i].file
+		if !first && seams[i - 1].to != seams[i].from { k.problem = "${r.paths[file]}: damaged BGZF block"; return }
+		line.push_bytes(seams[i].head)
+		if seams[i].inner { if i + 1 < seams.len() && seams[i + 1].file == seams[i].file { continue } }
+		k.read_lines(r, mut recent, file, line, 0, line.len())
+		line.clear()
+		line.push_bytes(seams[i].tail)
+		if i + 1 == seams.len() || seams[i + 1].file != seams[i].file {
+			k.read_lines(r, mut recent, file, line, 0, line.len())
+			line.clear()
+		}
+		if k.problem.len() > 0 { return }
+	}
+}
+
+/// Says how many fragments of a file were left out as they reach over an end of their sequence.
+fn note_outside(path: str, outside: u64) needs { std.sys.Stdio } {
+	if outside == 0 { return }
+	std.sys.Stdio.eprintln(one_line("Note: $outside fragments of $path reach over an end of their sequence and were left out. Is the
+		index of the same genome?"))
+}
+
+/// Reads all files into the bins of the workers. Returns the barcodes, whose codes the fragments have.
+fn read_fragments(o: Options, form: FragmentForm, s: Style, mut workers: Vec<Worker>, lay: Layout) -> Vec<SeenBarcodes>
+	needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError }
+{
+	let paths = o.fragments.clone()
+	let (whole, jobs): (Vec<Job>, Vec<Job>) = ([], [])
+	let fds: Vec<i32> = []
+	for i in 0..paths.len() {
+		let fd = try { std.sys.Fs.open(paths[i], std.sys.OpenHow.Read)? } catch { _ => fail wrong("cannot open ${paths[i]}") }
+		let size = std.sys.Fs.size(fd) ?? 0
+		let head: Vec<u8> = Vec.filled<u8>(BGZF_HEADER, 0)
+		head.truncate(fd.pread(mut head.view_of_mut(), 0) ?? 0)
+		let bgzf = bgzf_at(head, 0)
+		let raw = std.os.into_raw(move fd)
+		fds.push(raw)
+		if is_gzip(head) && !bgzf {
+			whole.push(Job { stream: 0, file: i, order: 0, fd: raw, from: 0, to: size, size, bgzf })
+			continue
+		}
+		let at: u64 = 0
+		while at < size {
+			let to = std.num.min(at + JOB_BYTES, size)
+			jobs.push(Job { stream: 0, file: i, order: jobs.len(), fd: raw, from: at, to, size, bgzf })
+			at = to
+		}
+	}
+	let r = FragmentReader {
+		paths: o.fragments.clone(), sources: o.sources.clone(), form, lay: lay.clone(), ranks: sequence_ranks(lay), shift: o.shift,
+		seen: [],
+		unknown: std.sync.Atomic.new<u64>(0), outside: std.sync.Atomic.new<u64>(0),
+	}
+	for _i in 0..SEEN_PARTS { r.seen.push(std.sync.Mutex.new(SeenBarcodes.new())) }
+	let next = std.sync.Atomic.new<u64>(0)
+	let seams: std.sync.Mutex<Vec<Seam>> = std.sync.Mutex.new([])
+	let none = Borders { bounds: [], spans: [] }
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let g = DecodedPiece.new([], 0, 0)
+		let recent = RecentBarcodes.new()
+		let i: u64 = 0
+		while ws[0].claim(next, whole.len() + jobs.len(), mut i) {
+			if i < whole.len() {
+				try { ws[0].read_gzip(r, mut recent, whole[i].file)? } catch {
+					InputError { message } => { ws[0].problem = message.clone() }
+				}
+			} else {
+				let j = jobs[i - whole.len()]
+				let bad = decode_range(j, false, mut ws[0].raw, mut ws[0].scratch, mut ws[0].roll, mut g)
+				if bad.len() > 0 { ws[0].problem = "${paths[j.file]}: $bad"; continue }
+				let seam = ws[0].read_piece(r, mut recent, j, g.text, g.from, g.to)
+				seams.with({ mut x => x.push(move seam) })
+			}
+			ws[0].bin(none, s)
+		}
+	})
+	for raw in fds { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+	let cut = std.sync.Mutex.into_inner(move seams)
+	let recent = RecentBarcodes.new()
+	if first_problem(workers).len() == 0 { workers[0].join_seams(r, mut recent, move cut) }
+	workers[0].bin(none, s)
+	let (unknown, outside) = (r.unknown.load(std.sync.Ordering.Relaxed), r.outside.load(std.sync.Ordering.Relaxed))
+	let out: Vec<SeenBarcodes> = []
+	for x in move r.seen { out.push(std.sync.Mutex.into_inner(move x)) }
+	check_workers(workers)?
+	let stats = Stats {}
+	for i in 0..workers.len() { stats.add(workers[i].stats) }
+	if unknown > 0 && stats.mapped == 0 {
+		fail wrong("no fragment is on a sequence of the index; do both name them alike, such as chr1 and not 1?")
+	}
+	if unknown > 0 { std.sys.Stdio.eprintln("Note: $unknown fragments are on sequences that are not in the index, and were left out.") }
+	note_outside(if paths.len() == 1 { paths[0] } else { "all files" }, outside)
+	note_moved_out(stats.moved_out)
+	out
+}
+
+/// Runs the command `peaks`.
+fn run_fragments(o: Options)
+	needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, InputError }
+{
+	let begun = std.perf.now_ns()
+	let map = std.os.mmap_ro(o.index)?
+	defer std.ReadMap.close(move map)?
+	let d = map.view_of()
+	let old = Layout.read(d, Index.read(d, o.index)?)
+	o.check_files()?
+	let lay = if o.order.len() > 0 { old.arrange(o.order)? } else { move old }
+	let form = look_at_fragments(o.fragments)?
+	note_single_reads(o.fragments)?
+	let workers: Vec<Worker> = []
+	for _i in 0..o.threads { workers.push(Worker.new()) }
+	let style = Style {
+		quality: 0, dedup: o.dedup, cells: form.cells || o.samples.len() > 0, packed: false, even: true, counted: true,
+		copies_known: o.dedup && form.copies != NONE, bc_len: 0, names: Translation.none(),
+		samples: o.samples.clone(), gz: false, tabix: "",
+		marks: CutSettings.load(o, lay)?,
+	}
+	let reading = std.perf.now_ns()
+	style.seen = read_fragments(o, form, style, mut workers, lay)?
+	std.sys.Stdio.eprintln("Read the fragments in ${seconds(reading)}.")
+	let src = ReadSummary { reads: NONE, mapped: NONE, bad_barcodes: NONE, read_len: 0, looks: [] }
+	finish_run(o, mut style, mut workers, Borders { bounds: [], spans: [] }, lay, src, begun)?
+}

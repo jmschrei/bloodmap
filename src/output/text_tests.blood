@@ -1,0 +1,65 @@
+/// Tests of numbers, names and barcodes as text.
+namespace bloodmap
+
+/// The text that a writer leaves at place 3 of a buffer of dots, up to the place it returns, and what follows.
+fn files_written(out: [u8], to: u64) -> str fails { std.Malformed } {
+	assert out[2] == '.'
+	std.text.from_utf8_slice(out[3..to])?
+}
+
+test "numbers of every length" {
+	let t = Digits.new()
+	let ten: u64 = 1
+	for _i in 0..10u64 {
+		for x in [ten - 1, ten, ten + 1, 2 * ten + 7, 9 * ten] {
+			let out = Vec.filled<u8>(20, '.')
+			let to = put_number(t, mut out, 3, x)
+			assert files_written(out, to)? == "$x"
+			assert out[to] == '.'
+		}
+		ten *= 10
+	}
+}
+
+test "every pair of digits" {
+	let t = Digits.new()
+	for x in 0..100u64 {
+		let out = Vec.filled<u8>(20, '.')
+		let to = put_number(t, mut out, 3, 700 + x)
+		assert files_written(out, to)? == "${700 + x}"
+	}
+}
+
+test "barcodes have their first base in the highest bits" {
+	let t = Digits.new()
+	let out = Vec.filled<u8>(40, '.')
+	assert put_barcode(t, mut out, 3, 0b00_01_10_11_11, 5) == 8
+	assert files_written(out, 8)? == "ACGTT"
+}
+
+test "barcodes of every length" (seed: u64) {
+	let t = Digits.new()
+	let r = std.tape.fresh(seed)
+	for len in 1..33u64 {
+		let code: u64 = 0
+		let want = ""
+		for _i in 0..len {
+			let c = r.pick(4)
+			code = (code << 2) | c
+			want.push(["A", "C", "G", "T"][c])
+		}
+		let out = Vec.filled<u8>(48, '.')
+		let to = put_barcode(t, mut out, 3, code, len)
+		assert to == 3 + len
+		assert files_written(out, to)? == want
+		assert out[to + 3] == '.'
+	}
+}
+
+test "a text is copied" {
+	let out = Vec.filled<u8>(9, '.')
+	assert put_text(mut out, 3, std.bytes.of_str("chr1")) == 7
+	assert files_written(out, 7)? == "chr1"
+	assert out[7] == '.'
+	assert put_text(mut out, 3, []) == 3
+}

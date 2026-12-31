@@ -1,0 +1,80 @@
+/// The parts of a read to use, as --read-format gives them.
+namespace bloodmap
+
+/// Ranges of a sequence line to use, as given by --read-format. `to` is inclusive; -1 means
+/// the end of the line. A negative `from` counts bases from the end.
+struct Piece { from: Vec<i64>, to: Vec<i64>, minus: bool }
+
+fn Piece.whole() -> Piece { Piece { from: [0], to: [-1], minus: false } }
+
+/// True when the whole line is used as it is.
+fn Piece.plain(s: Piece) -> bool { s.from.len() == 1 && s.from[0] == 0 && s.to[0] == -1 && !s.minus }
+
+/// Parses `r1:0:-1,r2:0:-1:-,bc:0:15`. Pieces of the same sequence are joined in order.
+fn Options.read_format(mut o: Options, text: str) fails { InputError } {
+	let fresh: [bool; 3] = [true, true, true]
+	let strands: [str; 3] = ["", "", ""]
+	for piece in text.split(",") {
+		let p = piece.split(":")
+		let which: u64 = if p[0] == "r1" { 0 } else if p[0] == "r2" { 1 } else if p[0] == "bc" { 2 } else { 3 }
+		if which == 3 || p.len() < 3 || p.len() > 4 {
+			fail wrong("cannot read the format '$piece'; it should look like bc:0:15 or r1:0:-1:-")
+		}
+		let from = std.text.parse_i64(p[1]) ?? -9
+		let to = std.text.parse_i64(p[2]) ?? -9
+		if from < 0 || to < -1 || (to >= 0 && to < from) { fail wrong("the range in '$piece' is not valid") }
+		if p.len() == 4 && p[3] != "+" && p[3] != "-" { fail wrong("the strand in '$piece' must be + or -") }
+		let s = if which == 0 { o.span1.clone() } else if which == 1 { o.span2.clone() } else { o.span_bc.clone() }
+		if fresh[which] { s = Piece { from: [], to: [], minus: false } }
+		fresh[which] = false
+		s.from.push(from)
+		s.to.push(to)
+		if p.len() == 4 {
+			if strands[which].len() > 0 && strands[which] != p[3] {
+				fail wrong("the parts of ${p[0]} in '$text' must have the same strand")
+			}
+			strands[which] = p[3].clone()
+			s.minus = p[3] == "-"
+		}
+		if which == 0 { o.span1 = move s } else if which == 1 { o.span2 = move s } else { o.span_bc = move s }
+	}
+}
+
+/// Takes the place of the barcodes from the kit. Those of 10x's multiome kit follow a spacer of 8 bases, which some sequencers skip,
+/// so they are the last 16 bases. Whether barcodes are reverse complements depends on the sequencer; the whitelist shows it.
+fn Options.find_barcodes(mut o: Options) fails { InputError } {
+	if o.cells.len() == 0 { fail wrong("--chemistry needs barcode files (-b)") }
+	if !o.span_bc.plain() { fail wrong("--chemistry and the part for barcodes in --read-format both say where the barcodes are; give one") }
+	let (from, to, len): (Vec<i64>, Vec<i64>, u64) = match o.kit {
+		"10x-atac" => ([0], [15], 16),
+		"10x-multiome" => ([-16], [-1], 16),
+		"share-seq" => ([15, 53, 91], [22, 60, 98], 24),
+		_ => fail wrong("--chemistry knows 10x-atac, 10x-multiome and share-seq, not '${o.kit}'; --read-format can describe others"),
+	}
+	o.span_bc = Piece { from: move from, to: move to, minus: false }
+	o.kit_len = len
+}
+
+/// Cuts the ranges out of `d[at..at + len]` into `out`; `bases` says to complement on the
+/// minus strand, which qualities do not want.
+fn Piece.cut(s: Piece, d: [u8], at: u64, len: u64, bases: bool, mut out: Vec<u8>) {
+	out.clear()
+	for i in 0..s.from.len() {
+		let from = if s.from[i] < 0 { len - std.num.min((0 - s.from[i]).to_u64(), len) } else { std.num.min(s.from[i].to_u64(), len) }
+		let to = if s.to[i] < 0 { len } else { std.num.min(s.to[i].to_u64() + 1, len) }
+		if to > from { out.push_bytes(d[at + from..at + to]) }
+	}
+	if !s.minus { return }
+	let n = out.len()
+	for i in 0..n / 2 {
+		let x = out[i]
+		out[i] = out[n - 1 - i]
+		out[n - 1 - i] = x
+	}
+	if bases {
+		for i in 0..n {
+			let c = out[i] & 223
+			out[i] = if c == 65 { 84 } else if c == 67 { 71 } else if c == 71 { 67 } else if c == 84 { 65 } else { 78 }
+		}
+	}
+}

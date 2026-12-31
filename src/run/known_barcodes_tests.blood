@@ -1,0 +1,176 @@
+/// Tests of the look at the barcodes before a run.
+namespace bloodmap
+
+/// Runs `Barcodes.prepare` on files with these barcodes, lists and translations in a new folder.
+fn run_prepare(o: Options, reads: [str], list: str, names: str) -> (str, Barcodes, str)
+	needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed }
+{
+	let t = std.r#test.TempDir.new()?
+	let at = t.path().clone()
+	defer std.r#test.TempDir.close(move t)?
+	let p = o.clone()
+	for i in 0..reads.len() {
+		let text = ""
+		for x in reads[i].split(" ") { if x.len() > 0 { text.push(run_record("r", x)) } }
+		std.sys.write_text("$at/b$i.fq", text)?
+		p.cells.push("$at/b$i.fq")
+	}
+	if list.len() > 0 { std.sys.write_text("$at/list", list)?; p.whitelist.push("$at/list") }
+	if names.len() > 0 { std.sys.write_text("$at/names", names)?; p.translate = "$at/names" }
+	let workers: Vec<Worker> = [Worker.new(), Worker.new()]
+	let none = Barcodes { span: Piece.whole(), len: 0, lists: [], names: Translation.none() }
+	provide { std.sys.Stdio.Capture } {
+		let (says, b) = try { ("", Barcodes.prepare(p, mut workers)?) } catch {
+			InputError { message } => (message.replace(at, "."), move none)
+		}
+		for k in workers { assert k.keys.len() == 0 || says.len() > 0 }
+		(says, move b, std.sys.Stdio.Capture.stderr_text()?)
+	}
+}
+
+/// How often the barcode was read.
+fn run_count(w: Whitelist, bases: str) -> u64 {
+	let at = w.find(run_code(bases, bases.len()))
+	if at == NONE { NONE } else { w.counts[at] }
+}
+
+test "lengths of barcodes that can be used" {
+	let o = Options.new()
+	o.check_barcode_length(1)?
+	o.check_barcode_length(32)?
+	for n in [0u64, 33] { assert cli_said(try o.check_barcode_length(n)) == "barcodes must be 1 to 32 bases long" }
+	assert cli_said(try o.check_barcode_length(NONE)) == "malformed record near number 1"
+	o.kit = "10x-atac"
+	o.kit_len = 16
+	o.check_barcode_length(16)?
+	assert cli_said(try o.check_barcode_length(9))
+		== "the reads of -b are too short for 10x-atac: the first gives 9 bases of a barcode, not 16"
+}
+
+test "known barcodes are counted over all files" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let reads = ["ACGTACGT ACGTACGT GGGGCCCC ACGTNCGT", "", "ACGTACGT ACGTACGTA ACGTACGA"]
+		let (says, b, notes) = run_prepare(Options.new(), reads, "ACGTACGT\nGGGGCCCC\nTTTTAAAA\n", "")?
+		assert says == "" && b.len == 8 && b.lists.len() == 1 && !b.span.minus && b.names.len == 0
+		assert run_count(b.lists[0], "ACGTACGT") == 3 && run_count(b.lists[0], "GGGGCCCC") == 1 && run_count(b.lists[0], "TTTTAAAA") == 0
+		assert notes == "Counted known barcodes among 7 reads: 4.\n"
+	}
+}
+
+test "barcodes in pieces count for each piece, if all of them are known" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let o = Options.new()
+		o.span_bc = Piece { from: [0, 6], to: [3, 9], minus: false }
+		let (says, b, notes) = run_prepare(o, ["ACGTAACCCC CCCCAAACGT ACGTAACCCG CCCCAACCCC"], "ACGT\nCCCC\n", "")?
+		assert says == "" && b.len == 8 && b.lists.len() == 2 && notes == "Counted known barcodes among 4 reads: 3.\n"
+		assert run_count(b.lists[0], "ACGT") == 1 && run_count(b.lists[0], "CCCC") == 2
+		assert run_count(b.lists[1], "ACGT") == 1 && run_count(b.lists[1], "CCCC") == 2
+	}
+}
+
+test "barcodes that match as reverse complements are turned round" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let (says, b, notes) = run_prepare(Options.new(), ["GGTTTTTT GGTTTTTT"], "AAAAAACC\nCCAAAAAA\n", "")?
+		assert says == "" && b.span.minus && run_count(b.lists[0], "AAAAAACC") == 2
+		let turned = "Note: the barcodes match the whitelist as reverse complements, and are read so."
+		assert notes == "$turned\nCounted known barcodes among 2 reads: 2.\n"
+		let o = Options.new()
+		o.span_bc.minus = true
+		let (_s, c, _n) = run_prepare(o, ["GGTTTTTT GGTTTTTT"], "GGTTTTTT\n", "")?
+		assert !c.span.minus && run_count(c.lists[0], "GGTTTTTT") == 2
+	}
+}
+
+test "one known barcode in 20 is enough, and fewer only by force" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let reads = "ACGTAAAA"
+		for _i in 0..19u64 { reads.push(" CCCCCCCC") }
+		let (says, b, _n) = run_prepare(Options.new(), [reads.clone()], "ACGTAAAA\n", "")?
+		assert says == "" && !b.span.minus && run_count(b.lists[0], "ACGTAAAA") == 1
+		let (turned, c, _m) = run_prepare(Options.new(), [reads.clone()], "TTTTACGT\n", "")?
+		assert turned == "" && c.span.minus && run_count(c.lists[0], "TTTTACGT") == 1
+		reads.push(" CCCCCCCC")
+		for list in ["ACGTAAAA\n", "TTTTACGT\n"] {
+			let (few, _b, _n) = run_prepare(Options.new(), [reads.clone()], list, "")?
+			assert few.starts_with("less than 5% of the barcodes are in the whitelist, also as reverse complements;")
+		}
+		let o = Options.new()
+		o.force = true
+		let (forced, d, notes) = run_prepare(o, [reads.clone()], "ACGTAAAA\n", "")?
+		assert forced == "" && !d.span.minus && run_count(d.lists[0], "ACGTAAAA") == 1
+		assert notes == "Note: less than 5% of the barcodes are in the whitelist.\nCounted known barcodes among 21 reads: 1.\n"
+	}
+}
+
+test "a table of new names is read, and without files about barcodes nothing is looked up" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let (says, b, notes) = run_prepare(Options.new(), ["ACGTACGT"], "", "one\tACGT\n")?
+		assert says == "" && b.len == 8 && b.names.len == 4 && b.lists.len() == 0 && notes == ""
+		let o = Options.new()
+		o.span_bc.minus = true
+		let (_s, c, _n) = run_prepare(o, ["ACGTACGT"], "", "")?
+		assert c.len == 0 && c.span.minus
+		let (_t, d, _m) = run_prepare(o, [], "ACGT\n", "")?
+		assert d.len == 0
+	}
+}
+
+test "barcodes that cannot be read" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let long = "ACGTACGTACGTACGTACGTACGTACGTACGTA"
+		assert run_prepare(Options.new(), [long], "ACGT\n", "")?.0 == "barcodes must be 1 to 32 bases long"
+		assert run_prepare(Options.new(), [""], "ACGT\n", "")?.0 == "cannot read the first barcode of ./b0.fq"
+		assert run_prepare(Options.new(), ["ACGTA"], "ACGT\n", "")?.0.contains("of 4 bases, but the reads have barcodes of 5")
+	}
+}
+
+test "a malformed record among the barcodes is a problem" {
+	provide { std.sys.MemFs } {
+		let k = Worker.new()
+		let s = run_stream("b", ["${run_record("1", "ACGT")}@2\nACGT\n-\nIIII\n"])
+		let lists = [run_list("ACGT\n")?]
+		k.look_up(s, 0, 1, Piece.whole(), lists, 4)
+		assert k.problem == "" && k.keys.len() == 1
+		k.look_up(s, 1, 1, Piece.whole(), lists, 4)
+		assert k.problem == ""
+		k.look_up(s, 1, 2, Piece.whole(), lists, 4)
+		assert k.problem == "malformed barcode record"
+	}
+}
+
+test "barcodes are looked up from any record on, and problems are passed on" {
+	provide { std.sys.MemFs, std.tasks.PoolTasks } {
+		let text = ""
+		for i in 0..2000u64 { text.push(run_record("r", if i % 5 == 0 { "ACGT" } else { "CCCC" })) }
+		let lists = [run_list("ACGT\n")?]
+		let w: Vec<Worker> = [Worker.new(), Worker.new()]
+		let s = run_stream("b", [text.clone()])
+		assert find_known(mut w, s, 0, 2000, Piece.whole(), lists, 4)? == 400
+		assert find_known(mut w, s, 1001, 2000, Piece.whole(), lists, 4)? == 199
+		assert find_known(mut w, s, 1000, 1003, Piece.whole(), lists, 4)? == 1
+		text.push("@x\nACGT\n-\nIIII\n")
+		let bad = run_stream("b", [text])
+		assert cli_said(try find_known(mut w, bad, 0, 2001, Piece.whole(), lists, 4)) == "malformed barcode record"
+	}
+}
+
+test "barcodes in gzip files are counted by one thread, which reports damage" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let t = std.r#test.TempDir.new()?
+		let at = t.path().clone()
+		defer std.r#test.TempDir.close(move t)?
+		std.sys.Fs.write("$at/b.gz", std.compress.gzip.compress(std.bytes.of_str(run_record("r", "ACGT"))))?
+		std.sys.write_text("$at/list", "ACGT\n")?
+		let o = Options.new()
+		o.cells = ["$at/b.gz", "$at/b.gz"]
+		o.whitelist = ["$at/list"]
+		let w: Vec<Worker> = [Worker.new()]
+		provide { std.sys.Stdio.Capture } {
+			let b = Barcodes.prepare(o, mut w)?
+			assert run_count(b.lists[0], "ACGT") == 2
+			std.sys.Fs.write("$at/bad.gz", std.compress.gzip.compress(b"@r\nACGT\n+\nIIII\n").view_of()[0..20].to_vec())?
+			o.cells = ["$at/b.gz", "$at/bad.gz"]
+			assert cli_said(try Barcodes.prepare(o, mut w)).starts_with("$at/bad.gz: ")
+		}
+	}
+}

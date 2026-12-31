@@ -1,0 +1,198 @@
+/// Tests of the counts of cuts by where they lie.
+namespace bloodmap
+
+test "fragments below 150 bases have no nucleosome, those of 151 to 300 have one" {
+	assert is_free(0) && is_free(149) && !is_free(150)
+	assert !is_mono(150) && is_mono(151) && is_mono(300) && !is_mono(301)
+}
+
+/// Whether each fragment, in turn, makes a place crowded: over its first base there are now three, and over the base before were not.
+fn zones_crowded(fragments: [(u64, u64)]) -> Vec<bool> {
+	let out: Vec<bool> = []
+	for i in 0..fragments.len() {
+		let (over, before) = (1u64, 0u64)
+		let start = fragments[i].0
+		for j in 0..i {
+			if fragments[j].1 > start { over += 1 }
+			if fragments[j].0 < start && fragments[j].1 >= start { before += 1 }
+		}
+		out.push(over == 3 && before < 3)
+	}
+	out
+}
+
+test "a place is crowded where a third fragment begins over two others" (seed: u64) {
+	let r = seed
+	let fragments: Vec<(u64, u64)> = []
+	for x in signal_sorted(mut r, 200, 10, 1000) { fragments.push((2 * x, 2 * x + 1 + 2 * signal_random(mut r, 15))) }
+	let want = zones_crowded(fragments)
+	let ends = LastEnds {}
+	for i in 0..200u64 { assert ends.add(fragments[i].0, fragments[i].1) == want[i] }
+}
+
+test "a fragment that begins where one of three ends does not make another crowded place" {
+	let x = LastEnds {}
+	assert !x.add(5, 10) && !x.add(5, 30) && x.add(5, 30) && !x.add(10, 30)
+	let y = LastEnds {}
+	assert !y.add(5, 10) && !y.add(6, 10) && !y.add(10, 20)
+}
+
+test "the figures of cells and zones are joined one by one" {
+	let a = CellPlaces { cuts: ZoneCuts { all: 1, in_peaks: 2, near_tss: 3, in_flanks: 4 }, free: 5, mono: 6, crowded: 7 }
+	let one = a
+	a.join(one)
+	a.join(one)
+	assert a.cuts.all == 3 && a.cuts.in_peaks == 6 && a.cuts.near_tss == 9 && a.cuts.in_flanks == 12
+	assert a.free == 15 && a.mono == 18 && a.crowded == 21
+}
+
+test "counts of threads are joined item by item" {
+	let (a, b) = (CutPlaces.new(2, 3, 2), CutPlaces.new(2, 3, 2))
+	assert a.around_tss == [0, 0, 0, 0, 0, 0] && a.in_regions == [0, 0] && a.cells.len() == 2 && a.ends.len() == 2
+	b.library.all = 4
+	b.cells[1].free = 5
+	b.around_tss[5] = 6
+	b.in_regions[1] = 7
+	a.join(b)
+	a.join(b)
+	assert a.library.all == 8 && a.cells[0].free == 0 && a.cells[1].free == 10 && a.around_tss[5] == 12 && a.in_regions == [0, 14]
+}
+
+/// What a cut at `x` counts for, by the definitions: any but the first sequence, peaks, 50 bases around start sites, and the 100
+/// outermost of the 2000 bases on both sides of them.
+fn zones_weight(lay: Layout, peaks: [Peak], sites: [u64], x: u64) -> ZoneCuts {
+	let w = ZoneCuts {}
+	let low = lay.starts[1] + ORIGIN
+	if x < low || x >= low + lay.lens[1] { return w }
+	w.all = 1
+	for p in peaks { if x >= p.start && x < p.end { w.in_peaks = 1 } }
+	for s in sites {
+		let far = if x > s { x - s } else { s - x }
+		if s < low { continue }
+		if far <= 50 { w.near_tss += 1 }
+		if far > 1900 && far <= 2000 { w.in_flanks += 1 }
+	}
+	w
+}
+
+test "zones weigh each base by all regions that hold it" (seed: u64) {
+	let r = seed
+	let lay = signal_layout(["chrM", "a"], [600, 5000])
+	let (mito, low) = (lay.starts[0] + ORIGIN, lay.starts[1] + ORIGIN)
+	let peaks: Vec<Peak> = [Peak { start: mito + 5, end: mito + 50, summit: mito + 20 }]
+	let sites: Vec<u64> = []
+	let at = low
+	for _i in 0..6u64 {
+		let start = at + signal_random(mut r, 500)
+		at = start + 1 + signal_random(mut r, 300)
+		peaks.push(Peak { start, end: at, summit: start })
+		sites.push(low + signal_random(mut r, 5000))
+	}
+	sites.push(low)
+	sites.push(low + 4999)
+	sites.sort_u64()
+	let z = Zones.of(lay, 0, peaks, sites)
+	assert z.starts[0] == 0
+	for i in 1..z.starts.len() { assert z.starts[i - 1] < z.starts[i] }
+	let p: u64 = 0
+	for x in [0u64, mito - 1, mito, mito + 30, mito + 599, low - 1, low + 4999, low + 5000, low + 90000] {
+		let (got, want) = (z.weights[z.find(0, x)], zones_weight(lay, peaks, sites, x))
+		assert got.all == want.all && got.in_peaks == want.in_peaks && got.near_tss == want.near_tss && got.in_flanks == want.in_flanks
+	}
+	for x in low..low + 5000 {
+		p = z.find(p, x)
+		let (got, want) = (z.weights[p], zones_weight(lay, peaks, sites, x))
+		assert got.all == want.all && got.in_peaks == want.in_peaks && got.near_tss == want.near_tss && got.in_flanks == want.in_flanks
+	}
+}
+
+test "the zone of a place is found from any other" (seed: u64) {
+	let r = seed
+	let starts = signal_sorted(mut r, 60, 0, 300)
+	starts[0] = 0
+	starts.dedup()
+	for _i in 0..500u64 {
+		let x = signal_random(mut r, 320)
+		let want: u64 = 0
+		for i in 0..starts.len() { if starts[i] <= x { want = i } }
+		assert zone_of(starts, signal_random(mut r, starts.len()), x) == want
+	}
+}
+
+test "cuts are counted by their distance from each start site near them" (seed: u64) {
+	let r = seed
+	let (cuts, places) = (signal_sorted(mut r, 80, 1000, 300), signal_sorted(mut r, 12, 990, 320))
+	let (sites, around, want): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], Vec.filled<u64>(40, 0), Vec.filled<u64>(40, 0))
+	for x in places { sites.push(pack_site(x, false)) }
+	count_around_tss(cuts, sites, 20, mut around)
+	for x in cuts { for at in places { if x + 20 > at && x < at + 20 { want[x + 20 - at] += 1 } } }
+	assert around == want
+}
+
+test "distances from a start site on the minus strand run the other way" {
+	let around = Vec.filled<u64>(40, 0)
+	count_around_tss([995, 1005], [pack_site(1000, true)], 20, mut around)
+	let at: Vec<u64> = []
+	for i in 0..40u64 { for _k in 0..around[i] { at.push(i) } }
+	assert at.len() == 2 && at[1] == at[0] + 10
+	let one = Vec.filled<u64>(40, 0)
+	count_around_tss([1005], [pack_site(1000, true)], 20, mut one)
+	assert one[at[0]] == 1
+}
+
+/// Settings with start sites and two kinds of regions on the only sequence, and its zones without peaks.
+fn zones_case(lay: Layout) -> (CutSettings, Zones) {
+	let s = signal_settings()
+	let at = lay.starts[0] + ORIGIN
+	s.tss = [at + 3000]
+	s.stranded_tss = [pack_site(at + 3000, false)]
+	s.regions = [Areas { starts: [at + 100, at + 300], ends: [at + 200, at + 400] }, Areas { starts: [at + 390], ends: [at + 391] }]
+	let z = Zones.of(lay, NONE, [], s.tss)
+	(s, z)
+}
+
+test "the library's cuts are counted at starts and at ends, in zones, around start sites and in regions" {
+	let lay = signal_layout(["a"], [6000])
+	let at = lay.starts[0] + ORIGIN
+	let (s, z) = zones_case(lay)
+	let ends: Vec<u64> = [at + 199, at + 200, at + 390, at + 5500]
+	let c = Cuts.pack(0, [at + 99, at + 100, at + 390, at + 3000, at + 3050, at + 3051], mut ends)
+	let out = CutPlaces.new(0, TSS_REACH, 2)
+	let m = CutCollector.new()
+	m.count_library(c, s, z, TSS_REACH, mut out)
+	assert out.library.all == 10 && out.library.near_tss == 2 && out.library.in_flanks == 0
+	assert out.in_regions == [4, 2]
+	let sum: u64 = 0
+	for n in out.around_tss { sum += n }
+	let none: Vec<u64> = []
+	m.count_library(Cuts.pack(1, [at + 5], mut none), s, z, TSS_REACH, mut out)
+	assert out.library.all == 11
+	assert sum == 3 && out.around_tss[2000] == 1 && out.around_tss[2050] == 1 && out.around_tss[2051] == 1
+}
+
+test "cells with a track have their cuts and fragments counted, others not" {
+	let lay = signal_layout(["a", "chrM"], [6000, 600])
+	let (at, mito) = (lay.starts[0], lay.starts[1].to_u32())
+	let s = signal_settings()
+	let z = Zones.of(lay, 1, [Peak { start: at + ORIGIN + 100, end: at + ORIGIN + 200, summit: at + ORIGIN + 150 }], [])
+	let slots = BarcodeCounts.new(8)
+	slots.add(70, 1)
+	slots.add(80, 0)
+	let a = at.to_u32()
+	let places: Vec<u32> = [a + 100, a + 101, a + 102, a + 102, a + 900, a + 2000, mito + 5]
+	let codes: Vec<u32> = [70, 70, 70, 99, 70, 80, 70]
+	let c = Cuts { bin: 4 << SPLIT_BITS, n: 0, places: move places, lens: [100, 150, 200, 100, 301, 100, 50], codes: move codes }
+	let out = CutPlaces.new(2, 1, 0)
+	out.count_cells(c, s, z, slots)
+	assert out.cells[1].cuts.all == 8 && out.cells[1].cuts.in_peaks == 4
+	assert out.cells[1].free == 1 && out.cells[1].mono == 1 && out.cells[1].crowded == 1
+	assert out.cells[0].cuts.all == 2 && out.cells[0].free == 1 && out.cells[0].crowded == 0
+	let next = Cuts { bin: 5 << SPLIT_BITS, n: 0, places: [a + 102], lens: [100], codes: [70] }
+	out.count_cells(next, s, z, slots)
+	assert out.cells[1].crowded == 1 && out.cells[1].free == 2
+	out.count_cells(Cuts { bin: 5 << SPLIT_BITS, n: 0, places: [a + 2000, a + 2001], lens: [100, 100], codes: [80, 80] }, s, z, slots)
+	assert out.cells[0].crowded == 0
+	s.single = true
+	out.count_cells(next, s, z, slots)
+	assert out.cells[1].cuts.all == 11 && out.cells[1].free == 2
+}

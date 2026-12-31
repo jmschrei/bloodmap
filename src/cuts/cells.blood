@@ -1,0 +1,331 @@
+/// Tracks per cell or group of cells: their cuts at each base, or in each peak.
+namespace bloodmap
+
+/// The tracks of cells, or of groups of cells. `slots` has the number of the track of each barcode in place of a count.
+/// For each track there are its name, its fragments and the first part of its JSON object.
+struct CellTracks { slots: BarcodeCounts, names: Vec<str> = [], fragments: Vec<u64> = [], heads: Vec<str> = [] }
+
+fn CellTracks.none() -> CellTracks { CellTracks { slots: BarcodeCounts.new(1024) } }
+
+/// The fragments of each barcode over all threads.
+fn count_fragments(workers: [Worker]) -> BarcodeCounts {
+	let all = BarcodeCounts.new(1024)
+	for w in workers {
+		for j in 0..w.cuts.fragments.keys.len() {
+			let code = w.cuts.fragments.keys[j]
+			if code != NONE { all.add(code, w.cuts.fragments.counts[j]) }
+		}
+	}
+	all
+}
+
+/// Bins of the histogram of barcodes per factor of ten in fragments, and the bins on each side that one is averaged with.
+const CELL_BINS: u64 = 20
+const CELL_SMOOTH: u64 = 2
+
+/// Fewer fragments never make a cell, and what is asked for where cells do not stand out.
+const LEAST_CELL: u64 = 10
+const USUAL_CELL: u64 = 1000
+
+/// The sum of a histogram over bin `i` and its neighbours.
+fn around_bin(x: [u64], i: u64) -> u64 {
+	let sum: u64 = 0
+	for k in i - CELL_SMOOTH..i + CELL_SMOOTH + 1 { sum += x[k] }
+	sum
+}
+
+/// The fewest fragments of a cell. Of the barcodes by the logarithm of their fragments, cells are the hill with the most fragments,
+/// and the limit is where barcodes are rarest below it. 0 if they are not half as frequent there.
+@overflow(wrap)
+fn BarcodeCounts.find_cells(c: BarcodeCounts) -> u64 {
+	let bins = 20 * CELL_BINS
+	let barcodes: Vec<u64> = Vec.filled<u64>(bins, 0)
+	let fragments: Vec<u64> = Vec.filled<u64>(bins, 0)
+	for j in 0..c.keys.len() {
+		if c.keys[j] == NONE || c.counts[j] == 0 { continue }
+		let b = CELL_SMOOTH + (std.f64.log10(c.counts[j].to_f64()) * CELL_BINS.to_f64()).to_u64()
+		barcodes[b] += 1
+		fragments[b] += c.counts[j]
+	}
+	let first = CELL_SMOOTH + CELL_BINS
+	let top = first
+	for i in first..bins - CELL_SMOOTH { if around_bin(fragments, i) > around_bin(fragments, top) { top = i } }
+	let valley = top
+	for d in 0..top - first + 1 { if around_bin(barcodes, top - d) < around_bin(barcodes, valley) { valley = top - d } }
+	if 2 * around_bin(barcodes, valley) > around_bin(barcodes, top) || around_bin(barcodes, top) == 0 { return 0 }
+	std.num.max(std.f64.ceil(std.f64.pow(10.0, (valley - CELL_SMOOTH).to_f64() / CELL_BINS.to_f64())).to_u64(), LEAST_CELL)
+}
+
+/// The limit to use for the fewest fragments of a cell, with a line in the log if it was found. `place` names the sample in it.
+fn Options.cell_limit(o: Options, counts: BarcodeCounts, place: str) -> u64 needs { std.sys.Stdio } {
+	if o.cell_least > 0 { return o.cell_least }
+	let found = counts.find_cells()
+	if found == 0 {
+		std.sys.Stdio.eprintln(one_line("Note: cells$place do not stand out from the background, so barcodes with $USUAL_CELL fragments are
+			taken for cells; --min-cell-fragments sets another limit."))
+		return USUAL_CELL
+	}
+	let n: u64 = 0
+	for j in 0..counts.keys.len() { if counts.keys[j] != NONE && counts.counts[j] >= found { n += 1 } }
+	std.sys.Stdio.eprintln("Found $n cells$place, the barcodes with at least $found fragments.")
+	found
+}
+
+/// The limits for each sample, or a single one if there are none.
+fn Options.cell_limits(o: Options, s: Style, counts: BarcodeCounts) -> Vec<u64> needs { std.sys.Stdio } {
+	if s.samples.len() == 0 { return [o.cell_limit(counts, "")] }
+	let parts: Vec<BarcodeCounts> = []
+	for _x in s.samples { parts.push(BarcodeCounts.new(1024)) }
+	for j in 0..counts.keys.len() {
+		if counts.keys[j] != NONE { parts[s.sample_of(counts.keys[j])].add(counts.keys[j], counts.counts[j]) }
+	}
+	let out: Vec<u64> = []
+	for i in 0..parts.len() { out.push(o.cell_limit(parts[i], " in ${s.samples[i]}")) }
+	out
+}
+
+/// Which sample a barcode from a file is of.
+fn Style.sample_of(s: Style, code: u64) -> u64 {
+	let x = s.seen[code & (SEEN_PARTS - 1)].name(code >> SEEN_BITS)
+	(x[0].to_u64() << 7) | x[1].to_u64()
+}
+
+/// A barcode as it is written, after translation; none if it is missing from the translation table.
+fn Style.barcode_text(s: Style, number: u64, digits: Digits) -> Option<str> {
+	if s.samples.len() > 0 {
+		let (own, name) = (seen_barcode(s.seen, number), s.samples[s.sample_of(number)].clone())
+		return .Some(if own.len() > 2 { "${name}_${own[2..own.len()]}" } else { name })
+	}
+	if s.seen.len() > 0 { return .Some(seen_barcode(s.seen, number)) }
+	let code = if s.long_codes.len() > 0 { s.long_codes[number] } else { number }
+	if s.names.len > 0 { return s.names.text(code, s.bc_len) }
+	let text: Vec<u8> = Vec.filled<u8>(64, 0)
+	let len = put_barcode(digits, mut text.view_of_mut(), 0, code, s.bc_len)
+	.Some(std.text.from_utf8_lossy(text.view_of()[0..len]))
+}
+
+/// Sorts the codes of barcodes from a file by their texts, as others are by their bases.
+fn sort_by_name(seen: [SeenBarcodes], mut codes: Vec<u64>) {
+	let named: Vec<(str, u64)> = []
+	for x in codes { named.push((seen_barcode(seen, x), x)) }
+	named.sort_unstable()
+	for i in 0..codes.len() { codes[i] = named[i].1 }
+}
+
+/// The tracks of the barcodes of --cell-groups, or of their groups if `grouped`. Without that file all barcodes
+/// with enough of the fragments in `counts` get a track, in the order of their sequences: `least` is one limit, or has one for each
+/// sample.
+fn CellTracks.of(s: Style, counts: BarcodeCounts, least: [u64], grouped: bool) -> CellTracks fails { InputError } {
+	let list = s.marks.cell_list
+	let listed = list.names.len() > 0
+	let codes: Vec<u64> = []
+	for j in 0..counts.keys.len() {
+		if counts.keys[j] == NONE { continue }
+		let limit = least[if least.len() > 1 { s.sample_of(counts.keys[j]) } else { 0 }]
+		if counts.counts[j] >= limit { codes.push(counts.keys[j]) }
+	}
+	if s.seen.len() > 0 { sort_by_name(s.seen, mut codes) } else { codes.sort_u64() }
+	let c = CellTracks.none()
+	if grouped { c.names = list.group_names.clone() } else if listed { c.names = list.names.clone() }
+	c.fragments = Vec.filled<u64>(c.names.len(), 0)
+	let members: Vec<u64> = Vec.filled<u64>(c.names.len(), 0)
+	let digits = Digits.new()
+	for code in codes {
+		let found = s.barcode_text(code, digits)
+		if found is .None && !listed { fail wrong(NO_TRANSLATION) }
+		let .Some(name) = found else { continue }
+		let slot = c.names.len()
+		if listed {
+			slot = list.find(name)
+			if slot != NONE && grouped { slot = list.groups[slot] }
+			if slot == NONE { continue }
+		} else { c.names.push(name); c.fragments.push(0); members.push(0) }
+		c.slots.add(code, slot)
+		c.fragments[slot] += counts.counts[counts.find(code)]
+		members[slot] += 1
+	}
+	for i in 0..c.names.len() {
+		let more = if grouped { ", \"cells\": ${members[i]}" } else { "" }
+		if listed && !grouped && list.groups[i] != NONE {
+			more = ", \"cell_group\": ${json_text(std.bytes.of_str(list.group_names[list.groups[i]]))}"
+		}
+		c.heads.push("{\"name\": ${json_text(std.bytes.of_str(c.names[i]))}$more, \"fragments\": ${c.fragments[i]}")
+	}
+	c
+}
+
+/// The tracks of the samples: all barcodes of a sample, or all its fragments if there are none.
+fn CellTracks.by_sample(s: Style, counts: BarcodeCounts) -> CellTracks {
+	let c = CellTracks.none()
+	c.names = s.samples.clone()
+	c.fragments = Vec.filled<u64>(c.names.len(), 0)
+	for j in 0..counts.keys.len() {
+		if counts.keys[j] == NONE { continue }
+		let k = s.sample_of(counts.keys[j])
+		c.slots.add(counts.keys[j], k)
+		c.fragments[k] += counts.counts[j]
+	}
+	for i in 0..c.names.len() { c.heads.push("{\"name\": ${json_text(std.bytes.of_str(c.names[i]))}, \"fragments\": ${c.fragments[i]}") }
+	c
+}
+
+/// The tracks for which `keep` holds.
+fn CellTracks.only(c: CellTracks, keep: [bool]) -> CellTracks {
+	let out = CellTracks.none()
+	let to: Vec<u64> = Vec.filled<u64>(keep.len(), NONE)
+	for i in 0..keep.len() {
+		if !keep[i] { continue }
+		to[i] = out.names.len()
+		out.names.push(c.names[i].clone())
+		out.fragments.push(c.fragments[i])
+		out.heads.push(c.heads[i].clone())
+	}
+	for j in 0..c.slots.keys.len() {
+		if c.slots.keys[j] != NONE && to[c.slots.counts[j]] != NONE { out.slots.add(c.slots.keys[j], to[c.slots.counts[j]]) }
+	}
+	out
+}
+
+/// Whether each track of `c` has a barcode that has a track in `cells` too.
+fn CellTracks.shared_with(c: CellTracks, cells: CellTracks) -> Vec<bool> {
+	let out: Vec<bool> = Vec.filled<bool>(c.names.len(), false)
+	for j in 0..c.slots.keys.len() {
+		if c.slots.keys[j] != NONE && cells.slots.keys[cells.slots.find(c.slots.keys[j])] != NONE { out[c.slots.counts[j]] = true }
+	}
+	out
+}
+
+/// Adds the counts of barcodes to the numbers of their tracks. Barcodes without a track are left out.
+fn CellTracks.add_counts(c: CellTracks, from: BarcodeCounts, mut out: Vec<u64>) {
+	for j in 0..from.keys.len() {
+		if from.keys[j] == NONE { continue }
+		let slot = c.slots.find(from.keys[j])
+		if c.slots.keys[slot] != NONE { out[c.slots.counts[slot]] += from.counts[j] }
+	}
+}
+
+/// A figwig file with all cells in one group holds fewer values than this per tile, over all tracks.
+const MOST_TILE_VALUES: u64 = 536870912
+
+/// Tracks and tiles that fit into the words of `pack_cell_cut`.
+const MOST_SLOTS: u64 = 16777216
+const MOST_TILES: u64 = 67108864
+
+/// Bases of a tile in a file with these tracks: a power of two of at least 16, at most `TILE_BASES`.
+fn CellTracks.tile_bases(c: CellTracks, lay: Layout) -> u64 fails { InputError } {
+	let n = c.heads.len()
+	let tile = TILE_BASES
+	while tile > 16 && tile * n >= MOST_TILE_VALUES { tile = tile / 2 }
+	let tiles: u64 = 0
+	for bases in lay.lens { tiles += (bases + tile - 1) / tile }
+	if tile * n >= MOST_TILE_VALUES || tiles > MOST_TILES {
+		fail wrong("$n cells are too many for one file; raise --min-cell-fragments")
+	}
+	tile
+}
+
+/// Writes the cuts of each track at each base; or, with an empty `what`, those in each of `peaks`, at the base of its
+/// summit. `what` is "cell" or "group", for the message and the file's attributes. Without a track nothing is written, as
+/// a figwig file has at least one, and the file is noted as missing.
+fn write_cells(
+	mut outs: Outputs, path: str, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts],
+	peaks: [Peak], cells: CellTracks, what: str,
+) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let begun = std.perf.now_ns()
+	let n = cells.heads.len()
+	if n == 0 {
+		outs.missing.push(path.clone())
+		return
+	}
+	let in_peaks = what.len() == 0
+	let tile = cells.tile_bases(lay)?
+	let spans = if in_peaks { peak_spans(lay, tile, peaks) } else { genome_spans(lay, tile) }
+	let queue = std.sync.Mutex.new(SpanQueue.new(Figwig.open(mut outs, path)?, BigWig.none(), n))
+	let next = std.sync.Atomic.new<u64>(0)
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let mine = Vec.filled<TrackStats>(n, TrackStats {})
+		let i: u64 = 0
+		while ws[0].claim(next, spans.len(), mut i) {
+			let keys = ws[0].cuts.sorted_cell_cuts(bins, s, cells.slots, spans[i], tile, peaks)
+			let f = SpanResult { span: i }
+			ws[0].cuts.put_cell_cuts(keys, spans[i].first_tile, mut f.tiles, mut mine)
+			ws[0].cuts.buffer = move keys
+			let ready = queue.with({ mut q => q.add(move f) })
+			ws[0].write_ready(ready)
+		}
+		queue.with({ mut q => q.join(mine) })
+	})
+	let q = std.sync.Mutex.into_inner(move queue)
+	check_workers(workers)?
+	let content = if in_peaks {
+		"\"cuts per cell and peak, at the summit of the peak\", \"peaks\": ${peaks.len()}"
+	} else { "\"cuts per $what and base\"" }
+	q.finish(lay, tile, "\"content\": $content, ${shift_json(s)}", cells.heads)?
+	let done = if in_peaks { "Counted ${peaks.len()} peaks in $n cells" } else { "Wrote the signal of $n ${what}s" }
+	std.sys.Stdio.eprintln("$done in ${seconds(begun)}.")
+}
+
+/// A cut in a cell's track as one word, so that sorting gives the order of the file: the tile, counted from the first of a
+/// span, 24 bits for the track and 14 for the base in the tile.
+@inline(always)
+@overflow(wrap)
+fn pack_cell_cut(tile: u64, slot: u64, base: u64) -> u64 { (tile << 38) | (slot << 14) | base }
+
+@inline(always)
+fn cell_cut_tile(key: u64) -> u64 { key >> 38 }
+
+/// Tile and track together.
+@inline(always)
+fn cell_cut_row(key: u64) -> u64 { key >> 14 }
+
+@inline(always)
+fn cell_cut_base(key: u64) -> u64 { key & (TILE_BASES - 1) }
+
+/// The cuts of `Cuts.collect` from all bins, sorted, in the memory of `buffer`, which the caller gives back.
+fn CutCollector.sorted_cell_cuts(
+	mut m: CutCollector, bins: [Cuts], s: CutSettings, slots: BarcodeCounts, r: GenomeSpan, tile: u64, peaks: [Peak],
+) -> Vec<u64> {
+	let keys = std.mem.take(mut m.buffer)
+	keys.clear()
+	for c in bins { c.collect(s, slots, r, tile, peaks, mut keys) }
+	keys.sort_u64()
+	keys
+}
+
+/// Appends the cuts in span `r` that belong to a track, see `pack_cell_cut`. If the span has peaks, only cuts in them
+/// count, and each moves to the summit of its peak. Fragments are sorted by start, so the peak of a
+/// cut is near that of the one before.
+@overflow(wrap)
+fn Cuts.collect(
+	c: Cuts, s: CutSettings, slots: BarcodeCounts, r: GenomeSpan, tile: u64, peaks: [Peak], mut out: Vec<u64>,
+) {
+	if c.places.len() == 0 || c.n == 0 || c.high < r.from || c.low >= r.to { return }
+	let begin = r.from - FARTHEST_CUT
+	let in_peaks = r.end_peak > r.first_peak
+	let (p, q) = (r.first_peak, r.first_peak)
+	for i in first_where(0, c.places.len(), { i => c.places[i].to_u64() + ORIGIN >= begin })..c.places.len() {
+		if c.places[i].to_u64() + ORIGIN >= r.to { break }
+		let (up, down, one, two) = c.of_fragment(s, i)
+		one = one && up >= r.from && up < r.to
+		two = two && down >= r.from && down < r.to
+		if in_peaks {
+			if one {
+				while peaks[p].end <= up { p += 1 }
+				one = peaks[p].start <= up
+				up = peaks[p].summit
+			}
+			if two {
+				while q > r.first_peak && peaks[q - 1].end > down { q -= 1 }
+				while peaks[q].end <= down { q += 1 }
+				two = peaks[q].start <= down
+				down = peaks[q].summit
+			}
+		}
+		if !one && !two { continue }
+		let at = slots.find(c.codes[i].to_u64())
+		if slots.keys[at] == NONE { continue }
+		let slot = slots.counts[at]
+		if one { out.push(pack_cell_cut((up - r.base) / tile, slot, (up - r.base) & (tile - 1))) }
+		if two { out.push(pack_cell_cut((down - r.base) / tile, slot, (down - r.base) & (tile - 1))) }
+	}
+}

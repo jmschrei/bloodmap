@@ -1,0 +1,301 @@
+/// Counts per cell and feature, which is a peak or a gene, as the files of 10x.
+namespace bloodmap
+
+/// A region to count in. Features can overlap; a cut counts for each that it lies in.
+@derive(Copy)
+struct Feature { start: u64, end: u64 }
+
+/// The genome divided wherever a feature begins or ends. Zone `i` begins at `starts[i]`, goes on to the next, and lies in the features
+/// `items[first[i]..first[i + 1]]`.
+struct FeatureZones { starts: Vec<u64> = [], first: Vec<u32> = [], items: Vec<u32> = [] }
+
+fn FeatureZones.of(features: [Feature]) -> FeatureZones {
+	let edges: Vec<(u64, u64, u64)> = [(0, 0, NONE)]
+	for i in 0..features.len() {
+		edges.push((features[i].start, 1, i))
+		edges.push((features[i].end, 0, i))
+	}
+	edges.sort_unstable()
+	let z = FeatureZones {}
+	let open: Vec<u32> = []
+	for i in 0..edges.len() {
+		let (at, begins, which) = edges[i]
+		if begins == 1 { open.push(which.to_u32()) } else if which != NONE {
+			let k: u64 = 0
+			while open[k].to_u64() != which { k += 1 }
+			open[k] = open[open.len() - 1]
+			open.truncate(open.len() - 1)
+		}
+		if i + 1 < edges.len() && edges[i + 1].0 == at { continue }
+		z.starts.push(at)
+		z.first.push(z.items.len().to_u32())
+		z.items.append_copy(open)
+	}
+	z.first.push(z.items.len().to_u32())
+	z
+}
+
+/// The features, which are sorted by start, in spans that none reaches out of.
+fn feature_spans(lay: Layout, features: [Feature]) -> Vec<GenomeSpan> {
+	let out: Vec<GenomeSpan> = []
+	let (low, far) = (0u64, 0u64)
+	for i in 0..features.len() {
+		far = std.num.max(far, features[i].end)
+		if i + 1 < features.len() {
+			let next = features[i + 1].start
+			let full = i + 1 - low >= SPAN_PEAKS || far - features[low].start >= SPAN_BASES
+			if next < far || (!full && lay.under(next).0 == lay.under(features[low].start).0) { continue }
+		}
+		out.push(GenomeSpan { from: features[low].start, to: far, base: 0, first_tile: 0, first_peak: low, end_peak: i + 1 })
+		low = i + 1
+		far = 0
+	}
+	out
+}
+
+/// What to count in, in spans that threads work on: features by `zones`, or stretches of `tile` bases each, if that is not 0. `rows` is
+/// how many there are.
+struct CountPlan { spans: Vec<GenomeSpan>, zones: FeatureZones = FeatureZones {}, tile: u64 = 0, rows: u64 }
+
+fn CountPlan.of(lay: Layout, features: [Feature]) -> CountPlan {
+	CountPlan { spans: feature_spans(lay, features), zones: FeatureZones.of(features), rows: features.len() }
+}
+
+/// Stretches of all sequences but chrM, the last of each shorter. They do not depend on the reads, so that matrices of several
+/// libraries have the same rows.
+fn CountPlan.of_tiles(lay: Layout, tile: u64, mito: u64) -> CountPlan {
+	let out = CountPlan { spans: [], tile, rows: 0 }
+	let step = std.num.max(SPAN_BASES / tile, 1) * tile
+	for i in 0..lay.lens.len() {
+		if i == mito { continue }
+		let begin = lay.starts[i] + ORIGIN
+		let at: u64 = 0
+		while at < lay.lens[i] {
+			let to = begin + std.num.min(at + step, lay.lens[i])
+			out.spans.push(GenomeSpan { from: begin + at, to, base: begin + at, first_tile: out.rows + at / tile })
+			at += step
+		}
+		out.rows += (lay.lens[i] + tile - 1) / tile
+	}
+	out
+}
+
+/// A cut of a cell in a feature as one word, which sorts by feature.
+@inline(always)
+@overflow(wrap)
+fn pack_count(feature: u64, slot: u64) -> u64 { (feature << 24) | slot }
+
+/// Appends the cuts in span `r` that belong to a track, once for each feature that they lie in.
+@overflow(wrap)
+fn Cuts.collect_features(c: Cuts, s: CutSettings, slots: BarcodeCounts, r: GenomeSpan, plan: CountPlan, mut out: Vec<u64>) {
+	if c.places.len() == 0 || c.n == 0 || c.high < r.from || c.low >= r.to { return }
+	let begin = r.from - FARTHEST_CUT
+	let z = plan.zones
+	let (p, q) = (0u64, 0u64)
+	for i in first_where(0, c.places.len(), { i => c.places[i].to_u64() + ORIGIN >= begin })..c.places.len() {
+		if c.places[i].to_u64() + ORIGIN >= r.to { break }
+		let (up, down, one, two) = c.of_fragment(s, i)
+		one = one && up >= r.from && up < r.to
+		two = two && down >= r.from && down < r.to
+		if plan.tile == 0 {
+			if one { p = zone_of(z.starts, p, up); one = z.first[p] < z.first[p + 1] }
+			if two { q = zone_of(z.starts, q, down); two = z.first[q] < z.first[q + 1] }
+		}
+		if !one && !two { continue }
+		let at = slots.find(c.codes[i].to_u64())
+		if slots.keys[at] == NONE { continue }
+		if plan.tile > 0 {
+			if one { out.push(pack_count(r.first_tile + (up - r.base) / plan.tile, slots.counts[at])) }
+			if two { out.push(pack_count(r.first_tile + (down - r.base) / plan.tile, slots.counts[at])) }
+			continue
+		}
+		if one { for k in z.first[p]..z.first[p + 1] { out.push(pack_count(z.items[k.to_u64()].to_u64(), slots.counts[at])) } }
+		if two { for k in z.first[q]..z.first[q + 1] { out.push(pack_count(z.items[k.to_u64()].to_u64(), slots.counts[at])) } }
+	}
+}
+
+fn matrix_files(folder: str) -> [str; 3] { ["$folder/matrix.mtx.gz", "$folder/barcodes.tsv.gz", "$folder/features.tsv.gz"] }
+
+/// Bytes that a line of the matrix has at most.
+const MATRIX_LINE: u64 = 64
+
+/// The lines of the matrix from sorted words of `pack_count`: the numbers of the feature and the cell from 1 on, and the count. Returns
+/// how many there are too.
+fn matrix_lines(keys: [u64], digits: Digits) -> (Vec<u8>, u64) {
+	let text: Vec<u8> = []
+	let (at, lines, i) = (0u64, 0u64, 0u64)
+	while i < keys.len() {
+		let j = i + 1
+		while j < keys.len() && keys[j] == keys[i] { j += 1 }
+		if text.len() < at + MATRIX_LINE { text.resize_u8(2 * text.len() + BGZF_TEXT, 0) }
+		at = put_number(digits, mut text.view_of_mut(), at, (keys[i] >> 24) + 1)
+		text[at] = ' '
+		at = put_number(digits, mut text.view_of_mut(), at + 1, (keys[i] & (MOST_SLOTS - 1)) + 1)
+		text[at] = ' '
+		at = put_number(digits, mut text.view_of_mut(), at + 1, j - i)
+		text[at] = '\n'
+		at += 1
+		lines += 1
+		i = j
+	}
+	text.truncate(at)
+	(text, lines)
+}
+
+/// The cuts of tracks in span `r` as sorted words of `pack_count`, in the memory of `buffer`, which the caller gives back.
+fn CutCollector.sorted_counts(
+	mut m: CutCollector, bins: [Cuts], s: CutSettings, slots: BarcodeCounts, r: GenomeSpan, plan: CountPlan,
+) -> Vec<u64> {
+	let keys = std.mem.take(mut m.buffer)
+	keys.clear()
+	for c in bins { c.collect_features(s, slots, r, plan, mut keys) }
+	keys.sort_u64()
+	keys
+}
+
+/// Writes a matrix with a row per feature and a column per cell into `folder`, with the names of both; `names` is features.tsv.gz and
+/// `what` says in messages what the features are. As in write_cells, nothing is written without a cell.
+fn write_matrix(
+	mut outs: Outputs, folder: str, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], plan: CountPlan,
+	names: [u8], cells: CellTracks, what: str,
+) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let begun = std.perf.now_ns()
+	let n = cells.names.len()
+	if n == 0 {
+		outs.missing.push(folder.clone())
+		return
+	}
+	if n > MOST_SLOTS { fail wrong("$n cells are too many for a matrix; raise --min-cell-fragments") }
+	let next = std.sync.Atomic.new<u64>(0)
+	let count = std.sync.Atomic.new<u64>(0)
+	let done = std.sync.Mutex.new(Vec.filled<Vec<u8>>(plan.spans.len(), []))
+	let digits = Digits.new()
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let i: u64 = 0
+		while ws[0].claim(next, plan.spans.len(), mut i) {
+			let keys = ws[0].cuts.sorted_counts(bins, s, cells.slots, plan.spans[i], plan)
+			let (text, lines) = matrix_lines(keys, digits)
+			ws[0].cuts.buffer = move keys
+			let _ = count.fetch_add(lines, std.sync.Ordering.Relaxed)
+			let mine = bgzf_blocks(text)
+			done.with({ mut d => d[i] = move mine })
+		}
+	})
+	let parts = std.sync.Mutex.into_inner(move done)
+	check_workers(workers)?
+	try { std.sys.Fs.make_dir_all(folder)? } catch { _ => fail wrong("cannot make the folder $folder") }
+	let files = matrix_files(folder)
+	let sizes = "${plan.rows} $n ${count.load(std.sync.Ordering.Relaxed)}"
+	let head = "%%MatrixMarket matrix coordinate integer general\n%cuts per feature and cell, by bloodmap $VERSION\n$sizes\n"
+	let out = bgzf_blocks(std.bytes.of_str(head))
+	for x in parts { out.push_bytes(x) }
+	out.push_bytes(press_end())
+	outs.save_bytes(files[0], out)?
+	let list: Vec<u8> = []
+	for x in cells.names { list.push_bytes(std.bytes.of_str(x)); list.push('\n') }
+	outs.save(files[1], list)?
+	outs.save_bytes(files[2], names)?
+	std.sys.Stdio.eprintln("Counted ${plan.rows} $what in $n cells in ${seconds(begun)}.")
+}
+
+/// Stretches whose names are made at a time.
+const TILE_NAMES: u64 = 8192
+
+/// The names of the stretches of a plan as features.tsv.gz.
+fn tile_names(plan: CountPlan, lay: Layout, threads: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+	let jobs: Vec<GenomeSpan> = []
+	for r in plan.spans {
+		let at = r.from
+		while at < r.to {
+			let to = std.num.min(at + TILE_NAMES * plan.tile, r.to)
+			jobs.push(GenomeSpan { from: at, to, base: r.base, first_tile: 0 })
+			at = to
+		}
+	}
+	let parts = std.tasks.for_n_bounded(jobs.len(), threads) { i =>
+		let (seq, base) = lay.under(jobs[i].from)
+		let name = text_of(lay.names[seq])
+		let list: Vec<u8> = []
+		let at = jobs[i].from
+		while at < jobs[i].to {
+			let (from, to) = (at - base, std.num.min(at + plan.tile, jobs[i].to) - base)
+			list.push_bytes(std.bytes.of_str("$name:$from-$to\t$name:$from-$to\tTiles\t$name\t$from\t$to\n"))
+			at += plan.tile
+		}
+		bgzf_blocks(list)
+	}
+	let out: Vec<u8> = []
+	for x in parts { out.push_bytes(x) }
+	out.push_bytes(press_end())
+	out
+}
+
+/// Writes a table with a row per peak and a column of cuts per track.
+fn write_group_counts(
+	mut outs: Outputs, path: str, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts], peaks: [Peak],
+	groups: CellTracks, what: str,
+) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
+	let begun = std.perf.now_ns()
+	let n = groups.names.len()
+	let features: Vec<Feature> = []
+	for p in peaks { features.push(Feature { start: p.start, end: p.end }) }
+	let plan = CountPlan.of(lay, features)
+	let next = std.sync.Atomic.new<u64>(0)
+	let done = std.sync.Mutex.new(Vec.filled<str>(plan.spans.len(), ""))
+	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
+		let i: u64 = 0
+		while ws[0].claim(next, plan.spans.len(), mut i) {
+			let keys = ws[0].cuts.sorted_counts(bins, s, groups.slots, plan.spans[i], plan)
+			let text = ""
+			let at: u64 = 0
+			for k in plan.spans[i].first_peak..plan.spans[i].end_peak {
+				let (seq, base) = lay.under(peaks[k].start)
+				text.push("${text_of(lay.names[seq])}:${peaks[k].start - base}-${peaks[k].end - base}")
+				for g in 0..n {
+					let from = at
+					while at < keys.len() && keys[at] == pack_count(k, g) { at += 1 }
+					text.push("\t${at - from}")
+				}
+				text.push("\n")
+			}
+			ws[0].cuts.buffer = move keys
+			let mine = move text
+			done.with({ mut d => d[i] = move mine })
+		}
+	})
+	let parts = std.sync.Mutex.into_inner(move done)
+	check_workers(workers)?
+	let out = "peak"
+	for x in groups.names { out.push("\t$x") }
+	out.push("\n")
+	for x in parts { out.push(x) }
+	outs.save(path, std.bytes.of_str(out))?
+	std.sys.Stdio.eprintln("Counted ${peaks.len()} peaks in $n ${what}s in ${seconds(begun)}.")
+}
+
+/// The peaks as features, and their lines of features.tsv.gz.
+fn peak_features(peaks: [Peak], lay: Layout) -> (Vec<Feature>, Vec<u8>) {
+	let (features, list): (Vec<Feature>, Vec<u8>) = ([], [])
+	for p in peaks {
+		let (seq, base) = lay.under(p.start)
+		let name = std.text.from_utf8_lossy(lay.names[seq])
+		let (from, to) = (p.start - base, p.end - base)
+		list.push_bytes(std.bytes.of_str("$name:$from-$to\t$name:$from-$to\tPeaks\t$name\t$from\t$to\n"))
+		features.push(Feature { start: p.start, end: p.end })
+	}
+	(features, list)
+}
+
+/// The same for the genes, with the bases before them.
+fn gene_features(s: CutSettings, lay: Layout) -> (Vec<Feature>, Vec<u8>) {
+	let (features, which) = gene_areas(s.genes, lay, s.mito)
+	let list: Vec<u8> = []
+	for i in 0..which.len() {
+		let g = which[i]
+		let (seq, base) = lay.under(features[i].start)
+		let name = std.text.from_utf8_lossy(lay.names[seq])
+		let (from, to) = (features[i].start - base, features[i].end - base)
+		list.push_bytes(std.bytes.of_str("${s.genes[g].id}\t${s.genes[g].name}\tGene Activity\t$name\t$from\t$to\n"))
+	}
+	(features, list)
+}

@@ -1,0 +1,63 @@
+/// Numbers, names and barcodes as text.
+namespace bloodmap
+
+/// Characters that end a field and a line.
+const TAB: u8 = 9
+
+const NEWLINE: u8 = 10
+
+/// The base of a two-bit code.
+const LETTERS: [u8; 4] = [65, 67, 71, 84]
+
+/// Two decimal digits of 0..100, and four bases of the codes in a byte, little endian.
+struct Digits { two: Vec<u16>, bases: Vec<u32> }
+
+fn Digits.new() -> Digits {
+	let two: Vec<u16> = []
+	for i in 0..100u64 { two.push((48 + i / 10 + ((48 + i % 10) << 8)).to_u16()) }
+	let bases: Vec<u32> = []
+	for i in 0..256u64 {
+		let x: u32 = 0
+		for j in 0..4u64 { x = x | (LETTERS[(i >> (6 - 2 * j)) & 3].to_u32() << (8 * j).to_u32()) }
+		bases.push(x)
+	}
+	Digits { two, bases }
+}
+
+/// Writes a number below 10^10 at `at` and returns the position after it.
+@inline
+@overflow(wrap)
+fn put_number(t: Digits, mut out: [u8], at: u64, v: u64) -> u64 {
+	let n = if v < 100000 { if v < 10 { 1 } else if v < 100 { 2 } else if v < 1000 { 3 } else if v < 10000 { 4 } else { 5 } }
+		else if v < 1000000 { 6 } else if v < 10000000 { 7 } else if v < 100000000 { 8 } else if v < 1000000000 { 9 } else { 10 }
+	let x = v
+	let p = at + n
+	while x >= 100 {
+		p -= 2
+		std.bytes.store_u16_le_slice(mut out, p, t.two[x % 100])
+		x = x / 100
+	}
+	if x >= 10 { std.bytes.store_u16_le_slice(mut out, p - 2, t.two[x]) } else { out[p - 1] = (48 + x).to_u8() }
+	at + n
+}
+
+/// Writes a barcode of `len` bases. It may write up to three bytes more behind it.
+@inline
+@overflow(wrap)
+fn put_barcode(t: Digits, mut out: [u8], at: u64, code: u64, len: u64) -> u64 {
+	let x = code << (64 - 2 * len)
+	let i: u64 = 0
+	while i < len {
+		std.bytes.store_u32_le_slice(mut out, at + i, t.bases[x >> 56])
+		x = x << 8
+		i += 4
+	}
+	at + len
+}
+
+/// Writes a text.
+@inline
+fn put_text(mut out: [u8], at: u64, s: [u8]) -> u64 {
+	for c in 0..s.len() { out[at + c] = s[c] }
+	at + s.len()
+}

@@ -1,0 +1,234 @@
+/// Tests of reading a reference.
+namespace bloodmap
+
+/// What a reader of FASTA has to find: names and the codes of the bases, of sequences that have any.
+struct FilesSeqs { names: Vec<str> = [], bases: Vec<Vec<u8>> = [] }
+
+/// A slow reader of FASTA, line by line.
+fn files_fasta(text: [u8]) -> FilesSeqs {
+	let out = FilesSeqs {}
+	let line: Vec<u8> = []
+	for i in 0..text.len() + 1 {
+		if i < text.len() && text[i] != '\n' { line.push(text[i]); continue }
+		if line.len() > 0 && line[0] == '>' {
+			let name = ""
+			for j in 1..line.len() { if line[j] <= ' ' { break }; name.push(std.text.from_utf8_lossy([line[j]])) }
+			out.names.push(move name)
+			out.bases.push([])
+		} else {
+			let n = out.bases.len()
+			for c in line {
+				if c <= ' ' { continue }
+				let code: u8 = 4
+				for (letters, x) in [("Aa", 0u8), ("Cc", 1), ("Gg", 2), ("Tt", 3)] {
+					if c == letters.byte(0) || c == letters.byte(1) { code = x }
+				}
+				out.bases[n - 1].push(code)
+			}
+		}
+		line.clear()
+	}
+	let kept = FilesSeqs {}
+	for i in 0..out.names.len() {
+		if out.bases[i].len() == 0 { continue }
+		kept.names.push(out.names[i].clone())
+		kept.bases.push(out.bases[i].clone())
+	}
+	kept
+}
+
+/// Checks a genome against the text it was read from: each sequence begins `PAD` ambiguous bases behind the one before it.
+fn files_check_genome(g: Genome, text: [u8]) {
+	let want = files_fasta(text)
+	assert g.seqs.len() == want.names.len()
+	let at = PAD
+	for i in 0..g.seqs.len() {
+		let s = g.seqs[i]
+		assert std.text.from_utf8_lossy(s.name) == want.names[i]
+		assert s.start == at && s.len == want.bases[i].len()
+		assert g.codes.view_of()[at..at + s.len] == want.bases[i].view_of()
+		for j in at - PAD..at { assert g.codes[j] == 4 }
+		at += s.len + PAD
+	}
+	assert g.codes.len() == at
+}
+
+/// The genome of a text that comes in the given pieces.
+fn files_feed(pieces: [[u8]]) -> Genome needs { std.tasks.Tasks } fails { InputError } {
+	let g = Genome.new(0)
+	for d in pieces { g.feed(d, 2)? }
+	if g.heading { g.begin()? }
+	g.close()
+	g
+}
+
+/// What is wrong with a reference, or an empty string.
+fn files_refusal(text: str) -> str needs { std.tasks.Tasks } {
+	try { let _ = files_feed([std.bytes.of_str(text)])?; "" } catch { InputError { message } => message }
+}
+
+const FILES_FASTA: str = "\n>one first\nACGTN\nacgtn\n\n>two\r\nRYK-*\r\nAC GT\tA\r\n>empty\n>three\nA>C\nGG\n>four>5 x>y\nT"
+
+test "codes of letters" {
+	assert encode(std.bytes.of_str("AaCcGgTt"), 0, 8) == [0, 0, 1, 1, 2, 2, 3, 3]
+	assert encode(std.bytes.of_str("xNnUR@!~\u{7f}x"), 1, 9) == [4, 4, 4, 4, 4, 4, 4, 4]
+	assert encode([0, 9, 10, 13, 32, 33, 255], 0, 7) == [4, 4]
+	assert encode([], 0, 0).len() == 0
+}
+
+test "a reference in two pieces, cut anywhere" {
+	provide { std.tasks.PoolTasks } {
+		let d = std.bytes.of_str(FILES_FASTA)
+		for i in 0..d.len() + 1 { files_check_genome(files_feed([d[0..i], d[i..d.len()]])?, d) }
+	}
+}
+
+test "a random reference in random pieces" (seed: u64) {
+	provide { std.tasks.PoolTasks } {
+		let r = std.tape.fresh(seed)
+		let text: Vec<u8> = []
+		let end = ["\n", "\r\n", " \n\n"][seed % 3]
+		for i in 0..12u64 {
+			text.push_bytes(">s$i a > b$end")
+			for _j in 0..r.pick(6) {
+				for _k in 0..r.pick(70) { text.push("ACGTacgtNn>-".byte(r.pick(12))) }
+				text.push_bytes(end)
+			}
+		}
+		let at: u64 = 0
+		let g = Genome.new(0)
+		while at < text.len() {
+			let to = std.num.min(at + 1 + r.pick(50), text.len())
+			g.feed(text.view_of()[at..to], 2)?
+			at = to
+		}
+		g.close()
+		files_check_genome(g, text)
+	}
+}
+
+test "sequences of more than one chunk and across the end of one" {
+	provide { std.tasks.PoolTasks } {
+		let text = std.bytes.of_str(">a\n")
+		for i in 0..700000u64 + CHUNK + 5 { if i == 700000 { text.push_bytes("\n>b\n") }; text.push("ACGTN\n".byte(i * i % 6)) }
+		files_check_genome(files_feed([text])?, text)
+	}
+}
+
+test "a name ends at the first blank" {
+	provide { std.tasks.PoolTasks } {
+		for text in [">a b\nA", ">a\tb\nA", ">a\r\nA"] { assert files_feed([std.bytes.of_str(text)])?.seqs[0].name == ['a'] }
+		assert files_feed([std.bytes.of_str(">a!|b c\nA")])?.seqs[0].name == std.bytes.of_str("a!|b")
+	}
+}
+
+test "texts that are no reference" {
+	provide { std.tasks.PoolTasks } {
+		assert files_refusal("ACGT\n") == "the reference is not a FASTA file, plain or gzipped"
+		assert files_refusal("!\n") == "the reference is not a FASTA file, plain or gzipped"
+		assert files_refusal("@r\nACGT\n+\nFFFF\n") == "the reference is not a FASTA file, plain or gzipped"
+		assert files_refusal(" >a\nACGT\n") == "the reference is not a FASTA file, plain or gzipped"
+		assert files_refusal(">\nACGT\n") == "the reference has a sequence without a name"
+		assert files_refusal("> a\nACGT\n") == "the reference has a sequence without a name"
+		assert files_refusal(">a\nAC\n>b\nA\n>a c\nA\n") == "the reference has two sequences named a"
+		assert files_refusal(">a\n>a\nA\n") == "the reference has two sequences named a"
+		assert files_refusal(" \n\n>a\nACGT\n") == ""
+	}
+}
+
+test "the next header is behind a line end" {
+	let d = std.bytes.of_str(">a>\n>b\nA>\n")
+	assert header_from(d, 0) == 4
+	assert header_from(d, 4) == d.len()
+	assert header_from(d, 3) == 4
+	assert header_from(d, d.len()) == d.len()
+}
+
+/// Reads a reference that has these bytes.
+fn files_read_bytes(d: [u8]) -> Genome
+	needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Env } fails { InputError, std.sys.IoError }
+{
+	let t = std.r#test.TempDir.with_prefix("genome")?
+	defer t.close_quiet()
+	let path = t.join("ref.fa")?
+	std.sys.Fs.write(path, d.to_vec())?
+	read_genome(path, 3)?
+}
+
+/// What is said about a reference that has these bytes, without its path; `whole` if nothing is.
+fn files_read_refusal(d: [u8]) -> str needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+	try { let _ = files_read_bytes(d)?; "whole" } catch {
+		InputError { message } => {
+			let at = message.find("ref.fa") ?? NONE
+			if at == NONE { message } else { message[at..message.len()].clone() }
+		}
+		std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+	}
+}
+
+test "every form of a reference file gives the same genome" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let d: Vec<u8> = []
+		for i in 0..3u64 { d.push_bytes(">s$i\n"); for j in 0..90000u64 { d.push("ACGTN\nG".byte((j * j + i) % 7)) }; d.push('\n') }
+		files_check_genome(files_read_bytes(d)?, d)
+		let marked: Vec<u8> = [239, 187, 191]
+		marked.push_bytes(d)
+		files_check_genome(files_read_bytes(marked)?, d)
+		files_check_genome(files_read_bytes(bgzf(d))?, d)
+		files_check_genome(files_read_bytes(std.compress.gzip.compress(d))?, d)
+		let two = std.compress.gzip.compress(d[0..100001])
+		two.push_bytes(std.compress.gzip.compress(d[100001..d.len()]))
+		files_check_genome(files_read_bytes(two)?, d)
+	}
+}
+
+test "a BGZF reference of more blocks than are inflated at once" {
+	provide { std.tasks.PoolTasks } {
+		for n in [BLOCK_BATCH * BLOCK_BATCHES + BLOCK_BATCH - 1, BLOCK_BATCH + 1] {
+			let text = std.bytes.of_str(">a\n")
+			let packed = bgzf_blocks(text)
+			for i in 1..n {
+				let line = ["ACGT\n", "GG", "TN\n"][i % 3]
+				text.push_bytes(line)
+				packed.push_bytes(bgzf_blocks(std.bytes.of_str(line)))
+			}
+			let g = Genome.new(0)
+			g.feed_blocks(packed, "x", 2)?
+			g.close()
+			files_check_genome(g, text)
+		}
+	}
+}
+
+test "a last sequence without bases is left out" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let g = files_read_bytes(std.bytes.of_str(">a\nAC\n>b"))?
+		assert g.seqs.len() == 1 && g.seqs[0].len == 2
+	}
+}
+
+test "damaged and empty files" {
+	provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+		let d: Vec<u8> = std.bytes.of_str(">a\n")
+		let r = std.tape.fresh(1)
+		for _i in 0..200000u64 { d.push("ACGT".byte(r.pick(4))) }
+		assert files_read_refusal([])? == "ref.fa has no sequences"
+		assert files_read_refusal(std.bytes.of_str(">a\n"))? == "ref.fa has no sequences"
+		let blocks = bgzf(d)
+		assert files_read_refusal(blocks)? == "whole"
+		let second = bgzf_size(blocks, 0)
+		assert files_read_refusal(blocks[0..second + 100])? == "ref.fa: truncated BGZF block"
+		let hurt = blocks.clone()
+		hurt[second] = 0
+		assert files_read_refusal(hurt)? == "ref.fa is damaged near byte $second"
+		hurt = blocks.clone()
+		hurt[second - 8] = hurt[second - 8] ^ 1
+		assert files_read_refusal(hurt)? == "ref.fa: BGZF checksum mismatch"
+		let one = std.compress.gzip.compress(d)
+		assert files_read_refusal(one[0..one.len() - 9])? == "ref.fa is damaged or truncated"
+		one[one.len() - 6] = one[one.len() - 6] ^ 1
+		assert files_read_refusal(one)?.starts_with("ref.fa is damaged")
+		let missing = try { let _ = read_genome("/nowhere/x.fa", 1)?; "" } catch { InputError { message } => message }
+		assert missing == "cannot read the reference /nowhere/x.fa"
+	}
+}

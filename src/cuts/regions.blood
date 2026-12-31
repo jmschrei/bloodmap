@@ -1,0 +1,348 @@
+/// Files that say where and in which cells to count: peaks, regions to leave out, transcription start sites and groups
+/// of cells. All are read before the first read is mapped, so that a mistake in one is reported at once.
+namespace bloodmap
+
+/// A line of a BED file on the axis of cuts, see `ORIGIN`.
+@derive(Copy)
+struct BedLine { start: u64, end: u64, minus: bool }
+
+/// Regions sorted by place that do not touch.
+struct Areas { starts: Vec<u64> = [], ends: Vec<u64> = [] }
+
+/// The number of the first area that ends behind `x`.
+fn Areas.after(a: Areas, x: u64) -> u64 {
+	first_where(0, a.ends.len(), { i => a.ends[i] > x })
+}
+
+/// Whether `[from, to)` touches one of the areas.
+fn Areas.touch(a: Areas, from: u64, to: u64) -> bool {
+	let i = a.after(from)
+	i < a.ends.len() && a.starts[i] < to
+}
+
+/// The number of each sequence by its name.
+fn sequence_ranks(lay: Layout) -> std.Map<str, u64> {
+	let m = std.Map.new<str, u64>()
+	for i in 0..lay.names.len() { m.insert(std.text.from_utf8_lossy(lay.names[i]), i) }
+	m
+}
+
+/// A whole number of at most twelve digits in `d[f.0..f.1]`; NONE for anything else.
+fn digits(d: [u8], f: (u64, u64)) -> u64 {
+	if f.1 == f.0 || f.1 - f.0 > 12 { return NONE }
+	let x: u64 = 0
+	for i in f.0..f.1 {
+		if d[i] < '0' || d[i] > '9' { return NONE }
+		x = 10 * x + (d[i] - '0').to_u64()
+	}
+	x
+}
+
+/// Whether `d[from..to]` is empty, a comment, or a header line of a genome browser.
+fn is_bed_header(d: [u8], from: u64, to: u64) -> bool {
+	if to == from || d[from] == '#' { return true }
+	if d[from] != 't' && d[from] != 'b' { return false }
+	let head = std.text.from_utf8_lossy(d[from..std.num.min(to, from + 8)])
+	head.starts_with("track") || head.starts_with("browser")
+}
+
+/// Fields of a BED line up to the strand.
+const BED_FIELDS: u64 = 6
+
+/// Where the first fields of the line `d[from..to]` begin and end, and how many there are, at most `BED_FIELDS`.
+/// Allocates nothing, as files can have millions of lines.
+fn bed_fields(d: [u8], from: u64, to: u64) -> ([(u64, u64); 6], u64) {
+	let f: [(u64, u64); 6] = [(0, 0); 6]
+	let n: u64 = 0
+	let at = from
+	while n < BED_FIELDS && at <= to {
+		let end = at
+		while end < to && d[end] != '\t' { end += 1 }
+		f[n] = (at, end)
+		n += 1
+		at = end + 1
+	}
+	(f, n)
+}
+
+fn same_text(d: [u8], a: (u64, u64), b: (u64, u64)) -> bool {
+	if a.1 - a.0 != b.1 - b.0 { return false }
+	for k in 0..a.1 - a.0 { if d[a.0 + k] != d[b.0 + k] { return false } }
+	true
+}
+
+/// Reads a BED file, sorted by place, see `bed_lines`.
+fn read_bed(path: str, lay: Layout) -> Vec<BedLine> needs { std.sys.Stdio, std.sys.Fs } fails { InputError } {
+	bed_lines(path, read_text(path)?, lay)?
+}
+
+/// The lines of the BED file `path`, whose text is `d`, sorted by place. Those on sequences that are not in the index are skipped with
+/// a note.
+fn bed_lines(path: str, d: [u8], lay: Layout) -> Vec<BedLine> needs { std.sys.Stdio } fails { InputError } {
+	let ranks = sequence_ranks(lay)
+	let keys: Vec<(u64, u64)> = []
+	let skipped: u64 = 0
+	let last_name: (u64, u64) = (0, 0)
+	let seq = NONE
+	let sorted = true
+	let l = Lines {}
+	while l.step(d) {
+		if is_bed_header(d, l.from, l.to) { continue }
+		let (f, n) = bed_fields(d, l.from, l.to)
+		let start = if n < 3 { NONE } else { digits(d, f[1]) }
+		let end = if n < 3 { NONE } else { digits(d, f[2]) }
+		if start == NONE || end == NONE || end <= start {
+			fail wrong("$path, line ${l.number}: not a line of a BED file (sequence, start and end, cut by tabs)")
+		}
+		if !same_text(d, f[0], last_name) {
+			last_name = f[0]
+			seq = ranks.lookup(std.text.from_utf8_lossy(d[last_name.0..last_name.1])) ?? NONE
+		}
+		if seq == NONE { skipped += 1; continue }
+		if end > lay.lens[seq] {
+			fail wrong("$path, line ${l.number}: ends behind the end of its sequence; is it for another genome?")
+		}
+		let base = lay.starts[seq] + ORIGIN
+		let minus = n == BED_FIELDS && f[5].1 == f[5].0 + 1 && d[f[5].0] == '-'
+		let key = (base + start, pack_site(base + end, minus))
+		if keys.len() > 0 && key < keys[keys.len() - 1] { sorted = false }
+		keys.push(key)
+	}
+	if keys.len() == 0 { fail wrong("$path holds no region on a sequence of the index") }
+	if skipped > 0 {
+		std.sys.Stdio.eprintln("Note: $skipped lines of $path are on sequences that are not in the index, and were skipped.")
+	}
+	if !sorted { keys.sort_unstable() }
+	let out: Vec<BedLine> = []
+	for (start, end) in keys { out.push(BedLine { start, end: site_place(end), minus: site_is_minus(end) }) }
+	out
+}
+
+/// A place and its strand in one word, which sorts by place.
+@inline(always)
+fn pack_site(place: u64, minus: bool) -> u64 { (place << 1) | (if minus { 1 } else { 0 }) }
+
+@inline(always)
+fn site_place(site: u64) -> u64 { site >> 1 }
+
+@inline(always)
+fn site_is_minus(site: u64) -> bool { (site & 1) == 1 }
+
+/// What the mitochondrial sequence is called by UCSC, Ensembl and RefSeq in human, mouse, fly, worm, yeast and plants,
+/// in small letters.
+const MITO: [str; 12] = [
+	"chrm", "chrmt", "mt", "m", "chrmito", "mito", "mtdna", "mitochondrion", "mitochondrial", "mitochondrion_genome",
+	"nc_012920.1", "nc_005089.1",
+]
+
+/// The number of the mitochondrial sequence: the one called `name`, or with an empty `name` the first with a usual name.
+/// NONE if there is none or `name` is "none", with a note if it is `wanted`.
+fn find_mito(name: str, wanted: bool, lay: Layout) -> u64 needs { std.sys.Stdio } fails { InputError } {
+	if name == "none" { return NONE }
+	for i in 0..lay.names.len() {
+		let x = std.text.from_utf8_lossy(lay.names[i])
+		if if name.len() > 0 { x == name } else { is_one_of(x.lower(), MITO) } { return i }
+	}
+	if name.len() > 0 { fail wrong("--mito: the index has no sequence '$name'") }
+	if wanted {
+		let note = "Note: no sequence of the index has a usual name of chrM, so none is left out of peaks and quality figures"
+		std.sys.Stdio.eprintln("$note; --mito can name it.")
+	}
+	NONE
+}
+
+/// Drops the areas that begin in `[from, to)`.
+fn Areas.leave_out(mut a: Areas, from: u64, to: u64) {
+	let old = std.mem.replace(mut a, Areas {})
+	for i in 0..old.ends.len() {
+		if old.starts[i] >= from && old.starts[i] < to { continue }
+		a.starts.push(old.starts[i])
+		a.ends.push(old.ends[i])
+	}
+}
+
+/// Reads the files that the options name and checks them against the sequences of the index.
+fn CutSettings.load(o: Options, lay: Layout) -> CutSettings needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { InputError } {
+	let quality = o.scoring()
+	let m = CutSettings {
+		on: o.marking(), cells: o.with_cells() || o.replicated, single: o.single, shift: o.shift, quality,
+		mito: find_mito(o.mito, o.calling() || quality, lay)?, cell_list: o.cell_list.clone(),
+	}
+	if o.exclude.len() > 0 { m.excluded = read_areas(o.exclude, lay)? }
+	m.regions = read_region_kinds(o, lay)?
+	if m.mito != NONE {
+		let from = lay.starts[m.mito] + ORIGIN
+		for i in 0..m.regions.len() { m.regions[i].leave_out(from, from + lay.lens[m.mito]) }
+	}
+	if o.given.len() > 0 { m.given_peaks = read_peaks(o.given, lay)? }
+	if o.tss.len() > 0 { m.read_tss(o.tss, lay)? }
+	if o.gene_matrix.len() > 0 && m.genes.len() == 0 {
+		fail wrong("--gene-matrix needs a GTF or GFF3 file as --tss; ${o.tss} has no names of genes")
+	}
+	m
+}
+
+/// The regions of each kind that --regions names, read on several threads, as these files are the largest.
+fn read_region_kinds(o: Options, lay: Layout) -> Vec<Areas> needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { InputError } {
+	let kinds: Vec<(Areas, str)> = []
+	for _x in o.regions { kinds.push((Areas {}, "")) }
+	std.tasks.par_for_chunks_mut(mut kinds.view_of_mut(), 1, { i, mut ws =>
+		try { ws[0].0 = read_areas(o.regions[i].1, lay)? } catch { InputError { message } => { ws[0].1 = message.clone() } }
+	})
+	let out: Vec<Areas> = []
+	for (areas, problem) in move kinds {
+		if problem.len() > 0 { fail wrong(problem) }
+		out.push(move areas)
+	}
+	out
+}
+
+/// Takes the first base of each line of a BED file or gene of a GTF file, or the last on the minus strand, as a start site.
+/// Those on chrM are left out.
+fn CutSettings.read_tss(mut m: CutSettings, path: str, lay: Layout) needs { std.sys.Stdio, std.sys.Fs } fails { InputError } {
+	let text = read_text(path)?
+	let lines: Vec<BedLine> = []
+	if is_gtf(text) {
+		m.genes = read_genes(path, text, lay)?
+		for x in m.genes { lines.push(BedLine { start: x.start, end: x.end, minus: x.minus }) }
+	} else { lines = bed_lines(path, text, lay)? }
+	for x in lines {
+		let at = if x.minus { x.end - 1 } else { x.start }
+		if lay.under(at).0 == m.mito { continue }
+		m.tss.push(at)
+		m.stranded_tss.push(pack_site(at, x.minus))
+	}
+	m.stranded_tss.sort_u64()
+	m.tss.sort_u64()
+	m.tss.dedup()
+}
+
+/// Peaks to count in. A count is written at one base of its peak, so peaks must not overlap.
+fn read_peaks(path: str, lay: Layout) -> Vec<Peak> needs { std.sys.Stdio, std.sys.Fs } fails { InputError } {
+	let out: Vec<Peak> = []
+	let last: u64 = 0
+	for x in read_bed(path, lay)? {
+		if x.start < last {
+			let (seq, base) = lay.under(x.start)
+			let place = "${std.text.from_utf8_lossy(lay.names[seq])}:${x.start - base}"
+			fail wrong("$path: peaks overlap at $place; merge them first, or sum --cell-signal over them")
+		}
+		last = x.end
+		out.push(Peak { start: x.start, end: x.end, summit: (x.start + x.end) / 2 })
+	}
+	out
+}
+
+/// Whether a sequence is a main chromosome by its name, with or without `chr`: digits, X and Y as in ENCODE's pipeline,
+/// but at most two digits without `chr`; W and Z; Roman numerals; arms such as 2L; and RefSeq's NC_ sequences.
+fn is_main(name: [u8]) -> bool {
+	let named = name.len() > 3 && std.text.from_utf8_lossy(name[0..3]).lower() == "chr"
+	let x = if named { name[3..name.len()] } else { name }
+	let n = x.len()
+	if n == 0 { return false }
+	if n > 3 && x[0] == 'N' && x[1] == 'C' && x[2] == '_' { return true }
+	if n == 1 && (x[0] == 'W' || x[0] == 'Z') { return true }
+	if n == 2 && x[0] >= '0' && x[0] <= '9' && (x[1] == 'L' || x[1] == 'R') { return true }
+	let (plain, roman) = (true, n < 6)
+	for c in x {
+		if (c < '0' || c > '9') && c != 'X' && c != 'Y' { plain = false }
+		if c != 'I' && c != 'V' && c != 'X' { roman = false }
+	}
+	roman || (plain && (named || n < 3))
+}
+
+/// Stands for all sequences that are not main chromosomes.
+const NOT_MAIN: str = "not-main"
+
+/// Joins regions: names of sequences, `not-main` and BED files, separated by commas.
+fn read_areas(list: str, lay: Layout) -> Areas needs { std.sys.Stdio, std.sys.Fs } fails { InputError } {
+	let ranks = sequence_ranks(lay)
+	let all: Vec<(u64, u64)> = []
+	for x in list.split(",") {
+		if x == NOT_MAIN {
+			let before = all.len()
+			for i in 0..lay.names.len() {
+				if !is_main(lay.names[i]) { all.push((lay.starts[i] + ORIGIN, lay.starts[i] + ORIGIN + lay.lens[i])) }
+			}
+			if all.len() - before == lay.names.len() { fail wrong("$NOT_MAIN: no sequence of the index is named like a main chromosome") }
+			continue
+		}
+		match ranks.lookup(x) {
+			.Some(i) => { all.push((lay.starts[i] + ORIGIN, lay.starts[i] + ORIGIN + lay.lens[i])) }
+			.None => {
+				if !(std.sys.Fs.exists(x) ?? false) { fail wrong("'$x' is neither a sequence of the index nor a file") }
+				for y in read_bed(x, lay)? { all.push((y.start, y.end)) }
+			}
+		}
+	}
+	all.sort_unstable()
+	let out = Areas {}
+	for (a, b) in all {
+		let n = out.ends.len()
+		if n > 0 && a <= out.ends[n - 1] {
+			out.ends[n - 1] = std.num.max(out.ends[n - 1], b)
+		} else {
+			out.starts.push(a)
+			out.ends.push(b)
+		}
+	}
+	out
+}
+
+/// The barcodes of a file in its order, and the number of each one's group; NONE for a barcode without one.
+/// `ranks` finds a barcode's number by its name.
+struct CellList { names: Vec<str> = [], groups: Vec<u64> = [], group_names: Vec<str> = [], ranks: std.Map<str, u64> }
+
+fn CellList.none() -> CellList { CellList { ranks: std.Map.new<str, u64>() } }
+
+/// The number of a barcode of the reads or of a fragment file, where it may end in `-1` though it does not in the list; NONE if it is
+/// not there.
+fn CellList.find(c: CellList, name: str) -> u64 {
+	let at = c.ranks.lookup(name) ?? NONE
+	if at == NONE && name.ends_with("-1") { c.ranks.lookup(name[0..name.len() - 2]) ?? NONE } else { at }
+}
+
+/// First fields of a header, the first line that is no comment.
+const CELL_HEADERS: [str; 7] = ["", "barcode", "barcodes", "Barcode", "cell", "cell_id", "index"]
+
+/// Reads lines of a barcode and, after a tab or a comma, its group. A barcode is also known without a final `-1`.
+fn CellList.load(path: str) -> CellList needs { std.sys.Fs } fails { InputError } {
+	let d = read_text(path)?
+	let r = CellList.none()
+	let group_ranks = std.Map.new<str, u64>()
+	let first = true
+	let l = Lines {}
+	while l.step(d) {
+		if l.to == l.from || d[l.from] == '#' { continue }
+		let first_end = field_end(d, l.from, l.to)
+		let name = plain_text(d, l.from, first_end)
+		if first && is_one_of(name, CELL_HEADERS) { first = false; continue }
+		first = false
+		let group = if first_end < l.to { plain_text(d, first_end + 1, field_end(d, first_end + 1, l.to)) } else { "" }
+		if name.len() == 0 { fail wrong("$path, line ${l.number}: no barcode") }
+		let short = if name.ends_with("-1") { name[0..name.len() - 2].clone() } else { name.clone() }
+		if r.ranks.contains(short) { fail wrong("$path, line ${l.number}: $name is there twice") }
+		r.ranks.insert(short, r.names.len())
+		r.names.push(name)
+		if group.len() == 0 { r.groups.push(NONE); continue }
+		let g = group_ranks.lookup(group) ?? r.group_names.len()
+		if g == r.group_names.len() { group_ranks.insert(group.clone(), g); r.group_names.push(group) }
+		r.groups.push(g)
+	}
+	if r.names.len() == 0 { fail wrong("$path holds no barcodes") }
+	r
+}
+
+/// Where the field that begins at `from` ends: at a tab, a comma or `to`. Those between quotes belong to the field.
+fn field_end(d: [u8], from: u64, to: u64) -> u64 {
+	let at = if from < to && d[from] == '"' { std.bytes.find_byte(d, from + 1, to, '"') } else { from }
+	if at == to { at = from }
+	while at < to && d[at] != '\t' && d[at] != ',' { at += 1 }
+	at
+}
+
+/// `d[from..to]` as text, without quotes around it.
+fn plain_text(d: [u8], from: u64, to: u64) -> str {
+	let quoted = to > from + 1 && d[from] == '"' && d[to - 1] == '"'
+	std.text.from_utf8_lossy(if quoted { d[from + 1..to - 1] } else { d[from..to] })
+}
