@@ -10,7 +10,8 @@
 bloodmap maps bulk and single-cell ATAC-seq reads to fragments. The same run can also call peaks, write signal
 tracks, count cuts per cell in peaks and genes, and report quality figures. It is a rewrite of the ATAC-seq part of
 chromap in the [Blood](https://github.com/anomalyco/blood) language. Its output is close to chromap's but
-[not identical](https://bloodmap.readthedocs.io/en/latest/chromap.html), and it has no ChIP-seq, Hi-C or BAM output.
+[not identical](https://bloodmap.readthedocs.io/en/latest/chromap.html), and it has no ChIP-seq, Hi-C or BAM output. The
+[limitations](https://bloodmap.readthedocs.io/en/latest/limitations.html) say when to use another tool.
 
 <!-- headline -->
 

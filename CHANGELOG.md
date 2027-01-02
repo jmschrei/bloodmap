@@ -9,6 +9,7 @@
 - `--help` and the documentation say which quality figures `--exclude` does not change. They said that excluded fragments are used for
   none, but the numbers and shares of fragments, duplicates and chrM, NRF, PBC1, PBC2, the library size, and the lengths and nucleosome
   figures of `--qc` count them too.
+- The documentation has a page of limitations: for which reads and questions another tool is better, and what to check in the results.
 
 ## 0.1.0
 
