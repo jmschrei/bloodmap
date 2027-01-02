@@ -27,6 +27,7 @@ outputs
 fragments
 encode
 chromap
+limitations
 ```
 
 ```{toctree}
