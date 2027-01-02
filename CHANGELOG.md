@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `bloodmap index` and `bloodmap peaks` print a note if a BGZF file has no end marker, as `bloodmap map` does for reads. A reference or
+  fragment file that was cut between two blocks was taken as complete.
+- The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
+  are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
 - `--chr-order` no longer changes counts. With an order other than that of the reference, peaks on the chromosomes out of place got no
   cuts in peak matrices, `--group-counts` and `--replicated-peaks`, or the run stopped with exit code 101. Runs with sequence names of very different
   lengths could stop in the same way.
