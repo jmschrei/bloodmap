@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `bloodmap index` also notes the haplotype sequences of UCSC's hg19, such as `chr6_apd_hap1`. With them nearly all fragments in
+  the MHC are lost, and nothing said so.
+
 ## 0.1.0
 
 The first release.

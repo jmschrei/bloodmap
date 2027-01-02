@@ -400,7 +400,7 @@ fn note_copies(g: Genome) needs { std.sys.Stdio } {
 	let alts: u64 = 0
 	for s in g.seqs {
 		let name = text_of(s.name)
-		if name.ends_with("_alt") || name.starts_with("HLA-") { alts += 1 }
+		if name.ends_with("_alt") || name.contains("_hap") || name.starts_with("HLA-") { alts += 1 }
 	}
 	if alts > 0 {
 		std.sys.Stdio.eprintln(one_line("Note: $alts sequences are ALT or HLA sequences, further versions of regions such as the MHC.

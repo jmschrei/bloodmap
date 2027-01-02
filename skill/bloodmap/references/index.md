@@ -14,6 +14,7 @@ bloodmap index --check-index -x ref.bloodmap
 | Genome | Use |
 |---|---|
 | hg38 | NCBI's `GCA_000001405.15_GRCh38_no_alt_analysis_set`, not UCSC's `hg38.fa` |
+| hg19 | UCSC's `hg19.fa` without the sequences that have `_hap` in their names |
 | others | the primary assembly, without ALT or HLA sequences |
 
 With ALT sequences, reads from the regions they repeat fit several places and are dropped at the default MAPQ of 30: nearly all of the
