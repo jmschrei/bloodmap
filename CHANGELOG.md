@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
+  are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
+
 ## 0.1.0
 
 The first release.
