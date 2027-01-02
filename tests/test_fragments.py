@@ -6,6 +6,7 @@ import os
 import random
 
 from common import BARCODE, PEAK_OPTIONS, bloodmap, check, data, read_bytes, refused, rows, spans, stops, write_rows
+from common import write_bytes
 from expected import read_figwig
 
 CELL_OUTPUTS = ['np', 'fw', 'cells.fw', 'tsv', 'm.fw']
@@ -113,6 +114,18 @@ def test_large_files():
 	for x in lines:
 		want[x[3]] = want.get(x[3], 0) + 1
 	check('files of several pieces', len(text) > 3 << 20 and read_bytes('a') == read_bytes('b') and table == want)
+
+
+def test_end_marker():
+	"""BGZF files without the empty block at their end may lack fragments, so they are read with one note for all of them."""
+	bloodmap(*data.mapping, *data.pair, '-o', 'x.bed.gz')
+	whole = read_bytes('x.bed.gz')
+	write_bytes('1.bed.gz', whole[:-28])
+	write_bytes('2.bed.gz', whole[:-28])
+	for files, count in (('x.bed.gz', 0), ('1.bed.gz', 1), ('1.bed.gz,2.bed.gz', 1)):
+		p = bloodmap('peaks', *data.settings, '--fragments', files, '--signal', 'x.fw')
+		noted = p.stderr.count('no end marker of BGZF in 1.bed.gz') == count and ('and 1 more' in p.stderr) == (',' in files)
+		check(f'the end marker of {files}', noted, p.stderr)
 
 
 def test_names_of_barcodes():

@@ -130,7 +130,7 @@ stop it.
 | `the input files hold different numbers of records` | a file is cut short, or lanes are in another order in `-1`, `-2` and `-b` |
 | `is given both as first and as second reads` | correct `-1` and `-2` |
 | `is damaged or truncated` | download the file again; check its size or checksum |
-| `no end marker of BGZF in` | many complete files lack it, all of ENCODE's among them; a file cut exactly between two blocks does too: compare the number of reads or the checksum with the source |
+| `no end marker of BGZF in` | many complete files lack it, all of ENCODE's among them; a file cut exactly between two blocks does too: compare the number of reads, of sequences of a reference or of fragments, or the checksum, with the source |
 | `this program writes BED, not alignments` | there is no BAM output |
 | `inputs are pipes. Each needs a program of its own` | one program that writes two named pipes, such as `samtools fastq -1 p1 -2 p2`, can make the run wait for ever: write files instead |
 | `is a plain gzip file, which only one thread can decode` | harmless. `bgzip` the files if they are mapped often |
@@ -402,7 +402,7 @@ holes.
 | `tss_enrichment` | as for the library; a barcode with few cuts is held low |
 | `fraction_in_peaks` | share of cuts in peaks |
 | `nucleosome_signal` | fragments of 151 to 300 bases over those under 150 |
-| `multiplet_score` | above 2 suggests two cells with one barcode |
+| `multiplet_score` | higher for two cells with one barcode, but also for deep cells. Rank by it and remove no more than the expected share of doublets; no fixed limit holds |
 
 `multiplet_score` finds most doublets with about 20,000 fragments per cell and few under 3,000. A low score does not rule one out.
 "# },

@@ -21,7 +21,7 @@ stop it.
 | `the input files hold different numbers of records` | a file is cut short, or lanes are in another order in `-1`, `-2` and `-b` |
 | `is given both as first and as second reads` | correct `-1` and `-2` |
 | `is damaged or truncated` | download the file again; check its size or checksum |
-| `no end marker of BGZF in` | many complete files lack it, all of ENCODE's among them; a file cut exactly between two blocks does too: compare the number of reads or the checksum with the source |
+| `no end marker of BGZF in` | many complete files lack it, all of ENCODE's among them; a file cut exactly between two blocks does too: compare the number of reads, of sequences of a reference or of fragments, or the checksum, with the source |
 | `this program writes BED, not alignments` | there is no BAM output |
 | `inputs are pipes. Each needs a program of its own` | one program that writes two named pipes, such as `samtools fastq -1 p1 -2 p2`, can make the run wait for ever: write files instead |
 | `is a plain gzip file, which only one thread can decode` | harmless. `bgzip` the files if they are mapped often |

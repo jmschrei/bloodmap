@@ -355,6 +355,7 @@ fn read_fragments(o: Options, form: FragmentForm, s: Style, mut workers: Vec<Wor
 	let paths = o.fragments.clone()
 	let (whole, jobs): (Vec<Job>, Vec<Job>) = ([], [])
 	let fds: Vec<i32> = []
+	let cut: Vec<str> = []
 	for i in 0..paths.len() {
 		let fd = try { std.sys.Fs.open(paths[i], std.sys.OpenHow.Read)? } catch { _ => fail wrong("cannot open ${paths[i]}") }
 		let size = std.sys.Fs.size(fd) ?? 0
@@ -362,6 +363,7 @@ fn read_fragments(o: Options, form: FragmentForm, s: Style, mut workers: Vec<Wor
 		head.truncate(fd.pread(mut head.view_of_mut(), 0) ?? 0)
 		let bgzf = bgzf_at(head, 0)
 		let raw = std.os.into_raw(move fd)
+		if bgzf && lacks_end(raw, size) { cut.push(paths[i].clone()) }
 		fds.push(raw)
 		if is_gzip(head) && !bgzf {
 			whole.push(Job { stream: 0, file: i, order: 0, fd: raw, from: 0, to: size, size, bgzf })
@@ -374,6 +376,7 @@ fn read_fragments(o: Options, form: FragmentForm, s: Style, mut workers: Vec<Wor
 			at = to
 		}
 	}
+	note_cut_files(cut, "fragments")
 	let r = FragmentReader {
 		paths: o.fragments.clone(), sources: o.sources.clone(), form, lay: lay.clone(), ranks: sequence_ranks(lay), shift: o.shift,
 		seen: [],
