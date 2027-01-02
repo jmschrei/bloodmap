@@ -27,6 +27,9 @@ const CELL_SMOOTH: u64 = 2
 const LEAST_CELL: u64 = 10
 const USUAL_CELL: u64 = 1000
 
+/// More cells than one channel of a droplet kit usually holds, above which the log asks to look at them.
+const MANY_CELLS: u64 = 25000
+
 /// The sum of a histogram over bin `i` and its neighbours.
 fn around_bin(x: [u64], i: u64) -> u64 {
 	let sum: u64 = 0
@@ -68,6 +71,10 @@ fn Options.cell_limit(o: Options, counts: BarcodeCounts, place: str) -> u64 need
 	let n: u64 = 0
 	for j in 0..counts.keys.len() { if counts.keys[j] != NONE && counts.counts[j] >= found { n += 1 } }
 	std.sys.Stdio.eprintln("Found $n cells$place, the barcodes with at least $found fragments.")
+	if n > MANY_CELLS {
+		std.sys.Stdio.eprintln(one_line("Note: these are more cells than most libraries hold, so many may be background.
+			--min-cell-tss 4 with --tss, or --min-cell-fragments, leaves it out."))
+	}
 	found
 }
 

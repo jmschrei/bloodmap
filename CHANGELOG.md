@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The log has a note if more than 25,000 cells are called, or if most cells have a TSS enrichment under 2. In samples with much free DNA
+  the background can be called as cells: 67,768 in a library of psoas muscle, of which 64,085 had an enrichment under 2.
+
 ## 0.1.0
 
 The first release.

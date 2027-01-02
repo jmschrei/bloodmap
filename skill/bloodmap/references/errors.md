@@ -36,6 +36,7 @@ stop it.
 | `the barcodes match the whitelist as reverse complements` | harmless |
 | `the reads of -b are too short for` | `-b` names the sample index, or the kit is wrong |
 | `so there is nothing to write to`, `the other outputs are complete` | no barcode is a cell, so matrices are missing, and the exit code is 1: `references/single-cell.md`, *Cells* |
+| `more cells than most libraries hold`, `cells have a TSS enrichment under` | background was called as cells: look at `cells.tsv`, then set `--min-cell-tss 4` or `--min-cell-fragments` |
 | `do not stand out from the background` | look at the ranks in `report.html`, then set `--min-cell-fragments` |
 
 ## Peaks and files

@@ -396,6 +396,24 @@ fn drop_poor_cells(
 	out
 }
 
+/// The median TSS enrichment of cells below which the log asks whether they are background.
+const POOR_CELLS: u64 = 2
+
+/// Says so if the cuts of most cells are not near start sites, as those of background are not.
+fn note_poor_cells(places: [CellPlaces], called: [bool]) needs { std.sys.Stdio } {
+	let rises: Vec<f64> = []
+	for i in 0..places.len() {
+		let c = places[i].cuts
+		let flanks = std.num.max(c.in_flanks, TSS_FLOOR) * (2 * TSS_NEAR + 1)
+		if called[i] { rises.push((c.near_tss * 2 * TSS_FLANK).to_f64() / flanks.to_f64()) }
+	}
+	let poor: u64 = 0
+	for x in rises { if x < POOR_CELLS.to_f64() { poor += 1 } }
+	if 2 * poor <= rises.len() { return }
+	std.sys.Stdio.eprintln(one_line("Note: $poor of the ${rises.len()} cells have a TSS enrichment under $POOR_CELLS, so many may be
+		background. --min-cell-tss 4 leaves them out."))
+}
+
 /// Writes the figures of the library as JSON for --qc, and for --cell-qc those of the cells and of all barcodes that are not
 /// nearly empty as a table, and the page of --report.
 fn write_quality(
@@ -412,6 +430,7 @@ fn write_quality(
 	let places = place_cuts(whole, s.marks, mut workers, lay, bins, peaks, table, src.read_len)
 	let called = if s.marks.cell_list.names.len() > 0 { Vec.filled<bool>(table.names.len(), true) } else { table.shared_with(cells) }
 	let tallies = CellTallies.of(table, workers)
+	if s.marks.tss.len() > 0 && s.marks.cell_list.names.len() == 0 { note_poor_cells(places.cells, called) }
 	if whole {
 		let t = QualityCounts.new()
 		t.make_room()
