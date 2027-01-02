@@ -6,7 +6,10 @@ import random
 import subprocess
 
 from common import BARCODE, PEAK_OPTIONS, bloodmap, check, data, flip, read_bytes, rows, write_reads, write_rows
+from common import spans
 from expected import GENOME_SIZE, cell_fragments, fragments_per_cell, in_peaks, per_cell, read_figwig
+from test_replicates import draw
+from test_samples import table_of
 
 
 def test_10x_matrix():
@@ -148,6 +151,37 @@ def test_given_peaks():
 	names, got = read_figwig('m.fw')
 	want = in_peaks(cell_fragments(), kept, [(n, a, b, (a + b) // 2) for n, a, b in given])
 	check('counts in given peaks', names == kept and got == want, f'{len(want)} of {len(given)} peaks')
+
+
+def test_counts_in_another_order():
+	"""--chr-order changes the order of the peaks in tables and matrices, but not the cuts in a peak."""
+	write_rows('order.txt', [['chrC'], ['chrA']])
+	write_rows('groups.tsv', [[c, f'g{i % 3}'] for i, c in enumerate(data.cells)])
+	for i in '01':
+		write_rows(f'{i}.bed', draw([(name, at, 40) for name in data.genome for at in (9000, 20000, 31000)]))
+	runs = {
+		'matrix': (data.by_cell, ['--peak-matrix', 'm.fw', '--min-cell-fragments', '1']),
+		'given peaks': (data.by_cell, ['--peak-matrix', 'm.fw', '--min-cell-fragments', '1']),
+		'groups': (data.by_cell, ['--cell-groups', 'groups.tsv', '--group-counts', 'x.tsv']),
+		'peaks of groups': (data.by_cell, ['--cell-groups', 'groups.tsv', '--group-peaks', 'folder', '--group-counts', 'x.tsv']),
+		'samples': ('a=0.bed,b=1.bed', ['--group-counts', 'x.tsv']),
+		'summits': (data.by_cell, ['--call-summits', '--peak-matrix', 'm.fw', '--min-cell-fragments', '1']),
+	}
+	for name, (files, more) in runs.items():
+		got = []
+		for order in ([], ['--chr-order', 'order.txt']):
+			which = ['--use-peaks', 'given.bed'] if name == 'given peaks' else ['--call-peaks', 'x.np', *PEAK_OPTIONS]
+			bloodmap('peaks', *data.settings, '--fragments', files, *which, *more, *order)
+			if name == 'matrix':
+				write_rows('given.bed', [x[:3] for x in rows('x.np')])
+			table = sorted(rows('x.tsv')) if 'x.tsv' in more else read_figwig('m.fw')
+			got.append((sorted(x[:3] for x in rows('x.np')), table))
+		check(f'another order of sequences: {name}', got[0] == got[1] and len({x[0] for x in got[0][0]}) == 3)
+	usual = ['peaks', *data.settings, '--fragments', 'a=0.bed,b=1.bed', '--call-peaks', 'x.np', *PEAK_OPTIONS]
+	bloodmap(*usual, '--replicated-peaks', '--group-counts', 'x.tsv', '--chr-order', 'order.txt')
+	peaks = spans(rows('x.np'))
+	good = rows('x.tsv') == table_of(peaks, {'a': rows('0.bed'), 'b': rows('1.bed')}) and len({x[0] for x in peaks}) == 3
+	check('another order of sequences: replicates', good, str(rows('x.tsv')[:5]))
 
 
 def test_groups():

@@ -115,7 +115,9 @@ const CHOICES: [Choice; 55] = [
 	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "regions", letter: "", value: "NAME=FILE,...", need: Need.Nothing,
 		help: "BED files of kinds of regions, such as promoters: the share of cuts in each, for --qc" },
 	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "exclude", letter: "", value: "LIST", need: Need.Nothing,
-		help: "sequences and BED files, cut by commas; fragments with a cut there are kept in -o but not used for anything in this section.
+		help: "sequences and BED files, cut by commas; fragments with a cut there are kept in -o but not used for anything in this section,
+		except that the numbers and shares of fragments, duplicates and chrM, NRF, PBC1, PBC2, the library size and the lengths of --qc
+		count them too.
 		not-main stands for all but the main chromosomes: numbers, Roman numerals, X, Y, W, Z and arms such as 2L, with or without chr, and
 		RefSeq's NC_ sequences" },
 	Choice { group: Group.Cuts, on: MAP | PEAKS, name: "tss", letter: "", value: "FILE", need: Need.Nothing,
