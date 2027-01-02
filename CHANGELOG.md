@@ -6,6 +6,9 @@
   fragment file that was cut between two blocks was taken as complete.
 - The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
   are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
+- `--help` and the documentation say which quality figures `--exclude` does not change. They said that excluded fragments are used for
+  none, but the numbers and shares of fragments, duplicates and chrM, NRF, PBC1, PBC2, the library size, and the lengths and nucleosome
+  figures of `--qc` count them too.
 - The documentation has a page of limitations: for which reads and questions another tool is better, and what to check in the results.
 
 ## 0.1.0
