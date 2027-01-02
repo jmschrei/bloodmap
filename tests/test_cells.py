@@ -154,13 +154,14 @@ def test_given_peaks():
 
 
 def test_counts_in_another_order():
-	"""--chr-order changes the order of the peaks in tables and matrices, but no count."""
+	"""--chr-order changes the order of the peaks in tables and matrices, but not the cuts in a peak."""
 	write_rows('order.txt', [['chrC'], ['chrA']])
 	write_rows('groups.tsv', [[c, f'g{i % 3}'] for i, c in enumerate(data.cells)])
 	for i in '01':
 		write_rows(f'{i}.bed', draw([(name, at, 40) for name in data.genome for at in (9000, 20000, 31000)]))
 	runs = {
 		'matrix': (data.by_cell, ['--peak-matrix', 'm.fw', '--min-cell-fragments', '1']),
+		'given peaks': (data.by_cell, ['--peak-matrix', 'm.fw', '--min-cell-fragments', '1']),
 		'groups': (data.by_cell, ['--cell-groups', 'groups.tsv', '--group-counts', 'x.tsv']),
 		'peaks of groups': (data.by_cell, ['--cell-groups', 'groups.tsv', '--group-peaks', 'folder', '--group-counts', 'x.tsv']),
 		'samples': ('a=0.bed,b=1.bed', ['--group-counts', 'x.tsv']),
@@ -169,7 +170,10 @@ def test_counts_in_another_order():
 	for name, (files, more) in runs.items():
 		got = []
 		for order in ([], ['--chr-order', 'order.txt']):
-			bloodmap('peaks', *data.settings, '--fragments', files, '--call-peaks', 'x.np', *PEAK_OPTIONS, *more, *order)
+			which = ['--use-peaks', 'given.bed'] if name == 'given peaks' else ['--call-peaks', 'x.np', *PEAK_OPTIONS]
+			bloodmap('peaks', *data.settings, '--fragments', files, *which, *more, *order)
+			if name == 'matrix':
+				write_rows('given.bed', [x[:3] for x in rows('x.np')])
 			table = sorted(rows('x.tsv')) if 'x.tsv' in more else read_figwig('m.fw')
 			got.append((sorted(x[:3] for x in rows('x.np')), table))
 		check(f'another order of sequences: {name}', got[0] == got[1] and len({x[0] for x in got[0][0]}) == 3)
