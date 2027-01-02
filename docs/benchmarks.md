@@ -111,7 +111,8 @@ Inputs have 0.5 or 2 million pairs with 0.2% substitutions unless said otherwise
 Where a fragment is shorter than its reads, they run into the adapter. bloodmap and chromap trim pairs themselves. For the other mappers fastp trimmed the pairs
 (`-Q -l 20`, with `-g` for the two inputs with poly-G tails). Without it, bwa-mem3 places 59.9% of the pairs of 250 bases right,
 and 94.1% with it. In the tables of single reads, of inputs without a right place, and of alleles and peaks, only Bowtie 2
-of these mappers got trimmed reads. Where mates differ in length, fastp cuts many of the longer ones to the length of the shorter, which costs bwa-mem2, bwa-mem3 and minimap2 accuracy in the two inputs with such mates:
+of these mappers got trimmed reads. Where a fragment is shorter than the longer of two unequal mates, fastp cuts that mate to the length of the shorter one, not to that of the fragment.
+This costs bwa-mem2, bwa-mem3 and minimap2 accuracy in the inputs with mates of 28 and 91 and of 36 and 101 bases:
 without trimming, bwa-mem3 places 91.1% and 92.0% right there.
 strobealign ran the trimmed pairs of 200 bases with its index for reads of 150.
 
