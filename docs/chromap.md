@@ -23,4 +23,4 @@ bloodmap does what `chromap --preset atac` does, but it is not an exact copy. ch
   `-q` above 40 drops them all.
 - With `-q 0` the two agree less, because chromap picks at random among places that are equally good.
 - The output does not depend on the number of threads.
-- A truncated gzip file always stops the run. chromap accepts some with single reads.
+- A truncated gzip file stops the run, unless it is BGZF and was cut between two blocks, which gives a note. chromap accepts some with single reads.

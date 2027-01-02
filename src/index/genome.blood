@@ -31,6 +31,8 @@ struct Genome {
 	fresh: bool = true,
 	/// The names of all sequences up to here.
 	names: std.Set<str>,
+	/// Whether the file is BGZF without the block that should end it.
+	cut: bool = false,
 }
 
 /// The code of a letter, or `SKIP`.
@@ -193,7 +195,10 @@ fn read_genome(path: str, threads: u64) -> Genome needs { std.tasks.Tasks, std.o
 	let g = Genome.new(std.num.min(bases + 1000 * PAD, AXIS))
 	if !zipped {
 		g.feed(d, threads)?
-	} else if bgzf_at(d, 0) { g.feed_blocks(d, path, threads)? } else { g.feed_gzip(d, path, threads)? }
+	} else if bgzf_at(d, 0) {
+		g.feed_blocks(d, path, threads)?
+		g.cut = !d.ends_with(press_end())
+	} else { g.feed_gzip(d, path, threads)? }
 	if g.heading { g.begin()? }
 	g.close()
 	if g.seqs.len() == 0 { fail wrong("the reference $path has no sequences") }
