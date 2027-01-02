@@ -16,6 +16,8 @@
   cuts in peak matrices, `--group-counts` and `--replicated-peaks`, or the run stopped with exit code 101, and figwig
   could not read a `.fw` matrix of peaks. Runs with sequence names of very different
   lengths could stop in the same way.
+- Reads in the order of the genome can be mapped with barcodes of more than 16 bases or with barcodes and a large `-l`, such as 3000.
+  Such runs could stop with an assertion and exit code 101, as one of 188,000 pairs did.
 
 ## 0.1.0
 
