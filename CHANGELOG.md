@@ -7,7 +7,8 @@
 - The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
   are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
 - If fewer than ten barcodes stand out as cells, the cells are looked for among the others. A few clumps of nuclei could hold more fragments than all cells together, and then only
-  they were called: 2 or 3 cells instead of some 200 in random halves of a PBMC library.
+  they were called: 3 or 4 cells instead of some 200 in random halves of a PBMC library. A library of fewer than ten cells
+  may now need `--min-cell-fragments`.
 
 ## 0.1.0
 

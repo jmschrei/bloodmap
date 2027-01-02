@@ -45,7 +45,8 @@ ends of fragments as two tracks. [Cherimoya](https://github.com/jmschrei/cherimo
 ## Cells
 
 Outputs per cell hold the barcodes that are cells. A histogram of the barcodes by the logarithm of their fragments usually has two peaks, background and cells, and the
-threshold is the lowest point between them. The log names it. If cells do not stand out, it is 1,000. If no barcode has that many, no matrix can be written, and the run ends with an error
+threshold is the lowest point between them. The log names it. If fewer than ten barcodes are above it, a few clumps of nuclei may hide the cells, and a threshold of 100 or more is
+looked for below them; set `--min-cell-fragments` for a library of fewer than ten cells. If cells do not stand out, it is 1,000. If no barcode has that many, no matrix can be written, and the run ends with an error
 although the other files are complete. `--min-cell-fragments` sets another one, and `--min-cell-tss` also asks for a TSS enrichment. On 10x's
 fragment file of 10,000 PBMCs this finds 99.8% of Cell Ranger ATAC's cells, and on one of a multiome library, where Cell Ranger ARC also uses the RNA, 93%.
 

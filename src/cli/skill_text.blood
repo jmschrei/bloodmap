@@ -503,7 +503,8 @@ and `--cell-groups`, then use the new names.
 
 ## Cells
 
-Outputs per cell hold barcodes with enough fragments. The limit is found from the library, and the log names it. If cells do not stand
+Outputs per cell hold barcodes with enough fragments. The limit is found from the library, and the log names it. For a library
+or sample of fewer than ten cells, set `--min-cell-fragments`, as the background can else be taken for cells. If cells do not stand
 out, 1000 is used, and a note says so. If no barcode has so many, as in a small test library, the matrices are not written and the run ends
 with an error, but the other files are complete. Then run `bloodmap peaks` on the fragments with one of the options below; do not map
 again. Look at the plot of ranks in `report.html` before changing the limit.

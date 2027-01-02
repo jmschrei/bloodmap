@@ -74,6 +74,7 @@ test "deep cells are not taken for clumps" {
 	assert cells_barcodes_with([(5000, 500), (30, 120000)]).find_cells() > 500
 	assert cells_barcodes_with([(5000, 500), (10, 2000000)]).find_cells() > 500
 	assert cells_barcodes_with([(3, 2000000)]).find_cells() > 500
+	assert cells_barcodes_with([(900, 40), (5, 20000)]).find_cells() > 500
 }
 
 test "barcodes with fewer than ten fragments are no hill" {
