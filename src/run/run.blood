@@ -133,7 +133,8 @@ fn report_reads(records: u64, workers: [Worker], gate: Gate) -> (u64, u64) needs
 		std.sys.Stdio.eprintln("Number of reads left out as $whose have fewer than ${gate.least} bases$trimmed: ${stats.short}.")
 	}
 	let reads = gate.mates() * records
-	let tried = reads - stats.short
+	let skipped = stats.short + gate.mates() * unlisted
+	let tried = if skipped < reads { reads - skipped } else { 0 }
 	if tried >= ENOUGH_READS && stats.mapped < tried / 5 {
 		let share = decimal(100.0 * stats.mapped.to_f64() / reads.to_f64(), 1)
 		let mates = if gate.paired { "are -1 and -2 the two mates in the same order, " } else { "" }
