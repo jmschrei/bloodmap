@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `--chr-order` no longer changes counts. With an order other than that of the reference, peaks on the chromosomes out of place got no
+  cuts in peak matrices, `--group-counts` and `--replicated-peaks`, or the run stopped with exit code 101. Runs with sequence names of very different
+  lengths could stop in the same way.
+
 ## 0.1.0
 
 The first release.

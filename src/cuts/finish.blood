@@ -55,7 +55,7 @@ fn CutCollector.scan_span(
 }
 
 /// Finds the hills of the genome if peaks are `wanted`, and writes the files of the signal that --signal names, in one pass over the
-/// cuts. Returns the peaks.
+/// cuts. Returns the peaks by where they start, which --chr-order makes another order than that of the sequences' numbers.
 fn scan_genome(
 	mut outs: Outputs, o: Options, wanted: bool, s: CutSettings, t: PeakTest, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts],
 ) -> Vec<Peak> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { InputError } {
@@ -89,7 +89,10 @@ fn scan_genome(
 		q.finish(lay, TILE_BASES, "", heads)?
 	}
 	if o.bigwig.len() > 0 { q.bigwig.finish(mut workers, lay)? }
-	if wanted { t.join_hills(q.hills, q.summits) } else { [] }
+	if !wanted { return [] }
+	let peaks = t.join_hills(q.hills, q.summits)
+	peaks.sort_by_key({ p => p.start })
+	peaks
 }
 
 /// The number of cuts that count for peaks: those that are not on chrM.
