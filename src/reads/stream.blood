@@ -47,11 +47,6 @@ fn Stream.open(id: u64, paths: Vec<str>) -> Stream needs { std.sys.Fs, std.os.Li
 		head.truncate(got)
 		let block = bgzf_at(head, 0)
 		s.bgzf.push(block)
-		if block && size >= BGZF_SHORTEST {
-			let last: Vec<u8> = Vec.filled<u8>(BGZF_SHORTEST, 0)
-			let n = fd.pread(mut last.view_of_mut(), size - BGZF_SHORTEST) ?? 0
-			if n == BGZF_SHORTEST && last != press_end() { s.cut.push(p.clone()) }
-		}
 		let text = first_text(head)
 		let odd = not_reads(head, text)
 		if odd.len() > 0 {
@@ -61,10 +56,26 @@ fn Stream.open(id: u64, paths: Vec<str>) -> Stream needs { std.sys.Fs, std.os.Li
 		s.in_order.push(got == 0 || (is_gzip(head) && !block) || !four_line(text))
 		s.heads.push(first_names(text))
 		s.fds.push(std.os.into_raw(move fd))
+		if block && lacks_end(s.fds[s.fds.len() - 1], size) { s.cut.push(p.clone()) }
 	}
 	if s.fds.len() == 0 { s.ended = true }
 	for x in s.in_order { if x { s.serial = true } }
 	s
+}
+
+/// Whether a BGZF file of `size` bytes does not end with the empty block that should be its last.
+fn lacks_end(raw: i32, size: u64) -> bool needs { std.os.Libc } {
+	let last: Vec<u8> = []
+	size >= BGZF_SHORTEST && read_range(raw, size - BGZF_SHORTEST, size, mut last) && last != press_end()
+}
+
+/// Names the BGZF files without the block that should end them, whose end may be missing. `what` is what to count in them.
+fn note_cut_files(cut: [str], what: str) needs { std.sys.Stdio } {
+	if cut.len() == 0 { return }
+	let more = if cut.len() > 1 { " and ${cut.len() - 1} more" } else { "" }
+	std.sys.Stdio.eprintln(one_line("Note: no end marker of BGZF in ${cut[0]}$more.
+		Many complete files lack it, such as those of ENCODE;
+		if in doubt, compare the number of $what or the checksum with the source."))
 }
 
 /// The files `[from, to)` of a stream that was just opened, as a stream of their own.
