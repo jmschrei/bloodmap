@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `bloodmap index` and `bloodmap peaks` print a note if a BGZF file has no end marker, as `bloodmap map` does for reads. A reference or
+  fragment file that was cut between two blocks was taken as complete.
+
 ## 0.1.0
 
 The first release.
