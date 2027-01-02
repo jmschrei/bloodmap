@@ -31,7 +31,7 @@ const USUAL_CELL: u64 = 1000
 /// more fragments than all cells together.
 const FEW_CELLS: u64 = 10
 
-/// The lowest limit that is taken below such a hill, as barcodes with fewer fragments are background.
+/// The lowest limit that is taken below such a hill, as a lower one is more likely within the background.
 const LEAST_BELOW: u64 = 100
 
 /// The sum of a histogram over bin `i` and its neighbours.

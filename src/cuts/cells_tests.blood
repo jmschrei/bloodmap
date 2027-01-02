@@ -68,6 +68,7 @@ test "a few giant barcodes do not hide the cells" {
 	assert limit > 20 && limit <= 5000
 	let clumps = cells_barcodes_with([(20000, 20), (200, 5000), (4, 200000), (3, 2000000)]).find_cells()
 	assert clumps > 20 && clumps <= 5000
+	assert cells_barcodes_with([(20000, 20), (200, 5000), (6, 200000), (6, 2000000)]).find_cells() > 5000
 }
 
 test "deep cells are not taken for clumps" {
