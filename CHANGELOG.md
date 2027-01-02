@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The documentation has a page of limitations: for which reads and questions another tool is better, and what to check in the results.
+
 ## 0.1.0
 
 The first release.
