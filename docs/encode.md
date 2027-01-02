@@ -16,7 +16,8 @@ removes peaks in the blacklist after calling, where bloodmap leaves out fragment
 
 `--qc` writes the pipeline's figures: NRF, PBC1 and PBC2 (without chrM), Picard's estimate of the library size, the share of chrM,
 nucleosome figures, TSS enrichment, the fraction of cuts in peaks and in each file of `--regions`. ENCODE's own shares are of reads, not cuts, and
-`tss_enrichment_encode`, which follows ENCODE's definition, was some 5% higher on long untrimmed reads. It needs the
+`tss_enrichment_encode`, which follows ENCODE's definition, was 15 to 32% lower than the value on ENCODE's portal for four libraries, such as 8.9 and 13.0. A library a little
+below a limit for it can pass in ENCODE's pipeline. It needs the
 length of the reads, so `bloodmap peaks` does not compute it.
 
 `encode_checks` compares them with ENCODE's limits, for bulk libraries on hg38 and mm10 only. The TSS limits hold for RefSeq start sites. The

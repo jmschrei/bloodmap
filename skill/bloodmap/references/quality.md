@@ -33,6 +33,6 @@
 | `tss_enrichment` | as for the library; a barcode with few cuts is held low |
 | `fraction_in_peaks` | share of cuts in peaks |
 | `nucleosome_signal` | fragments of 151 to 300 bases over those under 150 |
-| `multiplet_score` | above 2 suggests two cells with one barcode |
+| `multiplet_score` | higher for two cells with one barcode, but also for deep cells. Rank by it and remove no more than the expected share of doublets; no fixed limit holds |
 
 `multiplet_score` finds most doublets with about 20,000 fragments per cell and few under 3,000. A low score does not rule one out.
