@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A few barcodes with very many fragments no longer hide the cells. They could hold more fragments than all cells together, and then only
+  they were called: 2 or 3 cells instead of some 200 in random halves of a PBMC library.
+
 ## 0.1.0
 
 The first release.

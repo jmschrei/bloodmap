@@ -63,6 +63,12 @@ test "of hills the one with the most fragments, not barcodes, is that of the cel
 	assert cells_barcodes_with([(5000, 200), (100, 6000)]).find_cells() < 200
 }
 
+test "a few giant barcodes do not hide the cells" {
+	let limit = cells_barcodes_with([(20000, 20), (200, 5000), (3, 2000000)]).find_cells()
+	assert limit > 20 && limit <= 5000
+	assert cells_barcodes_with([(20000, 20), (200, 5000)]).find_cells() == limit
+}
+
 test "barcodes with fewer than ten fragments are no hill" {
 	assert cells_barcodes_with([(100000, 9), (10, 10)]).find_cells() == 0
 	assert cells_barcodes_with([]).find_cells() == 0

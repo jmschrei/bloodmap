@@ -27,6 +27,10 @@ const CELL_SMOOTH: u64 = 2
 const LEAST_CELL: u64 = 10
 const USUAL_CELL: u64 = 1000
 
+/// A barcode counts for at most so many fragments when the hill of the cells is chosen, so that a few clumps of nuclei, or of
+/// barcodes, do not outweigh all cells. Hardly any cell has more.
+const GIANT_BARCODE: u64 = 50000
+
 /// The sum of a histogram over bin `i` and its neighbours.
 fn around_bin(x: [u64], i: u64) -> u64 {
 	let sum: u64 = 0
@@ -45,7 +49,7 @@ fn BarcodeCounts.find_cells(c: BarcodeCounts) -> u64 {
 		if c.keys[j] == NONE || c.counts[j] == 0 { continue }
 		let b = CELL_SMOOTH + (std.f64.log10(c.counts[j].to_f64()) * CELL_BINS.to_f64()).to_u64()
 		barcodes[b] += 1
-		fragments[b] += c.counts[j]
+		fragments[b] += std.num.min(c.counts[j], GIANT_BARCODE)
 	}
 	let first = CELL_SMOOTH + CELL_BINS
 	let top = first
