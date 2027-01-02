@@ -124,8 +124,13 @@ fn report_reads(records: u64, workers: [Worker], gate: Gate) -> (u64, u64) needs
 	}
 	if records == 0 { std.sys.Stdio.eprintln("Note: the input holds no reads.") }
 	note_moved_out(stats.moved_out)
+	if stats.short > 0 {
+		let whose = if gate.paired { "they or their mates" } else { "they" }
+		std.sys.Stdio.eprintln("Number of reads left out as $whose are shorter than --min-read-length: ${stats.short}.")
+	}
 	let reads = gate.mates() * records
-	if reads >= ENOUGH_READS && stats.mapped < reads / 5 {
+	let tried = reads - stats.short
+	if tried >= ENOUGH_READS && stats.mapped < tried / 5 {
 		let share = decimal(100.0 * stats.mapped.to_f64() / reads.to_f64(), 1)
 		let mates = if gate.paired { "are -1 and -2 the two mates in the same order, " } else { "" }
 		std.sys.Stdio.eprintln(one_line("Note: only $share% of the reads were mapped. Is the index of the right genome,

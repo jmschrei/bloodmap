@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The log says how many reads were left out because they or their mates are shorter than `--min-read-length`. They were dropped without a
+  count, and if most were, the log asked whether the index is of the right genome.
+
 ## 0.1.0
 
 The first release.

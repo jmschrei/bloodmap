@@ -179,7 +179,7 @@ fn Worker.map_text(
 		if g.paired && !g.plain2 { cut_record(g.span2, streams[1].segs[s2].text, mut y, mut part2) }
 		let v1 = if g.plain1 { streams[0].segs[s1].text.view_of() } else { part1.view_of() }
 		if g.tail.on { x.len = g.tail.cut(v1, x.seq, x.len) }
-		if x.len < least || (g.paired && y.len < least) { continue }
+		if x.len < least || (g.paired && y.len < least) { k.stats.short += g.mates(); continue }
 		let v2 = if g.plain2 { streams[if g.paired { 1 } else { 0 }].segs[s2].text.view_of() } else { part2.view_of() }
 		let whole1 = text_planes(v1, x.seq, std.num.min(x.len, KEPT_BASES))
 		if g.paired { k.paired.push(whole1, text_planes(v2, y.seq, std.num.min(y.len, KEPT_BASES)), code) }
@@ -221,7 +221,7 @@ fn Worker.map_packed(
 			} else { k.single.push(streams[0].packed[c1.seg].read(c1.at), len1, code) }
 			waiting += 1
 			if waiting == PAIRS_PER_BATCH { k.settle(d, ix, r, lay, logs, g); waiting = 0 }
-		}
+		} else if known { k.stats.short += g.mates() }
 		step_packed(streams[0].packed, mut c1)
 		step_packed(streams[mate].packed, mut c2)
 	}
