@@ -30,7 +30,8 @@ the summits differ. The q-value column holds -1.
 
 - `--call-summits` writes a line per summit, `--max-peaks` keeps the peaks with the smallest p-values, and `--peak-pvalue` sets the threshold.
 - `--genome-size` is 94% of the reference unless given.
-- `--exclude blacklist.bed` ignores fragments with a cut in these regions. The fragment file keeps them. **Use a blacklist for human and mouse**, as repeats that the
+- `--exclude blacklist.bed` ignores fragments with a cut in these regions. The fragment file keeps them, and in `--qc` NRF, PBC1, PBC2, the library size, and the
+  lengths and nucleosome figures still count them. **Use a blacklist for human and mouse**, as repeats that the
   reference holds too few copies of otherwise look like strong peaks.
 - `--use-peaks peaks.bed` counts in given peaks instead, so that libraries can be compared.
 - chrM makes no peaks and does not count for the fraction in peaks or TSS enrichment. It stays in the fragments and signal, unless `--exclude not-main` leaves it out. `--mito` names it

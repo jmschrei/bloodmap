@@ -95,7 +95,7 @@ bloodmap peaks -x ref.bloodmap --fragments rep1=rep1.bed.gz,rep2=rep2.bed.gz --r
 | `--peak-pvalue 0.01` | loose by design, for the comparison of replicates. Do not use the peaks of one replicate as a final set |
 | `--peak-merge-max-length` | the longest read; `read_length` under `settings` in `qc.json` has it |
 | `--genome-size 2.7e9` | human, as in MACS2; `hs` stands for another number here. For mouse 1.87e9 |
-| `--exclude` | blacklists: `references/peaks.md`, *Number of peaks*. On scaffolds, chrM and in the blacklist nothing is counted |
+| `--exclude` | blacklists: `references/peaks.md`, *Number of peaks*. Peaks, TSS enrichment and shares of cuts then leave out scaffolds, chrM and the blacklist; NRF, PBC1, PBC2, the library size and the nucleosome figures leave out chrM only |
 | `--tss` | the limits for TSS enrichment are for ENCODE's RefSeq sites, `ENCFF493CCB` for hg38. A GTF gives other numbers |
 
 ## What differs from the pipeline
@@ -363,7 +363,7 @@ The peaks of `--use-peaks` must not overlap. Merge them first, for example with 
 | none on chrM | by intention. `--mito none` treats it like other sequences |
 | a line per summit wanted | `--call-summits` |
 
-`--exclude` also acts on signal, matrices and quality figures, not on `-o`. Leave it out for a track to train a model on, which would else have
+`--exclude` also acts on signal, matrices, TSS enrichment and shares of cuts, not on `-o`, NRF, PBC1, PBC2, the library size or the lengths. Leave it out for a track to train a model on, which would else have
 holes.
 "# },
 	SkillFile { path: "references/quality.md", text: r#"# Quality

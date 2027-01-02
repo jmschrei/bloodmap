@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `--help` and the documentation say which quality figures `--exclude` does not change. They said that excluded fragments are used for
+  none, but NRF, PBC1, PBC2, the library size, and the lengths and nucleosome figures are of all fragments.
+
 ## 0.1.0
 
 The first release.
