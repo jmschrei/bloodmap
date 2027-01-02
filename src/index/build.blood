@@ -428,6 +428,7 @@ fn build_index(o: Options)
 	let bases: u64 = 0
 	for s in g.seqs { bases += s.len }
 	std.sys.Stdio.eprintln("Read ${g.seqs.len()} sequences with $bases bases.")
+	if g.cut { note_cut_files([o.reference.clone()], "sequences") }
 	note_copies(g)
 	warn_of_memory(memory_to_build(bases), "building this index still takes", "it may be stopped for want of it")
 	write_index(g, o.threads, part, fd)?

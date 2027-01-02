@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `bloodmap index` and `bloodmap peaks` print a note if a BGZF file has no end marker, as `bloodmap map` does for reads. A reference or
+  fragment file that was cut between two blocks was taken as complete.
+- The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
+  are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
 - `bloodmap index` also notes the haplotype sequences of UCSC's hg19, such as `chr6_apd_hap1`. With them nearly all fragments in
   the MHC are lost, and nothing said so.
 

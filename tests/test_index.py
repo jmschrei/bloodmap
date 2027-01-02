@@ -56,6 +56,16 @@ def test_forms_of_the_reference():
 		refused(f'a reference with {name}', 'index', '-r', 'form.fa', '-o', 'x.new')
 
 
+def test_end_marker_of_the_reference():
+	"""A BGZF file without the empty block at its end may lack sequences, so it is read with a note."""
+	whole = as_bgzf(read_bytes(data.reference))
+	for name, content, count in (('with', whole, 0), ('without', whole[:-28], 1)):
+		write_bytes('form.fa.gz', content)
+		p = bloodmap('index', '-r', 'form.fa.gz', '-o', 'form.bloodmap')
+		noted = p.stderr.count('no end marker of BGZF in form.fa.gz') == count
+		check(f'a reference {name} an end marker', noted and read_bytes('form.bloodmap') == read_bytes(data.index), p.stderr)
+
+
 def test_copies_in_the_reference():
 	"""Building says what makes regions ambiguous."""
 	text = read_bytes(data.reference).decode()
