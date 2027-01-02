@@ -57,5 +57,5 @@ The peaks of `--use-peaks` must not overlap. Merge them first, for example with 
 | none on chrM | by intention. `--mito none` treats it like other sequences |
 | a line per summit wanted | `--call-summits` |
 
-`--exclude` also acts on signal, matrices, TSS enrichment and shares of cuts, not on `-o`, NRF, PBC1, PBC2, the library size or the lengths. Leave it out for a track to train a model on, which would else have
+`--exclude` also acts on signal, matrices, TSS enrichment and shares of cuts, not on `-o`, the numbers and shares of fragments, duplicates and chrM, NRF, PBC1, PBC2, the library size or the lengths. Leave it out for a track to train a model on, which would else have
 holes.

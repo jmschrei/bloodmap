@@ -22,7 +22,7 @@ bloodmap peaks -x ref.bloodmap --fragments rep1=rep1.bed.gz,rep2=rep2.bed.gz --r
 | `--peak-pvalue 0.01` | loose by design, for the comparison of replicates. Do not use the peaks of one replicate as a final set |
 | `--peak-merge-max-length` | the longest read; `read_length` under `settings` in `qc.json` has it |
 | `--genome-size 2.7e9` | human, as in MACS2; `hs` stands for another number here. For mouse 1.87e9 |
-| `--exclude` | blacklists: `references/peaks.md`, *Number of peaks*. Peaks, TSS enrichment and shares of cuts then leave out scaffolds, chrM and the blacklist; NRF, PBC1, PBC2, the library size and the nucleosome figures leave out chrM only |
+| `--exclude` | blacklists: `references/peaks.md`, *Number of peaks*. Peaks, TSS enrichment and shares of cuts then leave out scaffolds, chrM and the blacklist; NRF, PBC1, PBC2, the library size and the nucleosome figures leave out chrM only, and the numbers of fragments and duplicates nothing |
 | `--tss` | the limits for TSS enrichment are for ENCODE's RefSeq sites, `ENCFF493CCB` for hg38. A GTF gives other numbers |
 
 ## What differs from the pipeline
