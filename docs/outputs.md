@@ -74,6 +74,8 @@ Clusters are usually known only after a first run. [fragments.md](fragments.md) 
 - **Library size** in `--qc` is Picard's estimate from the duplicates. The report also shows how many fragments deeper sequencing would find, with a negative binomial
   model, because Picard's assumption finds too few for libraries of cells.
 - **`nucleosome_signal`** is the number of fragments of 151 to 300 bases over that of fragments under 150, without chrM.
-- **`multiplet_score`** follows AMULET. It is -log10 of the chance of at least so many places where a cell has more than two fragments over one base. A score above 2 suggests two cells with one barcode.
+- **`multiplet_score`** follows AMULET. It is -log10 of the chance of at least so many places where a cell has more than two fragments over one base. It rises with the
+  depth of a cell, so no fixed limit holds: in a PBMC library 24% of the cells were above 2, where under 1% should be doublets. Rank the cells by it, and remove no more than the share of doublets that
+  the number of loaded cells lets expect.
   It needs deep libraries: it found 88% of simulated doublets at 21,500 fragments per cell, 67% at 6,500 and 6% at 2,200.
 - For ENCODE's figures and limits, see [encode.md](encode.md).
