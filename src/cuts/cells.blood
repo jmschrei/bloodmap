@@ -232,8 +232,9 @@ fn CellTracks.tile_bases(c: CellTracks, lay: Layout) -> u64 fails { InputError }
 }
 
 /// Writes the cuts of each track at each base; or, with an empty `what`, those in each of `peaks`, at the base of its
-/// summit. `what` is "cell" or "group", for the message and the file's attributes. Without a track nothing is written, as
-/// a figwig file has at least one, and the file is noted as missing.
+/// summit. The tiles of a file follow the numbers of the sequences, which are not the order of --chr-order. `what` is "cell" or
+/// "group", for the message and the file's attributes. Without a track nothing is written, as a figwig file has at least one, and the
+/// file is noted as missing.
 fn write_cells(
 	mut outs: Outputs, path: str, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts],
 	peaks: [Peak], cells: CellTracks, what: str,
@@ -247,6 +248,7 @@ fn write_cells(
 	let in_peaks = what.len() == 0
 	let tile = cells.tile_bases(lay)?
 	let spans = if in_peaks { peak_spans(lay, tile, peaks) } else { genome_spans(lay, tile) }
+	spans.sort_by_key({ x => x.first_tile })
 	let queue = std.sync.Mutex.new(SpanQueue.new(Figwig.open(mut outs, path)?, BigWig.none(), n))
 	let next = std.sync.Atomic.new<u64>(0)
 	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>
