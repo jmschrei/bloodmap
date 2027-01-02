@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Reads in the order of the genome can be mapped with barcodes of more than 16 bases or a large `-l`, such as 3000. Such runs stopped with an
+  assertion and exit code 101 from some 280,000 pairs on.
+
 ## 0.1.0
 
 The first release.
