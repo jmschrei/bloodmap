@@ -46,8 +46,8 @@ ends of fragments as two tracks. [Cherimoya](https://github.com/jmschrei/cherimo
 
 Outputs per cell hold the barcodes that are cells. A histogram of the barcodes by the logarithm of their fragments usually has two peaks, background and cells, and the
 threshold is the lowest point between them. The log names it. If cells do not stand out, it is 1,000. If no barcode has that many, no matrix can be written, and the run ends with an error
-although the other files are complete. `--min-cell-fragments` sets another one, and `--min-cell-tss` also asks for a TSS enrichment. In samples with much free DNA the background can be called as cells. The log has a note if there are more than 25,000, or if most have a
-TSS enrichment under 2; `--min-cell-tss 4` then leaves the background out. On 10x's
+although the other files are complete. `--min-cell-fragments` sets another one, and `--min-cell-tss` also asks for a TSS enrichment. In samples with much free DNA the background can be called as cells. The log has a note if there are more
+than 25,000. A higher `--min-cell-fragments` leaves the background out. `--min-cell-tss` does too, but also drops good cells of few fragments, as their enrichment is not known well. On 10x's
 fragment file of 10,000 PBMCs this finds 99.8% of Cell Ranger ATAC's cells, and on one of a multiome library, where Cell Ranger ARC also uses the RNA, 93%.
 
 - `--peak-matrix FOLDER` writes `matrix.mtx.gz`, `barcodes.tsv.gz` and `features.tsv.gz` as 10x does. `scanpy.read_10x_mtx(folder, gex_only=False)` reads them.

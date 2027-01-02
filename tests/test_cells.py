@@ -152,17 +152,18 @@ def test_given_peaks():
 
 
 def test_background_as_cells():
-	"""The log says so if there are very many cells, or if their cuts are not near start sites."""
-	few, many = 'more cells than most libraries hold', 'have a TSS enrichment under 2'
+	"""The log says so if there are very many cells, unless they are filtered by their TSS enrichment."""
 	write_rows('genes.bed', [[n, 5000, 5001, 'x', 0, '+'] for n in data.genome])
-	usual = ['peaks', *data.settings, '--cell-qc', 'x.tsv', '--tss', 'genes.bed']
 	names = [''.join(x) for x in itertools.islice(itertools.product('ACGT', repeat=8), 26000)]
-	for name, start, cells, seen in (('many', 20000, names, (1, 1)), ('good', 4990, names[:100], (0, 0))):
-		lines = [[random.choice('ABC'), start + random.randrange(20), x, 1] for x in cells for _ in range(16 if name == 'many' else 60)]
-		write_rows(f'{name}.tsv', [[f'chr{n}', at, at + 60 + random.randrange(20), x, k] for n, at, x, k in lines])
-		p = bloodmap(*usual, '--fragments', f'{name}.tsv', '--keep-duplicates')
-		got = (p.stderr.count(few), p.stderr.count(many))
-		check(f'background as cells: {name}', got == seen and f'Found {len(cells)} cells' in p.stderr, p.stderr)
+	strict = ['--min-cell-tss', '0.1']
+	for name, cells, more, seen in (('many', names, [], 1), ('few', names[:20000], [], 0), ('filtered', names, strict, 0)):
+		lines = [[random.choice('ABC'), random.randrange(2900, 7100), x] for x in cells for _ in range(16)]
+		write_rows('many.tsv', [[f'chr{n}', at, at + 60 + random.randrange(20), x, 1] for n, at, x in lines])
+		p = bloodmap(
+			'peaks', *data.settings, '--cell-qc', 'x.tsv', '--tss', 'genes.bed', '--fragments', 'many.tsv', '--keep-duplicates', *more
+		)
+		good = p.stderr.count('more cells than most libraries hold') == seen and f'Found {len(cells)} cells' in p.stderr
+		check(f'background as cells: {name}', good, p.stderr)
 
 
 def test_groups():
