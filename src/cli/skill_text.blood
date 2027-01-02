@@ -127,6 +127,7 @@ stop it.
 | Message | Do |
 |---|---|
 | `of the reads were mapped. Is the index of the right genome` | *Few fragments* below |
+| `Number of reads left out as` | if many: reads under 30 bases are dropped. `--min-read-length 24` maps them, but chromap finds more of them |
 | `the input files hold different numbers of records` | a file is cut short, or lanes are in another order in `-1`, `-2` and `-b` |
 | `is given both as first and as second reads` | correct `-1` and `-2` |
 | `is damaged or truncated` | download the file again; check its size or checksum |

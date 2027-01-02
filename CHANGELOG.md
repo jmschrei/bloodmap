@@ -22,6 +22,8 @@
   the MHC are lost, and nothing said so. The note on regions that chrX and chrY share also appears for hg19, where a gap hid them.
 - A note names the chloroplast if it counts for peaks and quality figures, and says how to leave it out. Its reads hid over 40% of the nuclear
   peaks of an Arabidopsis library of which they were 51%, without a word in the log.
+- The log says how many reads were left out because they or their mates are shorter than `--min-read-length`. They were dropped without a
+  count, and if most were, the log asked whether the index is of the right genome.
 
 ## 0.1.0
 
