@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `bloodmap index` and `bloodmap peaks` print a note if a BGZF file has no end marker, as `bloodmap map` does for reads. A reference or
+  fragment file that was cut between two blocks was taken as complete.
+- The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
+  are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
 - A few barcodes with very many fragments no longer hide the cells. They could hold more fragments than all cells together, and then only
   they were called: 2 or 3 cells instead of some 200 in random halves of a PBMC library.
 
