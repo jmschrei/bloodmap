@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A note names the chloroplast if it counts for peaks and quality figures, and says how to leave it out. Its reads hid half of the nuclear
+  peaks of an Arabidopsis library of which they were 51%, without a word in the log.
+
 ## 0.1.0
 
 The first release.

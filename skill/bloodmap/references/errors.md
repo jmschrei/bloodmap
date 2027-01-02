@@ -48,6 +48,7 @@ stop it.
 | `they look like single reads, as in tagAlign files` | `bloodmap peaks` needs fragments of pairs: map the reads instead |
 | `peaks overlap at` | merge the BED file first |
 | `no sequence of the index has a usual name of chrM` | `--mito NAME`, or harmless if the reference has none |
+| `has a name of the chloroplast` | add `--exclude` with that name: its reads hide nuclear peaks |
 | `fragments were left out, as --shift` | harmless if few |
 | `unknown option --preset` | an option of chromap: `references/from-chromap.md` |
 

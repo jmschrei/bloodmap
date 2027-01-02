@@ -75,6 +75,19 @@ def test_mitochondria():
 	check('--mito with an unknown name', 'chrQ' in bloodmap(*usual, '--mito', 'chrQ', fails=True).stderr)
 
 
+def test_chloroplast():
+	"""A chloroplast, here chrC by its name, is noted where its cuts count for peaks or quality figures."""
+	note = 'chrC has a name of the chloroplast'
+	for more, count in (
+		(['--call-peaks', 'x.np', *PEAK_OPTIONS], 1),
+		(['--call-peaks', 'x.np', *PEAK_OPTIONS, '--exclude', 'chrC'], 0),
+		(['--call-peaks', 'x.np', *PEAK_OPTIONS, '--exclude', 'chrA'], 1),
+		(['--signal', 'x.fw'], 0),
+	):
+		p = bloodmap(*data.mapping, *data.pair, '-o', 'x.bed', *more)
+		check(f'a chloroplast with {" ".join(more)}', p.stderr.count(note) == count, p.stderr)
+
+
 def test_names_of_chromosomes():
 	"""Which sequences are taken for main chromosomes, and which for the mitochondrial one."""
 	cases = [
