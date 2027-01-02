@@ -7,7 +7,7 @@
 - The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
   are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
 - Reads in the order of the genome can be mapped with barcodes of more than 16 bases or with barcodes and a large `-l`, such as 3000.
-  Such runs stopped with an assertion and exit code 101 unless they were small: one of 188,000 pairs did.
+  Such runs could stop with an assertion and exit code 101, as one of 188,000 pairs did.
 
 ## 0.1.0
 
