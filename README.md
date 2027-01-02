@@ -42,7 +42,8 @@ Plain gzip files can only be decompressed by one thread each. The first library 
 ## Other mappers
 
 Time and memory are for the bulk library of 47 million pairs with 32 threads. Accuracy is the mean of 47 sets of simulated pairs: the
-percentage of fragments reported at the right place and at a wrong one, with a mapping quality of at least 30.
+percentage of fragments reported at the right place and at a wrong one, with a mapping quality of at least 30. Adapters were trimmed by fastp for the
+mappers that do not trim them; their times, but for Bowtie 2, are without that.
 
 <!-- summary -->
 
@@ -50,10 +51,10 @@ percentage of fragments reported at the right place and at a wrong one, with a m
 |---|---|---|---|---|
 | bloodmap | 2.20 s | 6.2 GB | 82.9% | 0.15% |
 | chromap | 58 s | 22.9 GB | 77.7% | 0.13% |
-| bwa-mem3 | 128 s | 31.2 GB | 83.2% | 0.39% |
-| strobealign | 181 s | 26.9 GB | 76.6% | 0.47% |
-| minimap2 | 253 s | 22.6 GB | 51.8% | 0.21% |
-| bwa-mem2 | 367 s | 35.5 GB | 83.2% | 0.39% |
+| bwa-mem3 | 128 s | 31.2 GB | 84.5% | 0.39% |
+| strobealign | 181 s | 26.9 GB | 78.9% | 0.36% |
+| minimap2 | 253 s | 22.6 GB | 53.0% | 0.20% |
+| bwa-mem2 | 367 s | 35.5 GB | 84.5% | 0.39% |
 | Bowtie 2 | 605 s | 15.7 GB | 78.8% | 0.31% |
 
 <!-- end -->
