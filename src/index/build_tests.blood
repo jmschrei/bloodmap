@@ -364,6 +364,9 @@ test "a chrX and a chrY that share a region are noticed" {
 	let g = files_named(["chrX", "chrY"], codes)
 	g.codes[g.seqs[1].start + PAR_AT + 7] = 4
 	assert !has_both_pars(g)
+	let gap = files_named(["chrX", "chrY"], codes)
+	for i in 0..500u64 { gap.codes[gap.seqs[1].start + PAR_AT + i] = 4 }
+	assert has_both_pars(gap)
 	let h = files_named(["chrX", "chrY"], codes)
 	h.codes[h.seqs[0].start + PAR_AT + 7] = h.codes[h.seqs[0].start + PAR_AT + 7] ^ 1
 	assert !has_both_pars(h)

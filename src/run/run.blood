@@ -127,8 +127,15 @@ fn report_reads(records: u64, workers: [Worker], gate: Gate) -> (u64, u64) needs
 	}
 	if records == 0 { std.sys.Stdio.eprintln("Note: the input holds no reads.") }
 	note_moved_out(stats.moved_out)
+	if stats.short > 0 {
+		let whose = if gate.paired { "they or their mates" } else { "they" }
+		let trimmed = if gate.tail.on { " after trimming" } else { "" }
+		std.sys.Stdio.eprintln("Number of reads left out as $whose have fewer than ${gate.least} bases$trimmed: ${stats.short}.")
+	}
 	let reads = gate.mates() * records
-	if reads >= ENOUGH_READS && stats.mapped < reads / 5 {
+	let skipped = stats.short + gate.mates() * unlisted
+	let tried = if skipped < reads { reads - skipped } else { 0 }
+	if tried >= ENOUGH_READS && stats.mapped < tried / 5 {
 		let share = decimal(100.0 * stats.mapped.to_f64() / reads.to_f64(), 1)
 		let mates = if gate.paired { "are -1 and -2 the two mates in the same order, " } else { "" }
 		std.sys.Stdio.eprintln(one_line("Note: only $share% of the reads were mapped. Is the index of the right genome,
@@ -144,7 +151,7 @@ fn choose_gate(o: Options, mut known: Barcodes, cells: u64, move tail: AdapterPa
 		plain1: o.span1.plain(), plain2: o.span2.plain(), plain_bc: known.span.plain(),
 		paired: !o.single, cells, bc_len: known.len, shift: o.shift,
 		listed: o.whitelist.len() > 0, lists: std.mem.take(mut known.lists),
-		errors: o.bc_errors, check_names: !o.force, tail: move tail,
+		errors: o.bc_errors, check_names: !o.force, tail: move tail, least: std.num.max(o.min_len, SEED_K),
 	}
 }
 

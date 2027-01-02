@@ -195,6 +195,7 @@ def read_figwig(path):
 	def column(offset, code):
 		return struct.unpack_from(f'<{chunks}{code}', columns, offset * chunks)
 
+	assert list(column(0, 'I')) == sorted(set(column(0, 'I')))
 	out, at = {}, 128
 	for t, kind, size, full, crc in zip(column(0, 'I'), column(4, 'B'), column(5, 'I'), column(9, 'I'), column(13, 'I')):
 		c = d[at : at + size]

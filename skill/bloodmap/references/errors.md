@@ -18,6 +18,7 @@ stop it.
 | Message | Do |
 |---|---|
 | `of the reads were mapped. Is the index of the right genome` | *Few fragments* below |
+| `Number of reads left out as` | if many: reads under 30 bases are dropped. `--min-read-length 24` maps them, but chromap finds more of them |
 | `the input files hold different numbers of records` | a file is cut short, or lanes are in another order in `-1`, `-2` and `-b` |
 | `is given both as first and as second reads` | correct `-1` and `-2` |
 | `is damaged or truncated` | download the file again; check its size or checksum |
@@ -36,6 +37,7 @@ stop it.
 | `the barcodes match the whitelist as reverse complements` | harmless |
 | `the reads of -b are too short for` | `-b` names the sample index, or the kit is wrong |
 | `so there is nothing to write to`, `the other outputs are complete` | no barcode is a cell, so matrices are missing, and the exit code is 1: `references/single-cell.md`, *Cells* |
+| `more cells than most libraries hold` | background may have been called as cells: look at the fragments in `cells.tsv`, then set `--min-cell-fragments` |
 | `do not stand out from the background` | look at the ranks in `report.html`, then set `--min-cell-fragments` |
 
 ## Peaks and files
@@ -48,6 +50,7 @@ stop it.
 | `they look like single reads, as in tagAlign files` | `bloodmap peaks` needs fragments of pairs: map the reads instead |
 | `peaks overlap at` | merge the BED file first |
 | `no sequence of the index has a usual name of chrM` | `--mito NAME`, or harmless if the reference has none |
+| `has a name of the chloroplast` | add that name to `--exclude`, after a comma if it has a value: its reads hide nuclear peaks |
 | `fragments were left out, as --shift` | harmless if few |
 | `unknown option --preset` | an option of chromap: `references/from-chromap.md` |
 

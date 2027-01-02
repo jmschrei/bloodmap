@@ -96,6 +96,24 @@ def test_sequence_order():
 	)
 
 
+def test_order_of_long_names():
+	"""Lines have room for the names of all sequences that share a bin, whatever the order."""
+	genome = {x: ''.join(random.choices('ACGT', k=3000)) for x in ('a', 'b' + 'z' * 999, 'c')}
+	write_genome('some.fa', genome)
+	bloodmap('index', '-r', 'some.fa', '-o', 'some.bloodmap')
+	one, two, _ = simulate_pairs(genome, 12000, (60, 300))
+	write_reads('1.fq', one)
+	write_reads('2.fq', two)
+	write_reads('b.fq', [(n, ''.join(random.choices('ACGT', k=BARCODE)), 'F' * BARCODE) for n, _, _ in one])
+	write_rows('order.txt', [['c'], ['a']])
+	usual = ['map', '-x', 'some.bloodmap', '-1', '1.fq', '-2', '2.fq', '-b', 'b.fq', '-o']
+	bloodmap(*usual, 'x.tsv')
+	for name in ('y.tsv', 'y.tsv.gz'):
+		bloodmap(*usual, name, '--chr-order', 'order.txt')
+	got = gzip.decompress(read_bytes('y.tsv.gz'))
+	check('long names in another order', got == read_bytes('y.tsv') and sorted(rows('y.tsv')) == sorted(rows('x.tsv')))
+
+
 def test_standard_streams():
 	want = read_bytes(data.bulk)
 	check('fragments to standard output', raw_run(*data.mapping, *data.pair, '-o', '-').stdout == want)

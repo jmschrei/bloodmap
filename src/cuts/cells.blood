@@ -34,6 +34,9 @@ const FEW_CELLS: u64 = 10
 /// The lowest limit that is taken below such a hill, as a lower one is more likely within the background.
 const LEAST_BELOW: u64 = 100
 
+/// More cells than one channel of a droplet kit usually holds, above which the log asks to look at them.
+const MANY_CELLS: u64 = 25000
+
 /// The sum of a histogram over bin `i` and its neighbours.
 fn around_bin(x: [u64], i: u64) -> u64 {
 	let sum: u64 = 0
@@ -95,6 +98,10 @@ fn Options.cell_limit(o: Options, counts: BarcodeCounts, place: str) -> u64 need
 	let n: u64 = 0
 	for j in 0..counts.keys.len() { if counts.keys[j] != NONE && counts.counts[j] >= found { n += 1 } }
 	std.sys.Stdio.eprintln("Found $n cells$place, the barcodes with at least $found fragments.")
+	if n > MANY_CELLS && o.cell_rise == 0.0 {
+		std.sys.Stdio.eprintln(one_line("Note: these are more cells than most libraries hold, so many may be background.
+			--min-cell-fragments leaves it out, or --min-cell-tss with --tss, which also drops good cells of few fragments."))
+	}
 	found
 }
 
@@ -252,8 +259,9 @@ fn CellTracks.tile_bases(c: CellTracks, lay: Layout) -> u64 fails { InputError }
 }
 
 /// Writes the cuts of each track at each base; or, with an empty `what`, those in each of `peaks`, at the base of its
-/// summit. `what` is "cell" or "group", for the message and the file's attributes. Without a track nothing is written, as
-/// a figwig file has at least one, and the file is noted as missing.
+/// summit. The tiles of a file follow the numbers of the sequences, which are not the order of --chr-order. `what` is "cell" or
+/// "group", for the message and the file's attributes. Without a track nothing is written, as a figwig file has at least one, and the
+/// file is noted as missing.
 fn write_cells(
 	mut outs: Outputs, path: str, s: CutSettings, mut workers: Vec<Worker>, lay: Layout, bins: [Cuts],
 	peaks: [Peak], cells: CellTracks, what: str,
@@ -267,6 +275,7 @@ fn write_cells(
 	let in_peaks = what.len() == 0
 	let tile = cells.tile_bases(lay)?
 	let spans = if in_peaks { peak_spans(lay, tile, peaks) } else { genome_spans(lay, tile) }
+	spans.sort_by_key({ x => x.first_tile })
 	let queue = std.sync.Mutex.new(SpanQueue.new(Figwig.open(mut outs, path)?, BigWig.none(), n))
 	let next = std.sync.Atomic.new<u64>(0)
 	std.tasks.par_for_chunks_mut(mut workers.view_of_mut(), 1, { _id, mut ws =>

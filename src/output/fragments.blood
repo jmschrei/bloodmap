@@ -62,10 +62,12 @@ fn Worker.new_page(mut k: Worker, bin: u64) -> Page {
 
 /// The longest line of a bin: name, two positions, barcode or quality and strand, count, and what separates them.
 fn Style.line(s: Style, b: Sorted, lay: Layout) -> u64 {
-	let first = lay.page[start_in(b.recs[0]) / PAD].to_u64()
-	let last = lay.page[start_in(b.recs[s.words() * (b.n - 1)]) / PAD].to_u64()
+	let first = start_in(b.recs[0]) / PAD
+	let last = start_in(b.recs[s.words() * (b.n - 1)]) / PAD
 	let widest: u64 = 0
-	for x in first..last + 1 { widest = std.num.max(widest, lay.names[x].len()) }
+	for p in first..last + 1 {
+		if lay.page[p] != NO_SEQ { widest = std.num.max(widest, lay.names[lay.page[p].to_u64()].len()) }
+	}
 	let label = if !s.cells { 6 } else if s.names.len > 0 { s.names.width(s.bc_len) } else { s.bc_len }
 	widest + 20 + label + 12
 }
