@@ -18,6 +18,8 @@
   lengths could stop in the same way.
 - Reads in the order of the genome can be mapped with barcodes of more than 16 bases or with barcodes and a large `-l`, such as 3000.
   Such runs could stop with an assertion and exit code 101, as one of 188,000 pairs did.
+- `bloodmap index` also notes the haplotype sequences of UCSC's hg19, such as `chr6_apd_hap1`. With them nearly all fragments in
+  the MHC are lost, and nothing said so. The note on regions that chrX and chrY share also appears for hg19, where a gap hid them.
 
 ## 0.1.0
 
