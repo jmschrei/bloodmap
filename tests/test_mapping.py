@@ -278,16 +278,22 @@ def test_number_of_short_reads():
 	for i, size in (('1', 29), ('2', 60)):
 		write_reads(f'{i}.fq', [(n, s[:size], q[:size]) for n, s, q in (data.one, data.two)[int(i) - 1]])
 	n = len(data.one)
-	note = 'shorter than --min-read-length: '
-	for name, args, count in (
-		('pairs', ['-1', '1.fq', '-2', '2.fq'], 2 * n),
-		('parts of pairs', ['-1', data.reads1, '-2', data.reads2, '--read-format', 'r1:0:28'], 2 * n),
-		('single reads', ['-1', '1.fq'], n),
-		('no short reads', data.pair, 0),
-		('a lower limit', ['-1', '1.fq', '-2', '2.fq', '--min-read-length', '25'], 0),
+	with open('tail.fq', 'w') as f:
+		for i, (_, s, _) in enumerate(data.one):
+			f.write(f'@{i}\n{s[: 20 if i % 4 else 50] + "CTGTCTCTTATACACATCTCCGAGCCCACGAGAC":.50}\n+\n{"F" * 50}\n')
+	note = 'Number of reads left out as '
+	both, one = 'they or their mates have fewer than', 'they have fewer than'
+	for name, args, text, count in (
+		('pairs', ['-1', '1.fq', '-2', '2.fq'], f'{both} 30 bases', 2 * n),
+		('parts of pairs', ['-1', data.reads1, '-2', data.reads2, '--read-format', 'r1:0:28'], f'{both} 30 bases', 2 * n),
+		('single reads', ['-1', '1.fq'], f'{one} 30 bases', n),
+		('a limit that is too low', ['-1', '1.fq', '--read-format', 'r1:0:20', '--min-read-length', '10'], f'{one} 24 bases', n),
+		('trimmed reads', ['-1', 'tail.fq'], f'{one} 30 bases after trimming', n - -(-n // 4)),
+		('no short reads', data.pair, '', 0),
+		('a lower limit', ['-1', '1.fq', '-2', '2.fq', '--min-read-length', '25'], '', 0),
 	):
 		p = bloodmap(*data.mapping, *args, '-o', 'x.bed')
-		good = f'{note}{count}.' in p.stderr if count else note not in p.stderr
+		good = f'{note}{text}: {count}.' in p.stderr if count else note not in p.stderr
 		check(f'number of short reads: {name}', good and 'Is the index' not in p.stderr, p.stderr)
 
 

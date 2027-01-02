@@ -28,7 +28,7 @@ MHC and 2.9% of all fragments. The same happens where chrX and chrY share sequen
   `bgzip` converts a file.
 - The two reads of a pair and their barcode must have the same name, up to a final number such as `/1` or `.1`. A run stops where they differ, unless `--force` is given.
 - Fragments can have at most 2,000 bases (`-l`). Reads under 30 bases are dropped unless `--min-read-length` is lower; under 24 bases none map. The log says how many were dropped.
-  With reads this short many fragments are lost: of simulated pairs of 25 bases bloodmap placed 50% right and chromap 82%. From 32 bases on bloodmap places more.
+  With reads this short many fragments are lost: of simulated pairs of 25 bases bloodmap placed 50% right and chromap 82%. From 30 bases on bloodmap places more.
 - Only the first 255 bases of a read are used.
 
 **Adapters** are trimmed by default. In pairs they are found by the overlap of the mates, so raw and trimmed reads both work. For single reads

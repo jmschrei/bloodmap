@@ -18,6 +18,8 @@ struct Gate {
 	check_names: bool,
 	/// The adapter to cut from single reads.
 	tail: AdapterPattern,
+	/// Reads with fewer bases are left out, and their mates.
+	least: u64,
 }
 
 /// Hands over a read or pair that was mapped to `len` bases from `start` on.
@@ -143,7 +145,7 @@ fn Worker.map_text(
 	mut k: Worker, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, streams: [Stream], from: u64, to: u64, g: Gate
 ) {
 	if from >= to { return }
-	let least = std.num.max(r.min_len, SEED_K)
+	let least = g.least
 	let none = Cursor { seg: 0, at: 0 }
 	let c1 = streams[0].find(from)
 	let c2 = if g.paired { streams[1].find(from) } else { none }
@@ -196,7 +198,7 @@ fn Worker.map_packed(
 	mut k: Worker, d: [u8], ix: Index, r: Rules, lay: Layout, logs: Logs, streams: [Stream], from: u64, to: u64, g: Gate
 ) {
 	if from >= to { return }
-	let least = std.num.max(r.min_len, SEED_K)
+	let least = g.least
 	let mate: u64 = if g.paired { 1 } else { 0 }
 	let c1 = streams[0].find_packed(from)
 	let c2 = streams[mate].find_packed(from)

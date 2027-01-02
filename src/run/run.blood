@@ -129,7 +129,8 @@ fn report_reads(records: u64, workers: [Worker], gate: Gate) -> (u64, u64) needs
 	note_moved_out(stats.moved_out)
 	if stats.short > 0 {
 		let whose = if gate.paired { "they or their mates" } else { "they" }
-		std.sys.Stdio.eprintln("Number of reads left out as $whose are shorter than --min-read-length: ${stats.short}.")
+		let trimmed = if gate.tail.on { " after trimming" } else { "" }
+		std.sys.Stdio.eprintln("Number of reads left out as $whose have fewer than ${gate.least} bases$trimmed: ${stats.short}.")
 	}
 	let reads = gate.mates() * records
 	let tried = reads - stats.short
@@ -149,7 +150,7 @@ fn choose_gate(o: Options, mut known: Barcodes, cells: u64, move tail: AdapterPa
 		plain1: o.span1.plain(), plain2: o.span2.plain(), plain_bc: known.span.plain(),
 		paired: !o.single, cells, bc_len: known.len, shift: o.shift,
 		listed: o.whitelist.len() > 0, lists: std.mem.take(mut known.lists),
-		errors: o.bc_errors, check_names: !o.force, tail: move tail,
+		errors: o.bc_errors, check_names: !o.force, tail: move tail, least: std.num.max(o.min_len, SEED_K),
 	}
 }
 
