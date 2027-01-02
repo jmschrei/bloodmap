@@ -7,7 +7,7 @@
 - The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
   are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
 - `bloodmap index` also notes the haplotype sequences of UCSC's hg19, such as `chr6_apd_hap1`. With them nearly all fragments in
-  the MHC are lost, and nothing said so.
+  the MHC are lost, and nothing said so. The note on regions that chrX and chrY share also appears for hg19, where a gap hid them.
 
 ## 0.1.0
 

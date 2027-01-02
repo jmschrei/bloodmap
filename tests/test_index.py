@@ -70,7 +70,7 @@ def test_copies_in_the_reference():
 	"""Building says what makes regions ambiguous."""
 	text = read_bytes(data.reference).decode()
 	name = next(iter(data.genome))
-	for new, count in ((name + '_alt', 1), (name + '_apd_hap1', 1), ('HLA-A', 1), (name + '_random', 0)):
+	for new, count in ((name + '_alt', 1), (name + '_apd_hap1', 1), (name + '_hap1', 0), ('HLA-A', 1), (name + '_random', 0)):
 		write_bytes('form.fa', text.replace(f'>{name}', f'>{new}', 1).encode())
 		p = bloodmap('index', '-r', 'form.fa', '-o', 'form.bloodmap')
 		check(f'a sequence named {new}', p.stderr.count('ALT or HLA') == count, p.stderr)
