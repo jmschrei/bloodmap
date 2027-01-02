@@ -21,7 +21,8 @@ fn Worker.sort_packed(mut k: Worker, all: [Store], p: BinPart, n: u64) -> Vec<u6
 }
 
 /// Puts one bin's fragments in chromap's order: place, barcode, then the rest of the record. Records of two words are sorted
-/// by one word each: start and length relative to the bin, then the record's number. What is left are the few that share a place.
+/// by one word each: start and length relative to the bin, then the record's number. Where a bin spans too much of the genome for
+/// that, as when the first reads all come from one place, they are sorted by two words. What is left are the few that share a place.
 @overflow(wrap)
 fn Worker.sort_bin(mut k: Worker, all: [Store], bin: u64, per: u64, words: u64) -> Vec<u64> {
 	let recs = std.mem.take(mut k.order)
@@ -41,14 +42,21 @@ fn Worker.sort_bin(mut k: Worker, all: [Store], bin: u64, per: u64, words: u64) 
 	let base = low >> 24
 	let bits = 64 - (((high >> 24) - base) << 16 | 65535).leading_zeros()
 	let nb = 64 - n.leading_zeros()
-	assert bits + nb <= 64
+	let fits = bits + nb <= 64
 	keys.reserve(n)
-	for i in 0..n { keys.push(((((recs[2 * i] >> 24) - base) << 16 | length_of(recs[2 * i])) << nb) | i) }
-	keys.sort_u64()
+	if fits {
+		for i in 0..n { keys.push(((((recs[2 * i] >> 24) - base) << 16 | length_of(recs[2 * i])) << nb) | i) }
+		keys.sort_u64()
+	} else {
+		let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+		for i in 0..n { pairs.push((((recs[2 * i] >> 24) - base) << 16 | length_of(recs[2 * i]), i)) }
+		pairs.sort_unstable()
+		for (_place, i) in pairs { keys.push(i) }
+	}
 	let sorted = std.mem.take(mut k.other)
 	sorted.clear()
 	sorted.reserve(words)
-	let mask: u64 = (1u64 << nb) - 1
+	let mask: u64 = if fits { (1u64 << nb) - 1 } else { NONE }
 	for key in keys {
 		let i = key & mask
 		sorted.push(recs[2 * i])

@@ -36,12 +36,13 @@ fn is_forward(x: u64) -> bool { (x & 2) == 2 }
 
 /// Counters in reads, as chromap reports them, and the fragments of which --shift leaves nothing on their sequence.
 @derive(Copy)
-struct Stats { mapped: u64 = 0, unique: u64 = 0, moved_out: u64 = 0 }
+struct Stats { mapped: u64 = 0, unique: u64 = 0, moved_out: u64 = 0, short: u64 = 0 }
 
 fn Stats.add(mut a: Stats, b: Stats) {
 	a.mapped += b.mapped
 	a.unique += b.unique
 	a.moved_out += b.moved_out
+	a.short += b.short
 }
 
 /// What --shift adds to the start and to the end of a fragment; negative numbers wrap.

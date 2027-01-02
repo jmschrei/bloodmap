@@ -4,6 +4,7 @@ import random
 import subprocess
 
 from common import (
+	BARCODE,
 	bloodmap,
 	check,
 	check_found,
@@ -271,6 +272,33 @@ def test_shortest_reads():
 		usual = share_found(data.mapping, *reads)
 		lower = share_found([*data.mapping, '--min-read-length', '25'], *reads)
 		check(f'reads of {lengths[0]} and {lengths[1]} bases', usual == 0 and lower > 0.95, f'{usual} {lower}')
+
+
+def test_number_of_short_reads():
+	"""Reads that are too short are counted, and do not make the index look wrong."""
+	for i, size in (('1', 29), ('2', 60)):
+		write_reads(f'{i}.fq', [(n, s[:size], q[:size]) for n, s, q in (data.one, data.two)[int(i) - 1]])
+	n = len(data.one)
+	with open('tail.fq', 'w') as f:
+		for i, (_, s, _) in enumerate(data.one):
+			f.write(f'@{i}\n{s[: 20 if i % 4 else 50] + "CTGTCTCTTATACACATCTCCGAGCCCACGAGAC":.50}\n+\n{"F" * 50}\n')
+	note = 'Number of reads left out as '
+	bars = [''.join(random.choices('ACGT', k=BARCODE - 1)) for _ in data.one]
+	write_reads('bars.fq', [(x[0], bars[i] + ('A' if i % 4 else 'N'), 'F' * BARCODE) for i, x in enumerate(data.one)])
+	both, one = 'they or their mates have fewer than', 'they have fewer than'
+	for name, args, text, count in (
+		('pairs', ['-1', '1.fq', '-2', '2.fq'], f'{both} 30 bases', 2 * n),
+		('parts of pairs', ['-1', data.reads1, '-2', data.reads2, '--read-format', 'r1:0:28'], f'{both} 30 bases', 2 * n),
+		('unusable barcodes', ['-1', '1.fq', '-2', '2.fq', '-b', 'bars.fq'], f'{both} 30 bases', 2 * (n - -(-n // 4))),
+		('single reads', ['-1', '1.fq'], f'{one} 30 bases', n),
+		('a limit that is too low', ['-1', '1.fq', '--read-format', 'r1:0:20', '--min-read-length', '10'], f'{one} 24 bases', n),
+		('trimmed reads', ['-1', 'tail.fq'], f'{one} 30 bases after trimming', n - -(-n // 4)),
+		('no short reads', data.pair, '', 0),
+		('a lower limit', ['-1', '1.fq', '-2', '2.fq', '--min-read-length', '25'], '', 0),
+	):
+		p = bloodmap(*data.mapping, *args, '-o', 'x.bed')
+		good = f'{note}{text}: {count}.' in p.stderr if count else note not in p.stderr
+		check(f'number of short reads: {name}', good and 'Is the index' not in p.stderr, p.stderr)
 
 
 def test_shortest_parts_of_reads():

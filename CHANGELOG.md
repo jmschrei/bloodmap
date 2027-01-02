@@ -16,6 +16,14 @@
   cuts in peak matrices, `--group-counts` and `--replicated-peaks`, or the run stopped with exit code 101, and figwig
   could not read a `.fw` matrix of peaks. Runs with sequence names of very different
   lengths could stop in the same way.
+- Reads in the order of the genome can be mapped with barcodes of more than 16 bases or with barcodes and a large `-l`, such as 3000.
+  Such runs could stop with an assertion and exit code 101, as one of 188,000 pairs did.
+- `bloodmap index` also notes the haplotype sequences of UCSC's hg19, such as `chr6_apd_hap1`. With them nearly all fragments in
+  the MHC are lost, and nothing said so. The note on regions that chrX and chrY share also appears for hg19, where a gap hid them.
+- A note names the chloroplast if it counts for peaks and quality figures, and says how to leave it out. Its reads hid over 40% of the nuclear
+  peaks of an Arabidopsis library of which they were 51%, without a word in the log.
+- The log says how many reads were left out because they or their mates are shorter than `--min-read-length`. They were dropped without a
+  count, and if most were, the log asked whether the index is of the right genome.
 - The log has a note if the threshold that is found gives more than 25,000 cells. In samples with much free DNA the background can be called as cells, such as
   67,768 in a library of psoas muscle, and nothing pointed to it.
 

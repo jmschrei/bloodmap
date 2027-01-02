@@ -47,6 +47,30 @@ test "fragments without barcodes are sorted by their words" (seed: u64) {
 	}
 }
 
+test "a bin of many fragments can span the whole genome" (seed: u64) {
+	let r = std.tape.fresh(seed)
+	let s = files_style()
+	s.cells = true
+	let (x, c): (Vec<u64>, Vec<u64>) = ([], [])
+	let want: Vec<(u64, u64, u64)> = []
+	for i in 0..70000u64 {
+		x.push(pack_record(if i == 0 { AXIS - 2 * PAD } else { r.pick(AXIS - PAD) }, 40 + r.pick(2) * 65000, r.pick(61), r.pick(2) == 1))
+		c.push(r.pick(4))
+		want.push((x[i] >> 8, c[i], x[i]))
+	}
+	want.sort_unstable()
+	let bounds: Vec<u64> = Vec.filled<u64>(BINS, NONE >> 24 << 24)
+	bounds[0] = 0
+	let k = Worker.new()
+	k.out = move x
+	k.out_bc = move c
+	k.bin(Borders.new(move bounds, AXIS / PAD), s)
+	let store = std.mem.replace(mut k.store, Store.new())
+	let b = k.open_bin(s, BinPart.whole(0), [move store])
+	assert b.n == want.len()
+	for i in 0..b.n { assert (b.recs[2 * i] >> 8, b.recs[2 * i + 1], b.recs[2 * i]) == want[i] }
+}
+
 test "fragments with barcodes are sorted by place, barcode and record" (seed: u64) {
 	let r = std.tape.fresh(seed)
 	let s = files_style()

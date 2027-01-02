@@ -127,6 +127,7 @@ stop it.
 | Message | Do |
 |---|---|
 | `of the reads were mapped. Is the index of the right genome` | *Few fragments* below |
+| `Number of reads left out as` | if many: reads under 30 bases are dropped. `--min-read-length 24` maps them, but chromap finds more of them |
 | `the input files hold different numbers of records` | a file is cut short, or lanes are in another order in `-1`, `-2` and `-b` |
 | `is given both as first and as second reads` | correct `-1` and `-2` |
 | `is damaged or truncated` | download the file again; check its size or checksum |
@@ -158,6 +159,7 @@ stop it.
 | `they look like single reads, as in tagAlign files` | `bloodmap peaks` needs fragments of pairs: map the reads instead |
 | `peaks overlap at` | merge the BED file first |
 | `no sequence of the index has a usual name of chrM` | `--mito NAME`, or harmless if the reference has none |
+| `has a name of the chloroplast` | add that name to `--exclude`, after a comma if it has a value: its reads hide nuclear peaks |
 | `fragments were left out, as --shift` | harmless if few |
 | `unknown option --preset` | an option of chromap: `references/from-chromap.md` |
 
@@ -213,6 +215,7 @@ bloodmap index --check-index -x ref.bloodmap
 | Genome | Use |
 |---|---|
 | hg38 | NCBI's `GCA_000001405.15_GRCh38_no_alt_analysis_set`, not UCSC's `hg38.fa` |
+| hg19 | UCSC's `hg19.fa` without the sequences that have `_hap` in their names, and with chrY:10,001-2,649,520 and chrY:59,034,050-59,363,566 masked with N, as chrX has them too |
 | others | the primary assembly, without ALT or HLA sequences |
 
 With ALT sequences, reads from the regions they repeat fit several places and are dropped at the default MAPQ of 30: nearly all of the
