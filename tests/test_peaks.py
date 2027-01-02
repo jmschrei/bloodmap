@@ -77,15 +77,16 @@ def test_mitochondria():
 
 def test_chloroplast():
 	"""A chloroplast, here chrC by its name, is noted where its cuts count for peaks or quality figures."""
-	note = 'chrC has a name of the chloroplast'
+	note, advice = 'chrC has a name of the chloroplast', '--exclude chrA,chrC leaves'
 	for more, count in (
 		(['--call-peaks', 'x.np', *PEAK_OPTIONS], 1),
 		(['--call-peaks', 'x.np', *PEAK_OPTIONS, '--exclude', 'chrC'], 0),
 		(['--call-peaks', 'x.np', *PEAK_OPTIONS, '--exclude', 'chrA'], 1),
+		(['--call-peaks', 'x.np', *PEAK_OPTIONS, '--mito', 'chrC'], 0),
 		(['--signal', 'x.fw'], 0),
 	):
 		p = bloodmap(*data.mapping, *data.pair, '-o', 'x.bed', *more)
-		check(f'a chloroplast with {" ".join(more)}', p.stderr.count(note) == count, p.stderr)
+		check(f'a chloroplast with {" ".join(more)}', p.stderr.count(note) == count and (advice in p.stderr) == ('chrA' in more), p.stderr)
 
 
 def test_names_of_chromosomes():
