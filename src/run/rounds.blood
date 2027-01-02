@@ -42,12 +42,7 @@ fn Rounds.open(o: Options) -> Rounds needs { std.sys.Stdio, std.sys.Fs, std.os.L
 	}
 	let cut: Vec<str> = []
 	for s in whole { cut.append_cloned(s.cut) }
-	if cut.len() > 0 {
-		let more = if cut.len() > 1 { " and ${cut.len() - 1} more" } else { "" }
-		std.sys.Stdio.eprintln(one_line("Note: no end marker of BGZF in ${cut[0]}$more.
-			Many complete files lack it, such as those of ENCODE;
-			if in doubt, compare the number of reads or the checksum with the source."))
-	}
+	note_cut_files(cut, "reads")
 	let per = whole.len()
 	let files = whole[0].names.len()
 	let lanes = if !o.force && lanes_match(whole) { std.num.min(files, MOST_LANES) } else { 1 }
