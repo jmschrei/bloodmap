@@ -151,6 +151,23 @@ fn find_mito(name: str, wanted: bool, lay: Layout) -> u64 needs { std.sys.Stdio 
 	NONE
 }
 
+/// What the chloroplast is called by TAIR, Ensembl and RefSeq, in small letters. RefSeq's name is that of Arabidopsis.
+const PLASTID: [str; 8] = ["chrc", "chrcp", "chrpt", "pt", "pltd", "chloroplast", "plastid", "nc_000932.1"]
+
+/// Says so if the chloroplast is neither excluded nor `mito`, as its many reads raise the background that peaks are tested against.
+fn note_plastid(o: Options, mito: u64, excluded: Areas, lay: Layout) needs { std.sys.Stdio } {
+	for i in 0..lay.names.len() {
+		let name = std.text.from_utf8_lossy(lay.names[i])
+		if i == mito || !is_one_of(name.lower(), PLASTID) { continue }
+		let from = lay.starts[i] + ORIGIN
+		let k = excluded.after(from)
+		if k < excluded.ends.len() && excluded.starts[k] <= from && excluded.ends[k] >= from + lay.lens[i] { continue }
+		let list = if o.exclude.len() > 0 { "${o.exclude},$name" } else { name.clone() }
+		std.sys.Stdio.eprintln(one_line("Note: $name has a name of the chloroplast, but counts for peaks and quality figures like other
+			sequences. If many reads are from it, they hide peaks; --exclude $list leaves them out."))
+	}
+}
+
 /// Drops the areas that begin in `[from, to)`.
 fn Areas.leave_out(mut a: Areas, from: u64, to: u64) {
 	let old = std.mem.replace(mut a, Areas {})
@@ -169,6 +186,7 @@ fn CutSettings.load(o: Options, lay: Layout) -> CutSettings needs { std.sys.Stdi
 		mito: find_mito(o.mito, o.calling() || quality, lay)?, cell_list: o.cell_list.clone(),
 	}
 	if o.exclude.len() > 0 { m.excluded = read_areas(o.exclude, lay)? }
+	if o.calling() || quality { note_plastid(o, m.mito, m.excluded, lay) }
 	m.regions = read_region_kinds(o, lay)?
 	if m.mito != NONE {
 		let from = lay.starts[m.mito] + ORIGIN

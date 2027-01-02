@@ -20,6 +20,8 @@
   Such runs could stop with an assertion and exit code 101, as one of 188,000 pairs did.
 - `bloodmap index` also notes the haplotype sequences of UCSC's hg19, such as `chr6_apd_hap1`. With them nearly all fragments in
   the MHC are lost, and nothing said so. The note on regions that chrX and chrY share also appears for hg19, where a gap hid them.
+- A note names the chloroplast if it counts for peaks and quality figures, and says how to leave it out. Its reads hid over 40% of the nuclear
+  peaks of an Arabidopsis library of which they were 51%, without a word in the log.
 
 ## 0.1.0
 

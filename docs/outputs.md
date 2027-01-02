@@ -36,6 +36,8 @@ the summits differ. The q-value column holds -1.
 - `--use-peaks peaks.bed` counts in given peaks instead, so that libraries can be compared.
 - chrM makes no peaks and does not count for the fraction in peaks or TSS enrichment. It stays in the fragments and signal, unless `--exclude not-main` leaves it out. `--mito` names it
   where the usual names do not fit.
+- **The chloroplast of plants counts like any other sequence.** Its many reads hide peaks and lower the TSS enrichment, so leave it out with `--exclude`, such as `--exclude blacklist.bed,Pt`. A note says so
+  if it has a usual name.
 
 ## Signal
 
