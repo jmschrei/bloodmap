@@ -10,7 +10,8 @@ The index is built once per genome from a FASTA file, which can be plain, gzippe
 7.8 GB of memory on 8 threads. It holds the reference, so mapping does not read the FASTA. chromap's indexes cannot be used.
 
 **Use a reference without ALT sequences.** For hg38 this is NCBI's `GCA_000001405.15_GRCh38_no_alt_analysis_set`, not UCSC's `hg38.fa`. UCSC's `hg19.fa` has
-such sequences too, with names like `chr6_apd_hap1`, and the regions shared by chrX and chrY unmasked. Reads
+such sequences too, with names like `chr6_apd_hap1`, and the regions shared by chrX and chrY unmasked:
+mask chrY:10,001-2,649,520 and chrY:59,034,050-59,363,566 with N. Reads
 from a region that an ALT sequence repeats fit two places and are dropped: on 4 million pairs of HCT116 this lost 99.6% of the fragments in the
 MHC and 2.9% of all fragments. The same happens where chrX and chrY share sequence, unless that part of chrY is masked, as it is in the
 `no_alt` set. `bloodmap index` prints a note in both cases.
