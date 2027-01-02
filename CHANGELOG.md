@@ -24,6 +24,8 @@
   peaks of an Arabidopsis library of which they were 51%, without a word in the log.
 - The log says how many reads were left out because they or their mates are shorter than `--min-read-length`. They were dropped without a
   count, and if most were, the log asked whether the index is of the right genome.
+- The log has a note if the threshold that is found gives more than 25,000 cells. In samples with much free DNA the background can be called as cells, such as
+  67,768 in a library of psoas muscle, and nothing pointed to it.
 
 ## 0.1.0
 

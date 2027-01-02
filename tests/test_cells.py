@@ -1,6 +1,7 @@
 """Counts per cell and peak, per cell and base, and the signal of groups of cells."""
 
 import gzip
+import itertools
 import os
 import random
 import subprocess
@@ -182,6 +183,21 @@ def test_counts_in_another_order():
 	peaks = spans(rows('x.np'))
 	good = rows('x.tsv') == table_of(peaks, {'a': rows('0.bed'), 'b': rows('1.bed')}) and len({x[0] for x in peaks}) == 3
 	check('another order of sequences: replicates', good, str(rows('x.tsv')[:5]))
+
+
+def test_background_as_cells():
+	"""The log says so if there are very many cells, unless they are filtered by their TSS enrichment."""
+	write_rows('genes.bed', [[n, 5000, 5001, 'x', 0, '+'] for n in data.genome])
+	names = [''.join(x) for x in itertools.islice(itertools.product('ACGT', repeat=8), 26000)]
+	strict = ['--min-cell-tss', '0.1']
+	for name, cells, more, seen in (('many', names, [], 1), ('few', names[:20000], [], 0), ('filtered', names, strict, 0)):
+		lines = [[random.choice('ABC'), random.randrange(2900, 7100), x] for x in cells for _ in range(16)]
+		write_rows('many.tsv', [[f'chr{n}', at, at + 60 + random.randrange(20), x, 1] for n, at, x in lines])
+		p = bloodmap(
+			'peaks', *data.settings, '--cell-qc', 'x.tsv', '--tss', 'genes.bed', '--fragments', 'many.tsv', '--keep-duplicates', *more
+		)
+		good = p.stderr.count('more cells than most libraries hold') == seen and f'Found {len(cells)} cells' in p.stderr
+		check(f'background as cells: {name}', good, p.stderr)
 
 
 def test_groups():
