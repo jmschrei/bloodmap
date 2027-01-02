@@ -66,7 +66,14 @@ test "of hills the one with the most fragments, not barcodes, is that of the cel
 test "a few giant barcodes do not hide the cells" {
 	let limit = cells_barcodes_with([(20000, 20), (200, 5000), (3, 2000000)]).find_cells()
 	assert limit > 20 && limit <= 5000
-	assert cells_barcodes_with([(20000, 20), (200, 5000)]).find_cells() == limit
+	let clumps = cells_barcodes_with([(20000, 20), (200, 5000), (4, 200000), (3, 2000000)]).find_cells()
+	assert clumps > 20 && clumps <= 5000
+}
+
+test "deep cells are not taken for clumps" {
+	assert cells_barcodes_with([(5000, 500), (30, 120000)]).find_cells() > 500
+	assert cells_barcodes_with([(5000, 500), (10, 2000000)]).find_cells() > 500
+	assert cells_barcodes_with([(3, 2000000)]).find_cells() > 500
 }
 
 test "barcodes with fewer than ten fragments are no hill" {

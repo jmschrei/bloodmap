@@ -6,7 +6,7 @@
   fragment file that was cut between two blocks was taken as complete.
 - The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
   are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
-- A few barcodes with very many fragments no longer hide the cells. They could hold more fragments than all cells together, and then only
+- If fewer than ten barcodes stand out as cells, the cells are looked for among the others. A few clumps of nuclei could hold more fragments than all cells together, and then only
   they were called: 2 or 3 cells instead of some 200 in random halves of a PBMC library.
 
 ## 0.1.0

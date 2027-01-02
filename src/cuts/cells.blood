@@ -27,9 +27,9 @@ const CELL_SMOOTH: u64 = 2
 const LEAST_CELL: u64 = 10
 const USUAL_CELL: u64 = 1000
 
-/// A barcode counts for at most so many fragments when the hill of the cells is chosen, so that a few clumps of nuclei, or of
-/// barcodes, do not outweigh all cells. Hardly any cell has more.
-const GIANT_BARCODE: u64 = 50000
+/// Fewer barcodes are not taken for all cells if there is another hill below them: a few clumps of nuclei, or of barcodes, can hold
+/// more fragments than all cells together.
+const FEW_CELLS: u64 = 10
 
 /// The sum of a histogram over bin `i` and its neighbours.
 fn around_bin(x: [u64], i: u64) -> u64 {
@@ -38,8 +38,8 @@ fn around_bin(x: [u64], i: u64) -> u64 {
 	sum
 }
 
-/// The fewest fragments of a cell. Of the barcodes by the logarithm of their fragments, cells are the hill with the most fragments,
-/// and the limit is where barcodes are rarest below it. 0 if they are not half as frequent there.
+/// The fewest fragments of a cell, 0 if cells do not stand out. The hill of the cells is looked for again below hills that hold fewer
+/// than `FEW_CELLS` barcodes in all.
 @overflow(wrap)
 fn BarcodeCounts.find_cells(c: BarcodeCounts) -> u64 {
 	let bins = 20 * CELL_BINS
@@ -49,15 +49,30 @@ fn BarcodeCounts.find_cells(c: BarcodeCounts) -> u64 {
 		if c.keys[j] == NONE || c.counts[j] == 0 { continue }
 		let b = CELL_SMOOTH + (std.f64.log10(c.counts[j].to_f64()) * CELL_BINS.to_f64()).to_u64()
 		barcodes[b] += 1
-		fragments[b] += std.num.min(c.counts[j], GIANT_BARCODE)
+		fragments[b] += c.counts[j]
 	}
+	let found = find_valley(barcodes, fragments)
+	let (valley, above) = (found, 0u64)
+	while valley > 0 {
+		for b in valley..bins { above += barcodes[b]; barcodes[b] = 0; fragments[b] = 0 }
+		if above >= FEW_CELLS { found = valley; break }
+		valley = find_valley(barcodes, fragments)
+	}
+	if found == 0 { return 0 }
+	std.num.max(std.f64.ceil(std.f64.pow(10.0, (found - CELL_SMOOTH).to_f64() / CELL_BINS.to_f64())).to_u64(), LEAST_CELL)
+}
+
+/// Where barcodes are rarest below the hill with the most fragments, as a bin of the histograms of the barcodes and their fragments by
+/// the logarithm of the fragments. 0 if barcodes are not half as frequent there.
+@overflow(wrap)
+fn find_valley(barcodes: [u64], fragments: [u64]) -> u64 {
 	let first = CELL_SMOOTH + CELL_BINS
 	let top = first
-	for i in first..bins - CELL_SMOOTH { if around_bin(fragments, i) > around_bin(fragments, top) { top = i } }
+	for i in first..barcodes.len() - CELL_SMOOTH { if around_bin(fragments, i) > around_bin(fragments, top) { top = i } }
 	let valley = top
 	for d in 0..top - first + 1 { if around_bin(barcodes, top - d) < around_bin(barcodes, valley) { valley = top - d } }
 	if 2 * around_bin(barcodes, valley) > around_bin(barcodes, top) || around_bin(barcodes, top) == 0 { return 0 }
-	std.num.max(std.f64.ceil(std.f64.pow(10.0, (valley - CELL_SMOOTH).to_f64() / CELL_BINS.to_f64())).to_u64(), LEAST_CELL)
+	valley
 }
 
 /// The limit to use for the fewest fragments of a cell, with a line in the log if it was found. `place` names the sample in it.
