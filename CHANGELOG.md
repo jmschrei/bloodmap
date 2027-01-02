@@ -26,6 +26,9 @@
   count, and if most were, the log asked whether the index is of the right genome.
 - The log has a note if the threshold that is found gives more than 25,000 cells. In samples with much free DNA the background can be called as cells, such as
   67,768 in a library of psoas muscle, and nothing pointed to it.
+- If fewer than ten barcodes stand out as cells, the cells are looked for among the others. A few clumps of nuclei could hold more fragments than all cells together, and then only
+  they were called: 3 or 4 cells instead of some 200 in random halves of a PBMC library. A library of fewer than ten cells
+  may now need `--min-cell-fragments`.
 
 ## 0.1.0
 
