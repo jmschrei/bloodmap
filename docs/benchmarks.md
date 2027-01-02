@@ -1,7 +1,7 @@
 # Benchmarks
 
 All numbers on this page and in the README are of the released program, bloodmap 0.1.0, on a server with two AMD EPYC 9575F (128 cores, 256 threads) and 1 TB of memory.
-The other programs are chromap 0.3.3, Bowtie 2 2.5.5, bwa-mem2 2.3, bwa-mem3 0.18.0, strobealign 0.20.0 and minimap2 2.31.
+The other programs are chromap 0.3.3, Bowtie 2 2.5.5, bwa-mem2 2.3, bwa-mem3 0.18.0, strobealign 0.20.0 and minimap2 2.31, with fastp 1.3.7.
 
 ## Time and memory
 
@@ -110,7 +110,9 @@ Inputs have 0.5 or 2 million pairs with 0.2% substitutions unless said otherwise
 
 Where a fragment is shorter than its reads, they run into the adapter. bloodmap and chromap trim pairs themselves. For the other mappers fastp trimmed the pairs
 (`-Q -l 20`, with `-g` for the two inputs with poly-G tails). Without it, bwa-mem3 places 59.9% of the pairs of 250 bases right,
-and 94.1% with it. In the tables of single reads, of inputs without a right place, and of alleles and peaks, only Bowtie 2 got trimmed reads.
+and 94.1% with it. In the tables of single reads, of inputs without a right place, and of alleles and peaks, only Bowtie 2
+of these mappers got trimmed reads. Where mates differ in length, fastp cuts many of the longer ones to the length of the shorter, which costs bwa-mem2, bwa-mem3 and minimap2 accuracy in the two inputs with such mates:
+without trimming, bwa-mem3 places 91.1% and 92.0% right there.
 strobealign ran the trimmed pairs of 200 bases with its index for reads of 150.
 
 **Summary**

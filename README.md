@@ -59,8 +59,8 @@ mappers that do not trim them; their times, but for Bowtie 2, are without that.
 
 <!-- end -->
 
-bwa-mem2 is the better choice for reads with many errors, long gaps or clusters of variants: with 5% errors it places 83.7% of pairs right, and
-bloodmap 52.2%. The general mappers do not write
+bwa-mem2 places more pairs right on average, and is the better choice for reads with many errors, long gaps or clusters of variants: with 5% errors it
+places 83.7% of pairs right, and bloodmap 52.2%. For pairs of 250 bases these are 94.1% and 92.1%. The general mappers do not write
 fragments, so their times include samtools. The [benchmarks](https://bloodmap.readthedocs.io/en/latest/benchmarks.html) have every library, every simulated set and the methods.
 
 ## Installation
