@@ -6,7 +6,7 @@
   fragment file that was cut between two blocks was taken as complete.
 - The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
   are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
-- The log has a note if more than 25,000 cells are called. In samples with much free DNA the background can be called as cells, such as
+- The log has a note if the threshold that is found gives more than 25,000 cells. In samples with much free DNA the background can be called as cells, such as
   67,768 in a library of psoas muscle, and nothing pointed to it.
 
 ## 0.1.0
