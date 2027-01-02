@@ -81,8 +81,11 @@ fn check_workers(workers: [Worker]) fails { InputError } {
 }
 
 /// The time since `from`, for the log.
-fn seconds(from: u64) -> str {
-	let ms = (std.perf.now_ns() - from) / 1000000
+fn seconds(from: u64) -> str { time_text(std.perf.now_ns() - from) }
+
+/// Nanoseconds as seconds with two decimal places.
+fn time_text(ns: u64) -> str {
+	let ms = ns / 1000000
 	let frac = ms % 1000 / 10
 	"${ms / 1000}.${if frac < 10 { "0" } else { "" }}${frac}s"
 }

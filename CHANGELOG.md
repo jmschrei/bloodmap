@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `bloodmap index` and `bloodmap peaks` print a note if a BGZF file has no end marker, as `bloodmap map` does for reads. A reference or
+  fragment file that was cut between two blocks was taken as complete.
+- The documentation no longer takes a multiplet score above 2 for a doublet, which held for 24% of the cells of a PBMC library where under 1%
+  are expected, and gives the difference between `tss_enrichment_encode` and ENCODE's own figure, which had the wrong direction.
 - The accuracy tables give bwa-mem2, bwa-mem3, strobealign and minimap2 pairs without adapters. They had been run on raw reads, which the
   documentation did not say: bwa-mem3 placed 59.9% of the pairs of 250 bases right, and places 94.1% of them when trimmed.
 
